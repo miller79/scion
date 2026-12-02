@@ -880,6 +880,7 @@ var testAdminExperimentPolicy = map[string]testAdminPolicy{
 	experiments.GitHubExtraRepos:      testAdminPolicyDeny,
 	experiments.SCMMultiProvider:      testAdminPolicyDeny,
 	experiments.ProjectSSHKey:         testAdminPolicyDeny,
+	experiments.AgentSandboxRuntime:   testAdminPolicyDeny,
 }
 
 // testAdminPolicyInputs are the vocabularies the classification must cover.
