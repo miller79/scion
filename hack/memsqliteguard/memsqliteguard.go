@@ -15,7 +15,8 @@
 // Package memsqliteguard finds in-memory SQLite databases opened with a
 // connection pool that is not pinned to one connection. The repository-wide
 // check is TestRepoMemorySQLiteOpensArePinned in this package; it runs with
-// the rest of the non-hub tests in CI (make test-fast-ci).
+// the rest of the non-hub tests in CI (the `Go tests (fast)` shards run
+// `make test-fast-ci-shard`; the union is `make test-fast-ci`).
 //
 // Why one connection: each connection database/sql opens to a private
 // ":memory:" database is a separate, empty database, so a second pooled
@@ -64,8 +65,12 @@ const (
 )
 
 // SanctionedHubOpener is the one function allowed to open a private
-// in-memory SQLite database inside pkg/hub (rule hub-raw).
-const SanctionedHubOpener = "OpenTestMemorySQLite"
+// in-memory SQLite database inside pkg/hub (rule hub-raw), and
+// SanctionedHubOpenerFile is the only file where it is exempt.
+const (
+	SanctionedHubOpener     = "OpenTestMemorySQLite"
+	SanctionedHubOpenerFile = "pkg/hub/internal/hubtestutil/memsqlite.go"
+)
 
 const (
 	importSQL    = "database/sql"
@@ -233,7 +238,7 @@ func (s *fileScanner) scanDecl(decl ast.Decl, stats *Stats, out *[]Finding) {
 		}
 		body = fn.Body
 		collectLocals(fn.Body, local)
-		exemptHub = fn.Recv == nil && fn.Name.Name == SanctionedHubOpener
+		exemptHub = s.name == SanctionedHubOpenerFile && fn.Recv == nil && fn.Name.Name == SanctionedHubOpener
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)

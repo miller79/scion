@@ -36,22 +36,33 @@ type AccessSettings struct {
 
 // LifecycleSettings holds Layer-1 agent lifecycle settings.
 type LifecycleSettings struct {
-	AutoSuspendStalled         *bool  `json:"auto_suspend_stalled,omitempty"`
-	StalledThreshold           string `json:"stalled_threshold,omitempty"`
-	AutoSuspendIdle            *bool  `json:"auto_suspend_idle,omitempty"`
-	IdleSuspendAfter           string `json:"idle_suspend_after,omitempty"`
-	SoftDeleteRetention        string `json:"soft_delete_retention,omitempty"`
-	SoftDeleteRetainFiles      *bool  `json:"soft_delete_retain_files,omitempty"`
-	StartClaimLeaseTTL         string `json:"start_claim_lease_ttl,omitempty"`
-	StartMaxDuration           string `json:"start_max_duration,omitempty"`
-	StartUnconfirmedHold       string `json:"start_unconfirmed_hold,omitempty"`
-	StartCreateUnconfirmedHold string `json:"start_create_unconfirmed_hold,omitempty"`
+	AutoSuspendStalled            *bool  `json:"auto_suspend_stalled,omitempty"`
+	StalledThreshold              string `json:"stalled_threshold,omitempty"`
+	AutoSuspendIdle               *bool  `json:"auto_suspend_idle,omitempty"`
+	IdleSuspendAfter              string `json:"idle_suspend_after,omitempty"`
+	BackgroundLivenessCapLocal    string `json:"background_liveness_cap_local,omitempty"`
+	BackgroundLivenessCapReserved string `json:"background_liveness_cap_reserved,omitempty"`
+	SoftDeleteRetention           string `json:"soft_delete_retention,omitempty"`
+	SoftDeleteRetainFiles         *bool  `json:"soft_delete_retain_files,omitempty"`
+	StartClaimLeaseTTL            string `json:"start_claim_lease_ttl,omitempty"`
+	StartMaxDuration              string `json:"start_max_duration,omitempty"`
+	StartUnconfirmedHold          string `json:"start_unconfirmed_hold,omitempty"`
+	StartCreateUnconfirmedHold    string `json:"start_create_unconfirmed_hold,omitempty"`
 }
 
 // MaintenanceSettings holds Layer-1 maintenance/admin-mode settings.
 type MaintenanceSettings struct {
 	AdminMode          bool   `json:"admin_mode,omitempty"`
 	MaintenanceMessage string `json:"maintenance_message,omitempty"`
+}
+
+// TelemetryTrajectorySettings holds Hub-level Track 2 trajectory capture
+// operational settings (DB-only; not in broker settings.yaml).
+type TelemetryTrajectorySettings struct {
+	// AllowProjectOptOut controls whether projects may lower
+	// telemetry.trajectory.capture to metadata_only or off.
+	// Nil (unset) defaults to true.
+	AllowProjectOptOut *bool `json:"allow_project_opt_out,omitempty"`
 }
 
 // TelemetrySettings holds the Layer-1 telemetry configuration.
@@ -61,6 +72,9 @@ type TelemetrySettings struct {
 	// Enforced makes telemetry mandatory for every agent this hub dispatches:
 	// project policy and requester on/off cannot disable it. Requires Enabled=true.
 	Enforced bool `json:"enforced,omitempty"`
+	// Trajectory holds Hub-level Track 2 trajectory capture policy settings
+	// (DB-only opsettings keys; not in broker settings.yaml).
+	Trajectory *TelemetryTrajectorySettings `json:"trajectory,omitempty"`
 }
 
 // Resolve validates the telemetry operational settings and returns the resolved
@@ -79,18 +93,19 @@ type AutoExposePortsSettings struct {
 
 // AgentDefaultsSettings holds Layer-1 default agent configuration.
 type AgentDefaultsSettings struct {
-	DefaultTemplate      string            `json:"default_template,omitempty"`
-	DefaultHarnessConfig string            `json:"default_harness_config,omitempty"`
-	DefaultHarnessAuth   string            `json:"default_harness_auth,omitempty"`
-	DefaultMaxTurns      int               `json:"default_max_turns,omitempty"`
-	DefaultMaxModelCalls int               `json:"default_max_model_calls,omitempty"`
-	DefaultMaxDuration   string            `json:"default_max_duration,omitempty"`
-	DefaultResources     *api.ResourceSpec `json:"default_resources,omitempty"`
-	DefaultModel         string            `json:"default_model,omitempty"`
-	DefaultThinkingLevel *int              `json:"default_thinking_level,omitempty"`
-	DefaultMaxAgentRole  string            `json:"default_max_agent_role,omitempty"`
-	DefaultAgentRole     string            `json:"default_agent_role,omitempty"`
-	DefaultRuntimeBroker string            `json:"default_runtime_broker,omitempty"`
+	DefaultTemplate              string            `json:"default_template,omitempty"`
+	DefaultHarnessConfig         string            `json:"default_harness_config,omitempty"`
+	DefaultHarnessAuth           string            `json:"default_harness_auth,omitempty"`
+	DefaultMaxTurns              int               `json:"default_max_turns,omitempty"`
+	DefaultMaxModelCalls         int               `json:"default_max_model_calls,omitempty"`
+	DefaultMaxDuration           string            `json:"default_max_duration,omitempty"`
+	DefaultResources             *api.ResourceSpec `json:"default_resources,omitempty"`
+	DefaultModel                 string            `json:"default_model,omitempty"`
+	DefaultThinkingLevel         *int              `json:"default_thinking_level,omitempty"`
+	DefaultMaxAgentRole          string            `json:"default_max_agent_role,omitempty"`
+	DefaultAgentRole             string            `json:"default_agent_role,omitempty"`
+	DefaultInstallationAgentRole string            `json:"default_installation_agent_role,omitempty"`
+	DefaultRuntimeBroker         string            `json:"default_runtime_broker,omitempty"`
 	// DefaultTimezone is the hub-level IANA timezone fallback (e.g.
 	// "America/Los_Angeles") for agent containers: applied as TZ when the
 	// agent has no pinned timezone and no storage-scope TZ environment
@@ -133,6 +148,42 @@ type GitHubAppSettings struct {
 	PrivateKeyPath        string   `json:"private_key_path,omitempty"`
 	AppSlug               string   `json:"app_slug,omitempty"`
 	CommandMentionAliases []string `json:"command_mention_aliases,omitempty"`
+	ExtraReposPolicy      string   `json:"extra_repos_policy,omitempty"`
+}
+
+// Compiled defaults for JiraSettings.
+const (
+	JiraDefaultMCPURL     = "https://mcp.atlassian.com/v2/mcp"
+	JiraDefaultAPIBaseURL = "https://api.atlassian.com"
+	JiraDefaultAuthURL    = "https://auth.atlassian.com"
+)
+
+// JiraSettings holds the Layer-1 Jira Cloud site configuration.
+// Secret material (webhook_secret, client_secret, mcp_api_key, mcp_read_api_key)
+// is excluded — it stays in the secret backend.
+type JiraSettings struct {
+	SiteURL         string `json:"site_url,omitempty"`
+	CloudID         string `json:"cloud_id,omitempty"`
+	WebhooksEnabled *bool  `json:"webhooks_enabled,omitempty"`
+	MCPEnabled      *bool  `json:"mcp_enabled,omitempty"`
+	MCPURL          string `json:"mcp_url,omitempty"`
+	APIBaseURL      string `json:"api_base_url,omitempty"`
+	AuthURL         string `json:"auth_url,omitempty"`
+}
+
+// WithDefaults returns a copy of j with compiled defaults populated for any
+// empty URL fields.
+func (j JiraSettings) WithDefaults() JiraSettings {
+	if j.MCPURL == "" {
+		j.MCPURL = JiraDefaultMCPURL
+	}
+	if j.APIBaseURL == "" {
+		j.APIBaseURL = JiraDefaultAPIBaseURL
+	}
+	if j.AuthURL == "" {
+		j.AuthURL = JiraDefaultAuthURL
+	}
+	return j
 }
 
 // NotificationsSettings holds the Layer-1 notification channel configuration.
@@ -573,13 +624,19 @@ const BrandingSectionName = "branding"
 // UploadsSectionName is the Layer-1 opsettings section name for server.hub.uploads.
 const UploadsSectionName = "uploads"
 
-// UploadsSettings holds Layer-1 web upload limits (server.hub.uploads),
-// applied live across replicas via OperationalSettings. Nil fields keep their
-// default (10 MiB for legacy chat attachments, 50 MiB for workspace/shared-dir
-// files).
+// UploadsSettings holds Layer-1 web upload limits and resumable chunked upload
+// settings (server.hub.uploads, ptone/scion#9619 & ptone/scion#8654 §3.11),
+// applied live across replicas via OperationalSettings. Every field is
+// optional; omitted/nil fields take their compiled defaults.
 type UploadsSettings struct {
-	MaxAttachmentSize    *int64 `json:"max_attachment_size,omitempty"`
-	MaxWorkspaceFileSize *int64 `json:"max_workspace_file_size,omitempty"`
+	MaxAttachmentSize      *int64 `json:"max_attachment_size,omitempty"`
+	MaxWorkspaceFileSize   *int64 `json:"max_workspace_file_size,omitempty"`
+	ChunkBytes             *int64 `json:"chunk_bytes,omitempty"`
+	SessionIdleTTL         string `json:"session_idle_ttl,omitempty"`
+	SessionMaxLifetime     string `json:"session_max_lifetime,omitempty"`
+	MaxSessionsPerUser     *int   `json:"max_sessions_per_user,omitempty"`
+	MaxPendingBytesPerUser *int64 `json:"max_pending_bytes_per_user,omitempty"`
+	MaxPendingBytesHub     *int64 `json:"max_pending_bytes_hub,omitempty"`
 }
 
 // BrandingSettings holds Layer-1 Hub-wide UI branding configuration

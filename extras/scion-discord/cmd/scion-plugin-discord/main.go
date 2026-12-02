@@ -2,6 +2,7 @@
 // It can run as:
 //   - A go-plugin subprocess (when launched by the scion plugin manager)
 //   - A standalone gRPC service with HA support (--standalone flag or DISCORD_STANDALONE=true)
+//   - A migration tool (SQLite → Postgres)
 //   - A standalone binary that prints usage information
 //
 // Plugin mode is auto-detected via the SCION_PLUGIN magic cookie environment variable.
@@ -40,6 +41,12 @@ func main() {
 		return
 	}
 
+	// Check for subcommands.
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		runMigrate()
+		return
+	}
+
 	if os.Getenv("DISCORD_STANDALONE") == "true" || hasFlag("--standalone") {
 		serveStandalone()
 		return
@@ -55,6 +62,7 @@ func main() {
 	fmt.Println("Modes:")
 	fmt.Println("  (default)      Plugin mode — launched by hub plugin manager")
 	fmt.Println("  --standalone   Standalone gRPC service with HA advisory lock")
+	fmt.Println("  migrate        Migrate data from SQLite to Postgres")
 	fmt.Println()
 	fmt.Println("Configuration keys:")
 	fmt.Println("  bot_token        (required) Discord bot token")
@@ -174,7 +182,13 @@ func serveStandalone() {
 	}
 	defer rt.Stop()
 
-	discordStore, err := discord.NewPostgresStore(databaseURL)
+	dbMaxOpenConns := 0
+	if v := os.Getenv("DATABASE_MAX_OPEN_CONNS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			dbMaxOpenConns = n
+		}
+	}
+	discordStore, err := discord.NewPostgresStoreWithMaxConns(databaseURL, dbMaxOpenConns)
 	if err != nil {
 		log.Error("Failed to open Discord Postgres store", "error", err)
 		os.Exit(1)
@@ -184,6 +198,9 @@ func serveStandalone() {
 	cfg := rt.Config()
 	cfg["database_driver"] = "postgres"
 	cfg["database_url"] = databaseURL
+	if dbMaxOpenConns > 0 {
+		cfg["database_max_open_conns"] = strconv.Itoa(dbMaxOpenConns)
+	}
 
 	if err := broker.Configure(cfg); err != nil {
 		log.Error("Failed to configure Discord broker", "error", err)
@@ -193,6 +210,9 @@ func serveStandalone() {
 	rt.SetReconfigure(func(newCfg map[string]string) error {
 		newCfg["database_driver"] = "postgres"
 		newCfg["database_url"] = databaseURL
+		if dbMaxOpenConns > 0 {
+			newCfg["database_max_open_conns"] = strconv.Itoa(dbMaxOpenConns)
+		}
 		return broker.Configure(newCfg)
 	})
 

@@ -54,10 +54,14 @@ const (
 	FieldHoldUntil = "hold_until"
 	// FieldHoldLaunchID holds the string denoting the hold_launch_id field in the database.
 	FieldHoldLaunchID = "hold_launch_id"
+	// FieldHoldKind holds the string denoting the hold_kind field in the database.
+	FieldHoldKind = "hold_kind"
 	// FieldNotReached holds the string denoting the not_reached field in the database.
 	FieldNotReached = "not_reached"
 	// FieldNotReachedAt holds the string denoting the not_reached_at field in the database.
 	FieldNotReachedAt = "not_reached_at"
+	// FieldChatV2Origin holds the string denoting the chat_v2_origin field in the database.
+	FieldChatV2Origin = "chat_v2_origin"
 	// FieldChannel holds the string denoting the channel field in the database.
 	FieldChannel = "channel"
 	// FieldThreadID holds the string denoting the thread_id field in the database.
@@ -105,8 +109,10 @@ var Columns = []string{
 	FieldDeliveryOutcome,
 	FieldHoldUntil,
 	FieldHoldLaunchID,
+	FieldHoldKind,
 	FieldNotReached,
 	FieldNotReachedAt,
+	FieldChatV2Origin,
 	FieldChannel,
 	FieldThreadID,
 	FieldConversationID,
@@ -150,8 +156,12 @@ var (
 	DeliveryOutcomeValidator func(string) error
 	// HoldLaunchIDValidator is a validator for the "hold_launch_id" field. It is called by the builders before save.
 	HoldLaunchIDValidator func(string) error
+	// HoldKindValidator is a validator for the "hold_kind" field. It is called by the builders before save.
+	HoldKindValidator func(string) error
 	// NotReachedValidator is a validator for the "not_reached" field. It is called by the builders before save.
 	NotReachedValidator func(string) error
+	// DefaultChatV2Origin holds the default value on creation for the "chat_v2_origin" field.
+	DefaultChatV2Origin bool
 	// ChannelValidator is a validator for the "channel" field. It is called by the builders before save.
 	ChannelValidator func(string) error
 	// ThreadIDValidator is a validator for the "thread_id" field. It is called by the builders before save.
@@ -272,6 +282,11 @@ func ByHoldLaunchID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldHoldLaunchID, opts...).ToFunc()
 }
 
+// ByHoldKind orders the results by the hold_kind field.
+func ByHoldKind(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHoldKind, opts...).ToFunc()
+}
+
 // ByNotReached orders the results by the not_reached field.
 func ByNotReached(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldNotReached, opts...).ToFunc()
@@ -280,6 +295,11 @@ func ByNotReached(opts ...sql.OrderTermOption) OrderOption {
 // ByNotReachedAt orders the results by the not_reached_at field.
 func ByNotReachedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldNotReachedAt, opts...).ToFunc()
+}
+
+// ByChatV2Origin orders the results by the chat_v2_origin field.
+func ByChatV2Origin(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldChatV2Origin, opts...).ToFunc()
 }
 
 // ByChannel orders the results by the channel field.

@@ -42,8 +42,7 @@ func softDeleteAgentForTest(t *testing.T, s store.Store, id string) {
 	ctx := context.Background()
 	a, err := s.GetAgent(ctx, id)
 	require.NoError(t, err)
-	a.DeletedAt = time.Now().UTC()
-	require.NoError(t, s.UpdateAgent(ctx, a))
+	markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now().UTC())
 }
 
 // TestListProjectAgentsSorted_IncludeDeleted_Complete reproduces and fixes a
@@ -111,7 +110,7 @@ func TestListProjectAgentsSorted_IncludeDeleted_Paged(t *testing.T) {
 // newOwnerChangingAfterMembersStore is the installStoreFault wrap func for
 // ownerChangingAfterMembersStore. Set agentID and newOwnerID before arming.
 func newOwnerChangingAfterMembersStore(inner store.Store, fault *storeFaultSwitch) *ownerChangingAfterMembersStore {
-	return &ownerChangingAfterMembersStore{Store: inner, fault: fault}
+	return newOwnerChangingAfterMembersHookStore(inner, fault, "", "")
 }
 
 // TestListProjectAgentsSorted_Race_OwnerChange_BecomesUnreadable proves: a

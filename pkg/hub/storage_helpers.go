@@ -151,23 +151,48 @@ const (
 )
 
 // invalidFilePathError reports that a request listed a resource file path
-// that is not canonical or is repeated. Its message names only the request
-// field, never the submitted value.
+// that is not canonical, is repeated, or conflicts with another path's
+// directory prefix. Its message names only the request field, never the
+// submitted value.
 type invalidFilePathError struct {
 	field     string
 	duplicate bool
+	conflict  bool
 }
 
 func (e *invalidFilePathError) Error() string {
 	if e.duplicate {
 		return e.field + " contains a duplicate path"
 	}
+	if e.conflict {
+		return e.field + " contains a path that conflicts with another path's directory prefix"
+	}
 	return e.field + " is not a canonical relative path"
 }
 
-// validateUploadFilePaths requires every requested upload path to be
-// canonical. It stops at the first invalid path.
+// tooManyFilesError reports that an upload or manifest request listed more
+// files than the allowed maximum (importMaxTreeFiles).
+type tooManyFilesError struct {
+	field string
+	count int
+	limit int
+}
+
+func (e *tooManyFilesError) Error() string {
+	return fmt.Sprintf("%s has too many files (%d; max %d)", e.field, e.count, e.limit)
+}
+
+func (e *tooManyFilesError) HTTPStatus() (int, string, string) {
+	return http.StatusBadRequest, ErrCodeValidationError, e.Error()
+}
+
+// validateUploadFilePaths requires the file count to stay within
+// importMaxTreeFiles and every requested upload path to be canonical. It stops
+// at the first invalid path.
 func validateUploadFilePaths(files []FileUploadRequest) error {
+	if len(files) > importMaxTreeFiles {
+		return &tooManyFilesError{field: "files", count: len(files), limit: importMaxTreeFiles}
+	}
 	for _, f := range files {
 		if !isCanonicalResourceFilePath(f.Path) {
 			return &invalidFilePathError{field: uploadFilePathField}
@@ -176,9 +201,14 @@ func validateUploadFilePaths(files []FileUploadRequest) error {
 	return nil
 }
 
-// validateManifestFilePaths requires every manifest path to be canonical and
-// listed once. It stops at the first invalid path.
+// validateManifestFilePaths requires the file count to stay within
+// importMaxTreeFiles and every manifest path to be canonical, listed once, and
+// free of file/directory prefix conflicts (e.g. "SKILL.md" and "SKILL.md/x").
+// It stops at the first invalid path.
 func validateManifestFilePaths(files []store.TemplateFile) error {
+	if len(files) > importMaxTreeFiles {
+		return &tooManyFilesError{field: "manifest.files", count: len(files), limit: importMaxTreeFiles}
+	}
 	seen := make(map[string]struct{}, len(files))
 	for _, f := range files {
 		if !isCanonicalResourceFilePath(f.Path) {
@@ -189,13 +219,33 @@ func validateManifestFilePaths(files []store.TemplateFile) error {
 		}
 		seen[f.Path] = struct{}{}
 	}
+	for _, f := range files {
+		for idx := strings.IndexByte(f.Path, '/'); idx != -1; {
+			if _, exists := seen[f.Path[:idx]]; exists {
+				return &invalidFilePathError{field: manifestFilePathField, conflict: true}
+			}
+			next := strings.IndexByte(f.Path[idx+1:], '/')
+			if next == -1 {
+				break
+			}
+			idx += 1 + next
+		}
+	}
 	return nil
 }
 
 // writeInvalidFilePathError writes a 400 validation_error response and
-// returns true if err is an *invalidFilePathError; otherwise it writes
-// nothing and returns false.
+// returns true if err is an *invalidFilePathError or *tooManyFilesError;
+// otherwise it writes nothing and returns false.
 func writeInvalidFilePathError(w http.ResponseWriter, err error) bool {
+	var tooManyErr *tooManyFilesError
+	if errors.As(err, &tooManyErr) {
+		ValidationError(w, tooManyErr.Error(), map[string]interface{}{
+			"field": tooManyErr.field,
+			"max":   tooManyErr.limit,
+		})
+		return true
+	}
 	var pathErr *invalidFilePathError
 	if !errors.As(err, &pathErr) {
 		return false

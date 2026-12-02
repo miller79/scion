@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -53,9 +52,6 @@ func testOIDCServer(t *testing.T) *Server {
 func TestNewServer_AgentEndpointDoesNotAffectOIDCIssuerDefault(t *testing.T) {
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered (build with -tags sqlite to enable)")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 
@@ -729,9 +725,7 @@ func TestHandleAgentIdentityToken_DelegationStanding(t *testing.T) {
 	})
 
 	t.Run("standing lookup fault fails closed with 500", func(t *testing.T) {
-		f, _, fault := newMSFixtureWithStoreFault(t, "oidc-fault", func(inner store.Store, sw *storeFaultSwitch) *probeFaultStore {
-			return &probeFaultStore{Store: inner, fault: sw}
-		})
+		f, _, fault := newMSFixtureWithStoreFault(t, "oidc-fault", newProbeFaultStore)
 		installTestOIDCKeyManager(t, f.srv)
 		f.srv.oidcTokenLifetime = 15 * time.Minute
 

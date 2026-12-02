@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -16,11 +17,42 @@ type postgresStore struct {
 	db *sql.DB
 }
 
+// DefaultPostgresMaxOpenConns is the default database/sql MaxOpenConns cap for
+// the Discord Postgres store (1 connection may be held by the HA advisory lock
+// plus concurrent queries).
+const DefaultPostgresMaxOpenConns = 5
+
+func parsePostgresMaxOpenConns(config map[string]string) int {
+	if v, ok := config["database_max_open_conns"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func applyPostgresPoolCaps(db *sql.DB, maxOpenConns int) {
+	// Treat <= 1 as unset: in HA mode TryAdvisoryLock pins one connection for
+	// the primary's lifetime, so a 1-connection pool self-deadlocks on queries.
+	if maxOpenConns <= 1 {
+		maxOpenConns = DefaultPostgresMaxOpenConns
+	}
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(min(2, maxOpenConns))
+	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+}
+
 func NewPostgresStore(databaseURL string) (Store, error) {
+	return NewPostgresStoreWithMaxConns(databaseURL, 0)
+}
+
+func NewPostgresStoreWithMaxConns(databaseURL string, maxOpenConns int) (Store, error) {
 	db, err := sql.Open("pgx", databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres database: %w", err)
 	}
+	applyPostgresPoolCaps(db, maxOpenConns)
 
 	if err := db.Ping(); err != nil {
 		db.Close()
@@ -248,6 +280,25 @@ func (s *postgresStore) GetThreadDefault(ctx context.Context, channelID, threadI
 	return slug, err
 }
 
+func (s *postgresStore) GetAllThreadDefaults(ctx context.Context) ([]*ThreadDefault, error) {
+	const q = `SELECT channel_id, thread_id, agent_slug FROM discord_thread_defaults`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var defaults []*ThreadDefault
+	for rows.Next() {
+		var td ThreadDefault
+		if err := rows.Scan(&td.ChannelID, &td.ThreadID, &td.AgentSlug); err != nil {
+			return nil, err
+		}
+		defaults = append(defaults, &td)
+	}
+	return defaults, rows.Err()
+}
+
 func (s *postgresStore) SetThreadDefault(ctx context.Context, channelID, threadID, agentSlug string) error {
 	const q = `INSERT INTO discord_thread_defaults (channel_id, thread_id, agent_slug)
                VALUES ($1, $2, $3)
@@ -300,6 +351,25 @@ func (s *postgresStore) GetUserMappingByScionUserID(ctx context.Context, userID 
 	return pgScanUserMapping(row)
 }
 
+func (s *postgresStore) GetAllUserMappings(ctx context.Context) ([]*DiscordUserMapping, error) {
+	const q = `SELECT discord_user_id, discord_username, scion_user_id, scion_email, linked_at FROM discord_user_mappings`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var mappings []*DiscordUserMapping
+	for rows.Next() {
+		var m DiscordUserMapping
+		if err := rows.Scan(&m.DiscordUserID, &m.DiscordUsername, &m.ScionUserID, &m.ScionEmail, &m.LinkedAt); err != nil {
+			return nil, err
+		}
+		mappings = append(mappings, &m)
+	}
+	return mappings, rows.Err()
+}
+
 func (s *postgresStore) DeleteUserMapping(ctx context.Context, discordUserID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM discord_user_mappings WHERE discord_user_id = $1`, discordUserID)
 	return err
@@ -350,6 +420,25 @@ ORDER BY last_message_at DESC LIMIT 1`
 		return nil, err
 	}
 	return &cc, nil
+}
+
+func (s *postgresStore) GetAllConversationContexts(ctx context.Context) ([]*ConversationContext, error) {
+	const q = `SELECT discord_user_id, project_id, agent_slug, last_channel_id, last_message_at FROM discord_conversation_context`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var contexts []*ConversationContext
+	for rows.Next() {
+		var cc ConversationContext
+		if err := rows.Scan(&cc.DiscordUserID, &cc.ProjectID, &cc.AgentSlug, &cc.LastChannelID, &cc.LastMessageAt); err != nil {
+			return nil, err
+		}
+		contexts = append(contexts, &cc)
+	}
+	return contexts, rows.Err()
 }
 
 // --- ProjectAgents ---
@@ -523,6 +612,48 @@ func (s *postgresStore) GetNotificationPrefs(ctx context.Context, discordUserID,
 		prefs = append(prefs, &p)
 	}
 	return prefs, rows.Err()
+}
+
+func (s *postgresStore) GetAllNotificationPrefs(ctx context.Context) ([]*NotificationPref, error) {
+	const q = `SELECT discord_user_id, project_id, agent_slug, enabled, updated_at FROM discord_notification_prefs`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var prefs []*NotificationPref
+	for rows.Next() {
+		var p NotificationPref
+		if err := rows.Scan(&p.DiscordUserID, &p.ProjectID, &p.AgentSlug, &p.Enabled, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		prefs = append(prefs, &p)
+	}
+	return prefs, rows.Err()
+}
+
+func (s *postgresStore) countTable(ctx context.Context, logicalTable string) (int, error) {
+	var q string
+	switch logicalTable {
+	case "channel_links":
+		q = `SELECT COUNT(*) FROM discord_channel_links`
+	case "user_mappings":
+		q = `SELECT COUNT(*) FROM discord_user_mappings`
+	case "thread_defaults":
+		q = `SELECT COUNT(*) FROM discord_thread_defaults`
+	case "notification_prefs":
+		q = `SELECT COUNT(*) FROM discord_notification_prefs`
+	case "conversation_context":
+		q = `SELECT COUNT(*) FROM discord_conversation_context`
+	default:
+		return 0, fmt.Errorf("unsupported postgres migration table %q", logicalTable)
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, q).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // --- scan helpers ---

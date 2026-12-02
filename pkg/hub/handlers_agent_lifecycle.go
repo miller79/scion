@@ -229,6 +229,10 @@ func (s *Server) updateAgentStatus(w http.ResponseWriter, r *http.Request, id st
 	// A reincarnation that starts after the read above must still win: the
 	// store re-checks Guard 0b on the row it locks (ptone/scion#2887).
 	status.GuardReincarnation = true
+	if status.BackgroundWork != nil || (status.LiveWork != nil && status.LiveWork.Kind == store.LiveWorkKindBackground) {
+		caps := s.backgroundLivenessCaps()
+		status.BackgroundLivenessCaps = &caps
+	}
 	var result store.AgentStatusResult
 	status.Result = &result
 	if err := s.store.UpdateAgentStatus(ctx, id, status); err != nil {
@@ -260,6 +264,9 @@ func (s *Server) updateAgentStatus(w http.ResponseWriter, r *http.Request, id st
 		if agent.DeletedAt.IsZero() {
 			s.events.PublishAgentStatus(ctx, agent)
 			s.logAgentErrorPhaseEntry(before, agent, errorPhaseSourceAgentStatus)
+			if before != nil && !agentAcceptsInput(before) && agentAcceptsInput(agent) {
+				s.scheduleHeldMessageRedrive(agent.ID)
+			}
 		}
 	} else {
 		s.agentLifecycleLog.Warn("Failed to fetch agent for status event", "agent_id", id, "error", err)
@@ -341,20 +348,22 @@ func statusUpdateIsEmpty(su store.AgentStatusUpdate) bool {
 		su.RuntimeState == "" && su.TaskSummary == "" && !su.Heartbeat &&
 		len(su.Metadata) == 0 && su.CurrentTurns == nil && su.CurrentModelCalls == nil &&
 		su.StartedAt == "" && !su.ClearExit && su.ClearMessageIf == "" &&
-		!su.ClearTerminalRemnants && su.LiveWork == nil
+		!su.ClearTerminalRemnants && su.LiveWork == nil && su.BackgroundWork == nil
 }
 
 // statusUpdateIsHeartbeatOnly reports whether su carries the heartbeat flag
 // and nothing else statusUpdateIsEmpty counts: the agent's periodic
 // heartbeat report. It publishes no status event (ptone/scion#5233). The
-// heartbeat's live work (ptone/scion#7855) keeps it heartbeat-only: it
-// writes only the live-work timestamps, which no status event carries.
+// heartbeat's live work (ptone/scion#7855) and background work
+// (ptone/scion#9751) keep it heartbeat-only: they write only the live-work
+// timestamps, which no status event carries.
 func statusUpdateIsHeartbeatOnly(su store.AgentStatusUpdate) bool {
 	if !su.Heartbeat {
 		return false
 	}
 	su.Heartbeat = false
 	su.LiveWork = nil
+	su.BackgroundWork = nil
 	return statusUpdateIsEmpty(su)
 }
 
@@ -719,7 +728,19 @@ func (s *Server) suspendAgent(ctx context.Context, agent *store.Agent) error {
 		captured = s.preSuspendProbes(ctx, dispatcher, agent, true)
 		// As for stop, the dispatch is bounded by syncDispatch.
 		if err := syncDispatch(ctx, func(dctx context.Context) error {
-			return dispatcher.DispatchAgentStop(dctx, agent)
+			var (
+				outcome SuspendOutcome
+				derr    error
+			)
+			if sd := s.suspendDispatcher(dispatcher); sd != nil {
+				outcome, derr = sd.DispatchAgentSuspend(dctx, agent)
+			} else {
+				outcome, derr = stopOutcome(), dispatcher.DispatchAgentStop(dctx, agent)
+			}
+			if derr == nil {
+				slog.Info("Suspend dispatched", "agent_id", agent.ID, "suspend_mode", outcome.Mode)
+			}
+			return derr
 		}); err != nil {
 			s.logStopRunMismatch(agent, "suspend", err)
 			s.clearWorkspaceAtStop(ctx, agent)
@@ -1120,11 +1141,8 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 			// itself, and a stopped or halted agent restarts fresh even if
 			// asked to resume, matching the create-agent path's behavior.
 			var startReq AgentLifecycleStartRequest
-			if r.ContentLength > 0 {
-				if err := readJSON(r, &startReq); err != nil {
-					BadRequest(w, "invalid request body: "+err.Error())
-					return
-				}
+			if !decodeOptionalJSON(w, r, &startReq) {
+				return
 			}
 			if agent.IdleSuspendClaimActive {
 				s.waitForIdleSuspendBeforeUserStart(ctx, agent)
@@ -1155,6 +1173,14 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 				}
 				return
 			}
+			// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1)
+			// before acquiring start claims or capacity so a refused start leaves the agent untouched.
+			if err := s.checkTokenBudgetAdmission(ctx, agent, nil); err != nil {
+				if !writeTokenBudgetAdmissionError(w, err) {
+					writeErrorFromErr(w, err, "")
+				}
+				return
+			}
 			// From here the start no longer follows the client
 			// (ptone/scion#1961): a client that gives up must not cancel the
 			// broker launch, the rollback or the final status write. The
@@ -1175,7 +1201,7 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 			// started status while the claim is held.
 			startFromRest = !isBrokerQuotaCountedPhase(agent.Phase)
 			dispatchErr = s.startAgentCore(ctx, agent, StartOpts{Kind: store.StartClaimUser, Resume: resume, SyncDispatchBound: true,
-				AcceptAsyncLaunch: startReq.AcceptAsyncLaunch, OnLaunchAccepted: onLaunchAccepted})
+				BudgetChecked: true, AcceptAsyncLaunch: startReq.AcceptAsyncLaunch, OnLaunchAccepted: onLaunchAccepted})
 			if dispatchErr == nil && launchAccepted {
 				s.writeLaunchAccepted(ctx, w, agent, dispatchWarns.Warnings())
 				return
@@ -1285,10 +1311,8 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 		// rejected a body, so one that cannot be decoded is ignored, as
 		// before.
 		var restartReq AgentLifecycleStartRequest
-		if r.ContentLength > 0 {
-			if err := readJSON(r, &restartReq); err != nil {
-				restartReq = AgentLifecycleStartRequest{}
-			}
+		if err := readOptionalJSON(r, &restartReq); err != nil {
+			restartReq = AgentLifecycleStartRequest{}
 		}
 		var restartClaim *startClaimRun
 		if hasBroker {
@@ -1316,6 +1340,14 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 			}
 			if err := s.checkBrokerPolicyForStart(ctx, agent); err != nil {
 				if !writeBrokerPolicyError(w, r, err) {
+					writeErrorFromErr(w, err, "")
+				}
+				return
+			}
+			// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1)
+			// before the stop leg so a refused restart leaves the running agent untouched.
+			if err := s.checkTokenBudgetAdmission(ctx, agent, nil); err != nil {
+				if !writeTokenBudgetAdmissionError(w, err) {
 					writeErrorFromErr(w, err, "")
 				}
 				return
@@ -1429,7 +1461,7 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 			existing := restartClaim
 			restartClaim = nil
 			dispatchErr = s.startAgentCore(ctx, agent, StartOpts{Kind: store.StartClaimRestart, Existing: existing, Dispatch: sd, NewGeneration: true, SyncDispatchBound: true,
-				AcceptAsyncLaunch: restartReq.AcceptAsyncLaunch, OnLaunchAccepted: onLaunchAccepted})
+				BudgetChecked: true, AcceptAsyncLaunch: restartReq.AcceptAsyncLaunch, OnLaunchAccepted: onLaunchAccepted})
 			if dispatchErr == nil && launchAccepted {
 				// The start leg was accepted as an asynchronous restart
 				// launch: its end records running or stopped, keeps or
@@ -1501,6 +1533,9 @@ func (s *Server) handleAgentLifecycle(w http.ResponseWriter, r *http.Request, id
 	// If dispatch failed, return error. A required-skill resolution failure
 	// keeps the broker's status and code; anything else is a 502.
 	if dispatchErr != nil {
+		if writeTokenBudgetAdmissionError(w, dispatchErr) {
+			return
+		}
 		if writeBrokerPolicyError(w, r, dispatchErr) {
 			return
 		}

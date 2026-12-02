@@ -97,6 +97,11 @@ type MessageBrokerProxy struct {
 	subscribedTopics    map[string]bool                    // dedup guard for project-level subscriptions
 	runningSeen         map[string]bool                    // agent IDs whose running status already ensured subscriptions
 	stopped             bool                               // set by Stop; no subscription is registered afterwards
+	// pluginSubMu serializes RequestSubscription and CancelSubscription across
+	// bus Subscribe/Unsubscribe calls so concurrent duplicate requests never
+	// double-subscribe and unsubscribe a pattern-keyed plugin spoke. Never
+	// taken by delivery paths or Stop (lock order: pluginSubMu before mu).
+	pluginSubMu sync.Mutex
 	// userSubLocks holds one mutex per user-message topic (guarded by mu;
 	// entries are never removed, so the map is bounded by project count).
 	// A topic's mutex is held across its first Subscribe, so a caller that
@@ -207,28 +212,33 @@ func (p *MessageBrokerProxy) Stop() {
 		close(p.stopCh)
 		p.wg.Wait()
 
-		// Unsubscribe all broker subscriptions
+		// Snapshot and clear all broker subscriptions under p.mu, then
+		// unsubscribe outside the lock. Each in-process Unsubscribe waits for
+		// its subscriber queue to drain, and an in-flight delivery can take
+		// p.mu (e.g. via idleSuspendGateActive), which would deadlock if p.mu
+		// were held across Unsubscribe.
 		p.mu.Lock()
+		var toUnsubscribe []eventbus.Subscription
 		for projectID, subs := range p.subscriptions {
-			for _, sub := range subs {
-				_ = sub.Unsubscribe()
-			}
+			toUnsubscribe = append(toUnsubscribe, subs...)
 			delete(p.subscriptions, projectID)
 		}
 		for pattern, sub := range p.pluginSubscriptions {
-			_ = sub.Unsubscribe()
+			toUnsubscribe = append(toUnsubscribe, sub)
 			delete(p.pluginSubscriptions, pattern)
 		}
-		globalSub := p.globalSubscription
-		p.globalSubscription = nil
+		if p.globalSubscription != nil {
+			toUnsubscribe = append(toUnsubscribe, p.globalSubscription)
+			p.globalSubscription = nil
+		}
 		p.subscribedTopics = make(map[string]bool)
 		p.runningSeen = make(map[string]bool)
 		p.mu.Unlock()
 
-		// Unsubscribe waits for an in-flight broadcast handler, so it runs
-		// without p.mu held.
-		if globalSub != nil {
-			_ = globalSub.Unsubscribe()
+		for _, sub := range toUnsubscribe {
+			if sub != nil {
+				_ = sub.Unsubscribe()
+			}
 		}
 
 		p.log.Info("Message broker proxy stopped")
@@ -240,13 +250,20 @@ func (p *MessageBrokerProxy) Stop() {
 // broker's Publish method. Plugin-initiated subscriptions coexist with
 // proxy-managed subscriptions; duplicate patterns are no-ops.
 func (p *MessageBrokerProxy) RequestSubscription(pattern string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.pluginSubMu.Lock()
+	defer p.pluginSubMu.Unlock()
 
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return eventbus.ErrEventBusClosed
+	}
 	if _, exists := p.pluginSubscriptions[pattern]; exists {
+		p.mu.Unlock()
 		p.log.Debug("Plugin subscription already exists", "pattern", pattern)
 		return nil
 	}
+	p.mu.Unlock()
 
 	// With FanOutBroker, all plugin spokes receive Publish() calls directly
 	// for every message. Re-publishing via p.bus.Publish() here would
@@ -257,59 +274,100 @@ func (p *MessageBrokerProxy) RequestSubscription(pattern string) error {
 		return fmt.Errorf("failed to subscribe for plugin pattern %q: %w", pattern, err)
 	}
 
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		_ = sub.Unsubscribe()
+		return eventbus.ErrEventBusClosed
+	}
 	p.pluginSubscriptions[pattern] = sub
+	p.mu.Unlock()
+
 	p.log.Info("Plugin-initiated subscription created", "pattern", pattern)
 	return nil
 }
 
 // CancelSubscription handles a plugin's request to cancel a previously
-// requested subscription.
+// requested subscription. If Unsubscribe fails, the entry is restored (unless
+// Stop has already run) so a retry or Stop can still clean it up.
 func (p *MessageBrokerProxy) CancelSubscription(pattern string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.pluginSubMu.Lock()
+	defer p.pluginSubMu.Unlock()
 
+	p.mu.Lock()
 	sub, exists := p.pluginSubscriptions[pattern]
 	if !exists {
+		p.mu.Unlock()
 		return nil
 	}
+	delete(p.pluginSubscriptions, pattern)
+	p.mu.Unlock()
 
 	if err := sub.Unsubscribe(); err != nil {
+		p.mu.Lock()
+		if !p.stopped {
+			p.pluginSubscriptions[pattern] = sub
+		}
+		p.mu.Unlock()
 		return fmt.Errorf("failed to unsubscribe plugin pattern %q: %w", pattern, err)
 	}
 
-	delete(p.pluginSubscriptions, pattern)
 	p.log.Info("Plugin-initiated subscription cancelled", "pattern", pattern)
 	return nil
 }
 
 // translateConversationForBroker translates a stored conversation row into the
-// surface-native Conversation attached to outbound broker messages (Phase 11).
+// surface-native Conversation attached to outbound broker messages (Phase 11 / P5).
 //
 // Hub-derived internal keys ("thread:<project>:<ref>", "dm:...") are never
 // emitted as Conversation.ExternalRef:
 //   - Conversations on an external surface whose ExternalRef has the canonical
-//     "thread:<project>:<ref>" form emit the translated surface-native <ref>.
+//     "thread:<project>:<ref>" form emit the translated surface-native <ref>
+//     along with Surface, ParentRef, DisplayName, and Kind.
 //   - Native conversations, direct/dm:* conversations, and any ref that cannot
-//     be translated safely return nil so Conversation is omitted and plugins
-//     fall back to legacy Channel/ThreadID (while ConversationID is preserved).
+//     be translated safely emit {Surface: "native", Kind, DisplayName} with
+//     empty ExternalRef and ParentRef so Conversation is always present when
+//     ConversationID resolves and hub keys never cross the wire.
 func translateConversationForBroker(conv *store.Conversation) *messages.Conversation {
 	if conv == nil {
 		return nil
 	}
+	nativeFallback := func() *messages.Conversation {
+		return &messages.Conversation{
+			Surface:     "native",
+			DisplayName: conv.DisplayName,
+			Kind:        conv.Kind,
+		}
+	}
 	if conv.Surface == "" || conv.Surface == "native" {
-		return nil
+		// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+		// Google Chat thread conversations created via user-authenticated
+		// /agents/{id}/message with thread_ref are stored with Surface:"native",
+		// Kind:"group", ExternalRef:"thread:<project>:spaces/.../threads/...".
+		// Emit Surface:"gchat" with the stripped surface-native thread name so
+		// scion-chat-app posts in the right Google Chat thread while other
+		// plugins ignore gchat-surface copies and hub keys never cross the wire.
+		if nativeRef, ok := isNativeGoogleChatThreadConversation(conv); ok {
+			return &messages.Conversation{
+				Surface:     "gchat",
+				ExternalRef: nativeRef,
+				DisplayName: conv.DisplayName,
+				Kind:        conv.Kind,
+			}
+		}
+		return nativeFallback()
 	}
 	if conv.Kind == "direct" || strings.HasPrefix(conv.ExternalRef, "dm:") {
-		return nil
+		return nativeFallback()
 	}
 	if conv.ExternalRef == "" {
-		return nil
+		return nativeFallback()
 	}
 	extRef := conv.ExternalRef
 	if strings.HasPrefix(extRef, "thread:") {
 		_, nativeRef, err := messaging.ParseThreadConversationExternalRef(extRef)
 		if err != nil || nativeRef == "" {
-			return nil
+			return nativeFallback()
 		}
 		extRef = nativeRef
 	}
@@ -318,6 +376,7 @@ func translateConversationForBroker(conv *store.Conversation) *messages.Conversa
 		ExternalRef: extRef,
 		ParentRef:   conv.ParentRef,
 		DisplayName: conv.DisplayName,
+		Kind:        conv.Kind,
 	}
 }
 
@@ -361,7 +420,7 @@ func (s *Server) resolveBrokerInboundConversation(
 	ctx context.Context,
 	log *slog.Logger,
 	projectID, surface, externalRef, parentRef, displayName, defaultAgentID string,
-	legacyChannel, legacyThreadID string,
+	legacyChannel, legacyRef, legacyThreadID string,
 ) (*messaging.ConversationResult, error) {
 	newKey, keyErr := deriveBrokerInboundThreadKey(projectID, externalRef)
 	if keyErr != nil {
@@ -375,7 +434,7 @@ func (s *Server) resolveBrokerInboundConversation(
 		return nil, lookupErr
 	}
 	if errors.Is(lookupErr, store.ErrNotFound) || existingNew == nil {
-		if legacyConv, err := s.lookupLegacyPhase5Conversation(ctx, log, projectID, surface, externalRef, parentRef, newKey, legacyChannel, legacyThreadID); err != nil {
+		if legacyConv, err := s.lookupLegacyPhase5Conversation(ctx, log, projectID, surface, externalRef, parentRef, newKey, legacyChannel, legacyRef, legacyThreadID); err != nil {
 			return nil, err
 		} else if legacyConv != nil {
 			return &messaging.ConversationResult{
@@ -438,15 +497,21 @@ func isContainerScopedLegacyThreadID(externalRef, parentRef, legacyThreadID stri
 }
 
 // lookupLegacyPhase5Conversation performs a strictly read-only lookup for a
-// pre-P4 Phase-5 conversation row matching legacyThreadID. It never creates a
-// row and skips container-scoped legacy keys (where legacyThreadID equals
-// parentRef or the container portion of externalRef).
+// pre-P4 Phase-5 conversation row. It reads legacyRef (top-level legacy_ref)
+// first, falling back to legacyThreadID (message.thread_id) only when
+// legacyRef is empty. It never creates a row and skips container-scoped legacy
+// keys (where the chosen legacy key equals parentRef or the container portion
+// of externalRef).
 func (s *Server) lookupLegacyPhase5Conversation(
 	ctx context.Context,
 	log *slog.Logger,
-	projectID, surface, externalRef, parentRef, newKey, legacyChannel, legacyThreadID string,
+	projectID, surface, externalRef, parentRef, newKey, legacyChannel, legacyRef, legacyThreadID string,
 ) (*store.Conversation, error) {
-	if isContainerScopedLegacyThreadID(externalRef, parentRef, legacyThreadID) {
+	effectiveLegacyRef := legacyRef
+	if effectiveLegacyRef == "" {
+		effectiveLegacyRef = legacyThreadID
+	}
+	if isContainerScopedLegacyThreadID(externalRef, parentRef, effectiveLegacyRef) {
 		return nil, nil
 	}
 	type candidate struct {
@@ -472,14 +537,14 @@ func (s *Server) lookupLegacyPhase5Conversation(
 
 	legacySurface := surface
 	if legacyChannel != "" {
-		if mapped := messaging.ChannelToSurface(legacyChannel, log); mapped != "" {
+		if mapped := s.channelToSurface(legacyChannel, log); mapped != "" {
 			legacySurface = mapped
 		}
 	}
-	if legacyThreadID != "" {
-		addCandidate(legacySurface, legacyThreadID)
+	if effectiveLegacyRef != "" {
+		addCandidate(legacySurface, effectiveLegacyRef)
 		if legacySurface != surface {
-			addCandidate(surface, legacyThreadID)
+			addCandidate(surface, effectiveLegacyRef)
 		}
 	}
 
@@ -502,15 +567,24 @@ func (s *Server) lookupLegacyPhase5Conversation(
 }
 
 // enrichConversation populates msg.Conversation from the conversations table
-// when msg.ConversationID is set. It always overwrites any pre-existing
-// Conversation from the authoritative store row (translating stored thread
-// keys to surface-native refs or omitting Conversation for native/DM rows),
-// returns a shallow copy so callers' structs are never mutated, and preserves
-// ConversationID and all legacy fields (Channel, ThreadID, etc.) untouched for
-// older plugin binaries.
+// when msg.ConversationID resolves. It always overwrites any pre-existing
+// Conversation from the authoritative store row (translating external thread
+// keys to surface-native refs, or emitting {Surface: "native", Kind, DisplayName}
+// with empty refs for native/direct/untranslatable rows), clears any pre-set
+// Conversation when ConversationID is empty or the lookup fails, returns a
+// shallow copy so callers' structs are never mutated, and preserves
+// ConversationID and legacy fields untouched for older plugin binaries.
 func (p *MessageBrokerProxy) enrichConversation(ctx context.Context, msg *messages.StructuredMessage) *messages.StructuredMessage {
-	if msg == nil || msg.ConversationID == "" || p.store == nil {
-		return msg
+	if msg == nil {
+		return nil
+	}
+	if msg.ConversationID == "" || p.store == nil {
+		if msg.Conversation == nil {
+			return msg
+		}
+		cp := *msg
+		cp.Conversation = nil
+		return &cp
 	}
 	conv, err := p.store.GetConversation(ctx, msg.ConversationID)
 	if err != nil {
@@ -518,7 +592,12 @@ func (p *MessageBrokerProxy) enrichConversation(ctx context.Context, msg *messag
 			p.log.Warn("failed to load conversation for broker publish",
 				"conversation_id", msg.ConversationID, "error", err)
 		}
-		return msg
+		if msg.Conversation == nil {
+			return msg
+		}
+		cp := *msg
+		cp.Conversation = nil
+		return &cp
 	}
 	cp := *msg
 	cp.Conversation = translateConversationForBroker(conv)
@@ -976,7 +1055,6 @@ func (p *MessageBrokerProxy) deliverToUser(ctx context.Context, projectID, topic
 		Broadcasted: msg.Broadcasted,
 		AgentID:     agentID,
 		Channel:     msg.Channel,
-		ThreadID:    msg.ThreadID,
 		// This delivery *is* the dispatch; Ent defaults dispatch_state to
 		// "pending" if left unset (nc-promote-busy).
 		DispatchState: store.MessageDispatchDispatched,
@@ -1195,25 +1273,6 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 		convResult = &messaging.ConversationResult{
 			ConversationID: msg.ConversationID,
 		}
-	} else if msg.ThreadID != "" {
-		var threadOpts []messaging.ThreadConversationOption
-		if p.webChatStore != nil {
-			threadOpts = append(threadOpts, messaging.WithTopicLookup(p.webChatStore))
-		}
-		if surface := messaging.ChannelToSurface(msg.Channel, p.log); surface != "native" {
-			threadOpts = append(threadOpts, messaging.WithThreadSurface(surface))
-		}
-		// A25.6 F1/F3: msg.ThreadID may carry a dm: prefix, in which case
-		// this resolves as kind=="direct"; register both principals so
-		// the conversation is discoverable via `conversation list`.
-		threadOpts = append(threadOpts, messaging.WithThreadParticipants(p.store))
-		var convErr error
-		convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, p.store, p.log, msg.ThreadID, projectID, threadOpts...)
-		if convErr != nil {
-			messaging.WriteDenialMetrics.Inc("mb.user.thread")
-			p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
-			return false
-		}
 	} else if msg.SenderID != "" && msg.RecipientID != "" {
 		senderKind, sOK := messages.PrincipalKindFromAddress(msg.Sender)
 		recipientKind, rOK := messages.PrincipalKindFromAddress(msg.Recipient)
@@ -1235,12 +1294,52 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 				return false
 			}
 		} else {
-			p.log.Warn("skipping DM conversation resolution: principal kind undetermined",
+			p.log.Warn("cannot resolve DM conversation: principal kind undetermined",
 				"sender", msg.Sender, "sender_ok", sOK, "recipient", msg.Recipient, "recipient_ok", rOK)
 		}
 	}
 	if convResult != nil && storeMsg.ConversationID == "" {
 		storeMsg.ConversationID = convResult.ConversationID
+	}
+	// P5d keeps writing store.Message.ThreadID (stopping DB writes is P5e) even
+	// though StructuredMessage.ThreadID is gone from the wire. Agent lifecycle
+	// notifications (TypeStateChange or Status != "", e.g. WAITING_FOR_INPUT)
+	// intentionally leave ThreadID empty so subscribers like scion-a2a-bridge
+	// can distinguish agent-wide status notifications from direct replies.
+	if storeMsg.ThreadID == "" && msg.Type != messages.TypeStateChange && msg.Type != messages.TypeMention && msg.Status == "" {
+		switch {
+		case msg.Conversation != nil && msg.Conversation.Kind == "direct":
+			if senderKind, sOK := messages.PrincipalKindFromAddress(msg.Sender); sOK {
+				if recipientKind, rOK := messages.PrincipalKindFromAddress(msg.Recipient); rOK && msg.SenderID != "" && msg.RecipientID != "" {
+					if dmKey, err := messages.DMConversationKey(senderKind, msg.SenderID, recipientKind, msg.RecipientID); err == nil {
+						storeMsg.ThreadID = dmKey
+					}
+				}
+			}
+		case msg.Conversation != nil && msg.Conversation.ExternalRef != "":
+			storeMsg.ThreadID = msg.Conversation.ExternalRef
+		case convResult != nil && convResult.ExternalRef != "" && msg.Type != messages.TypeMention:
+			storeMsg.ThreadID = convResult.ExternalRef
+		case storeMsg.ConversationID != "" && p.store != nil:
+			if conv, err := p.store.GetConversation(ctx, storeMsg.ConversationID); err == nil && conv != nil {
+				if conv.Kind == "direct" {
+					storeMsg.ThreadID = conv.ExternalRef
+				} else if conv.ExternalRef != "" {
+					if _, nativeRef, pErr := messaging.ParseThreadConversationExternalRef(conv.ExternalRef); pErr == nil {
+						storeMsg.ThreadID = nativeRef
+					} else {
+						storeMsg.ThreadID = conv.ExternalRef
+					}
+				}
+			}
+		}
+	}
+	if msg.Channel == "web" && storeMsg.ConversationID == "" {
+		messaging.WriteDenialMetrics.Inc("mb.user.unresolved")
+		p.log.Error("native web message conversation could not be resolved, message not persisted",
+			"sender", msg.Sender, "sender_id", msg.SenderID,
+			"recipient", msg.Recipient, "recipient_id", msg.RecipientID)
+		return false
 	}
 	// DEF-141: Classification is a three-way decision on provenance,
 	// separated from the honouring block above. Honouring is gated on
@@ -1262,7 +1361,7 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 
 	default:
 		// No pre-resolved conversation — compare old-model vs new-model routing.
-		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, msg.RecipientID, msg.ThreadID)
+		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, msg.RecipientID, storeMsg.ThreadID)
 		convID := ""
 		actualRef := ""
 		if convResult != nil {
@@ -1280,9 +1379,13 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 	}
 	// DEF-3: Independent consistency check against prior messages, run off
 	// the delivery path with its own deadline.
+	consistencyThreadID := storeMsg.ThreadID
+	if strings.HasPrefix(consistencyThreadID, "dm:") {
+		consistencyThreadID = ""
+	}
 	messaging.GoConsistencyCheck(messaging.ConsistencyInput{
 		Store: p.store, Log: p.log, MessageID: storeMsg.ID, ConversationID: storeMsg.ConversationID,
-		ThreadID: msg.ThreadID, SenderID: msg.SenderID, RecipientID: msg.RecipientID,
+		ThreadID: consistencyThreadID, SenderID: msg.SenderID, RecipientID: msg.RecipientID,
 	}, func(ctx context.Context, in messaging.ConsistencyInput) {
 		if consistent := messaging.CheckConversationConsistency(ctx, in.Store, in.MessageID, in.ConversationID, in.ThreadID, in.SenderID, in.RecipientID, in.Log); !consistent {
 			in.Log.Warn("DEF-3: conversation consistency mismatch (user message from broker)",
@@ -1340,6 +1443,12 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 	msg = &copied
 	clearInboundClientEvent(msg)
 	msg.Metadata = messaging.StripReservedMetadata(msg.Metadata)
+	// Re-apply a hub-resolved sender time zone carried across the in-process
+	// broker boundary (ptone/scion#6917). HubStampedSenderTimezone is json:"-"
+	// so external/plugin traffic on the same bus cannot set it.
+	if msg.HubStampedSenderTimezone != "" && strings.HasPrefix(msg.Sender, "user:") {
+		msg.Metadata = applySenderTimezone(msg.Metadata, msg.HubStampedSenderTimezone, msg.HubStampedSenderTimezoneSource)
+	}
 
 	// A leading "!" in the message body acts as an inline interrupt signal:
 	// strip the prefix and promote to urgent so the harness is interrupted
@@ -1489,25 +1598,9 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 	// rendering can read it after persistence.
 	var convResult *messaging.ConversationResult
 	if !msg.Broadcasted {
-		if msg.ThreadID != "" {
-			var threadOpts []messaging.ThreadConversationOption
-			if p.webChatStore != nil {
-				threadOpts = append(threadOpts, messaging.WithTopicLookup(p.webChatStore))
-			}
-			if surface := messaging.ChannelToSurface(msg.Channel, p.log); surface != "native" {
-				threadOpts = append(threadOpts, messaging.WithThreadSurface(surface))
-			}
-			// A25.6 F1/F3: msg.ThreadID may carry a dm: prefix, in which case
-			// this resolves as kind=="direct"; register both principals so
-			// the conversation is discoverable via `conversation list`.
-			threadOpts = append(threadOpts, messaging.WithThreadParticipants(p.store))
-			var convErr error
-			convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, p.store, p.log, msg.ThreadID, projectID, threadOpts...)
-			if convErr != nil {
-				messaging.WriteDenialMetrics.Inc("mb.agent.thread")
-				p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
-				return
-			}
+		if msg.ConversationID != "" {
+			storeMsg.ConversationID = msg.ConversationID
+			convResult = &messaging.ConversationResult{ConversationID: msg.ConversationID}
 		} else if msg.SenderID != "" && agent.ID != "" {
 			if senderKind, ok := messages.PrincipalKindFromAddress(msg.Sender); ok {
 				var convErr error
@@ -1517,16 +1610,24 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 					p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
 					return
 				}
-			} else {
-				p.log.Warn("skipping DM conversation resolution: sender kind undetermined",
+			} else if msg.Type != messages.TypeSystem {
+				messaging.WriteDenialMetrics.Inc("mb.agent.dm")
+				p.log.Error("cannot resolve DM conversation: sender kind undetermined, message not persisted",
 					"sender", msg.Sender, "sender_id", msg.SenderID)
+				return
 			}
 		}
-		if convResult != nil {
+		if convResult != nil && storeMsg.ConversationID == "" {
 			storeMsg.ConversationID = convResult.ConversationID
 		}
+		if msg.Channel == "web" && storeMsg.ConversationID == "" {
+			messaging.WriteDenialMetrics.Inc("mb.agent.unresolved")
+			p.log.Error("native web message conversation could not be resolved, message not persisted",
+				"sender", msg.Sender, "sender_id", msg.SenderID, "agent_id", agent.ID)
+			return
+		}
 		// Always log divergence — even when convResult is nil, that is a divergence signal.
-		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, agent.ID, msg.ThreadID)
+		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, agent.ID, storeMsg.ThreadID)
 		convID := ""
 		actualRef := ""
 		if convResult != nil {
@@ -1545,7 +1646,7 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 		// off the delivery path with its own deadline.
 		messaging.GoConsistencyCheck(messaging.ConsistencyInput{
 			Store: p.store, Log: p.log, MessageID: storeMsg.ID, ConversationID: convID,
-			ThreadID: msg.ThreadID, SenderID: msg.SenderID, RecipientID: agent.ID,
+			ThreadID: storeMsg.ThreadID, SenderID: msg.SenderID, RecipientID: agent.ID,
 		}, func(ctx context.Context, in messaging.ConsistencyInput) {
 			if consistent := messaging.CheckConversationConsistency(ctx, in.Store, in.MessageID, in.ConversationID, in.ThreadID, in.SenderID, in.RecipientID, in.Log); !consistent {
 				in.Log.Warn("DEF-3: conversation consistency mismatch (agent message from broker)",
@@ -1561,10 +1662,11 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 	// Render the delivery envelope from the persisted message row and
 	// conversation result. The broker delivers DeliveryText verbatim.
 	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-		MessageID:  storeMsg.ID,
-		ConvResult: convResult,
-		Msg:        msg,
-		CreatedAt:  storeMsg.CreatedAt,
+		MessageID:     storeMsg.ID,
+		ConvResult:    convResult,
+		Msg:           msg,
+		CreatedAt:     storeMsg.CreatedAt,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, p.store, agent, storeMsg.ID),
 	})
 
 	// The hub's message record, written before the gate and the dispatch
@@ -1720,6 +1822,71 @@ func (p *MessageBrokerProxy) ListChannels() []eventbus.BusChannel {
 		return fb.BusChannels()
 	}
 	return nil
+}
+
+// declaredSurface returns the valid declared surface for a registered channel
+// (matching by RoutingKey first, then by spoke Name), or "" if none is declared.
+// When a spoke owns channel as its RoutingKey, that spoke is authoritative even
+// if it has no declared surface — we never fall through to a different spoke's
+// Name.
+func (p *MessageBrokerProxy) declaredSurface(channel string) string {
+	if p == nil || channel == "" {
+		return ""
+	}
+	channels := p.ListChannels()
+	for _, ch := range channels {
+		if ch.RoutingKey() == channel {
+			if ch.Surface != "" && messaging.IsValidSurface(ch.Surface) {
+				return ch.Surface
+			}
+			return ""
+		}
+	}
+	for _, ch := range channels {
+		if ch.Surface != "" && ch.Name == channel && messaging.IsValidSurface(ch.Surface) {
+			return ch.Surface
+		}
+	}
+	return ""
+}
+
+// ChannelToSurface maps channel to a conversation surface, consulting any
+// explicitly declared surface on the registered broker plugin before falling
+// back to messaging.ChannelToSurface.
+func (p *MessageBrokerProxy) ChannelToSurface(channel string, log *slog.Logger) string {
+	if s := p.declaredSurface(channel); s != "" {
+		return s
+	}
+	return messaging.ChannelToSurface(channel, log)
+}
+
+// ChannelToSurfaceStrict maps channel to a conversation surface without falling
+// back to "native" for unknown channels, consulting any explicitly declared
+// surface on the registered broker plugin before falling back to
+// messaging.ChannelToSurfaceStrict.
+func (p *MessageBrokerProxy) ChannelToSurfaceStrict(channel string) (string, error) {
+	if s := p.declaredSurface(channel); s != "" {
+		return s, nil
+	}
+	return messaging.ChannelToSurfaceStrict(channel)
+}
+
+// channelToSurface resolves a channel name to its conversation surface,
+// preferring any surface declared at broker plugin registration.
+func (s *Server) channelToSurface(channel string, log *slog.Logger) string {
+	if bp := s.GetMessageBrokerProxy(); bp != nil {
+		return bp.ChannelToSurface(channel, log)
+	}
+	return messaging.ChannelToSurface(channel, log)
+}
+
+// channelToSurfaceStrict resolves a channel name to its conversation surface
+// strictly, preferring any surface declared at broker plugin registration.
+func (s *Server) channelToSurfaceStrict(channel string) (string, error) {
+	if bp := s.GetMessageBrokerProxy(); bp != nil {
+		return bp.ChannelToSurfaceStrict(channel)
+	}
+	return messaging.ChannelToSurfaceStrict(channel)
 }
 
 // recipientSlug extracts the slug from a recipient identity string.

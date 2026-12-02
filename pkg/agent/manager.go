@@ -588,7 +588,20 @@ func (m *AgentManager) deleteResolved(ctx context.Context, agentName, sharerKey 
 		// The Hub project ID in ctx, when the caller set one, is the one
 		// the agent was started with; delete resolves the agent's state
 		// directory with it, as lookup does.
-		branchDeleted, err := DeleteHubAgentFiles(agentName, sharerKey, projectPath, api.HubProjectIDFromContext(ctx), removeBranch)
+		hubProjectID := api.HubProjectIDFromContext(ctx)
+		deleteHubFiles := DeleteHubAgentFiles
+		if api.IsForceDeleteFromContext(ctx) {
+			deleteHubFiles = DeleteHubAgentFilesForced
+		}
+		preDeleteImage := capturePreDeleteAgentImage(ctx, agentName, sharerKey, projectPath, hubProjectID)
+		branchDeleted, err := deleteHubFiles(agentName, sharerKey, projectPath, hubProjectID, removeBranch)
+		if err != nil && !errors.Is(err, ErrAgentProjectUnresolved) && !errors.Is(err, ErrAgentFilesDeleteRefused) && isDeleteRepairableErr(err) {
+			if m.repairAgentHomesForDelete(ctx, agentName, sharerKey, projectPath, hubProjectID, preDeleteImage) {
+				retryBranchDeleted, retryErr := deleteHubFiles(agentName, sharerKey, projectPath, hubProjectID, removeBranch)
+				branchDeleted = branchDeleted || retryBranchDeleted
+				err = retryErr
+			}
+		}
 		util.Debugf("delete: filesystem cleanup completed for agent %s", agentName)
 		if errors.Is(err, ErrAgentProjectUnresolved) {
 			// No project directory: none of the agent's files remain
@@ -691,11 +704,29 @@ func (m *AgentManager) Message(ctx context.Context, agentID, projectID string, m
 	return nil
 }
 
+// ErrAgentNotFound is returned when a message target cannot be found or has no
+// running container.
+var ErrAgentNotFound = errors.New("agent not found")
+
+// agentNotFoundError preserves the "agent '<id>' not found or not running"
+// message while allowing errors.Is(err, ErrAgentNotFound) to match it.
+type agentNotFoundError struct {
+	agentID string
+}
+
+func (e *agentNotFoundError) Error() string {
+	return fmt.Sprintf("agent '%s' not found or not running", e.agentID)
+}
+
+func (e *agentNotFoundError) Is(target error) bool {
+	return target == ErrAgentNotFound
+}
+
 // errNoRunningContainer formats the error returned when a message target
-// has no running container. It contains "not found" so the runtime broker
-// maps it to 404, matching deliverImmediate's own lookup failure.
+// has no running container. It matches ErrAgentNotFound via errors.Is so the
+// runtime broker maps it to 404 without substring matching.
 func errNoRunningContainer(agentID string) error {
-	return fmt.Errorf("agent '%s' not found or not running", agentID)
+	return &agentNotFoundError{agentID: agentID}
 }
 
 // checkDeliveryTarget performs one scoped runtime lookup (the same name and
@@ -1514,6 +1545,17 @@ func (m *AgentManager) deliver(ctx context.Context, d deliveryRequest) error {
 		// implementation that returns a zero value, which would paste the
 		// message without ever submitting it.
 		ds.SubmitKeys = config.DefaultDeliverySpec().SubmitKeys
+	}
+	if ds.EscapeJSONSlashCommands {
+		d.message = harness.EscapeJSONEnvelopeSlashCommands(d.message)
+		if len(d.parts) > 0 {
+			parts := make([]deliveryPart, len(d.parts))
+			for i, p := range d.parts {
+				p.text = harness.EscapeJSONEnvelopeSlashCommands(p.text)
+				parts[i] = p
+			}
+			d.parts = parts
+		}
 	}
 	err = m.deliverResolved(ctx, agent, h, ds, d)
 	if errors.Is(err, errDeliveryInFlight) {

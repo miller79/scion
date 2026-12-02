@@ -577,6 +577,28 @@ func TestTerminalKeyBar_RegisteredDefaultOff(t *testing.T) {
 	}
 }
 
+// TestAgentsColumnPicker_RegisteredDefaultOff pins web.agents_column_picker
+// (ptone/scion#9577): a presentation-only web gate, so it has only the web
+// layer, and it ships off.
+func TestAgentsColumnPicker_RegisteredDefaultOff(t *testing.T) {
+	entry, ok := Default().Lookup(AgentsColumnPicker)
+	if !ok {
+		t.Fatalf("compiled registry entry %q absent", AgentsColumnPicker)
+	}
+	if entry.Name != "web.agents_column_picker" {
+		t.Errorf("Name = %q, want web.agents_column_picker", entry.Name)
+	}
+	if entry.Default {
+		t.Error("Default = true, want false")
+	}
+	if len(entry.Layers) != 1 || entry.Layers[0] != LayerWeb {
+		t.Errorf("Layers = %v, want exactly LayerWeb", entry.Layers)
+	}
+	if entry.Stage != StageAlpha || entry.Issue != "ptone/scion#9577" || entry.Owner != "web" || entry.ReviewBy != "2027-02-27" {
+		t.Errorf("agents column picker experiment metadata mismatch: %+v", entry)
+	}
+}
+
 // TestAttachmentArtifacts_RegisteredDefaultOff pins hub.attachment_artifacts
 // (ptone/scion#4595): it gates the hub's attachment upload path and the web
 // surfaces of later phases, so it has both layers, and it ships off.
@@ -695,6 +717,9 @@ func TestAgentEditHeld_RegisteredDefaultOff(t *testing.T) {
 	}
 	if entry.Stage != StageAlpha || entry.Issue != "ptone/scion#3952" {
 		t.Errorf("held edits experiment metadata mismatch: %+v", entry)
+	}
+	if !strings.Contains(entry.Description, "secrets") || !strings.Contains(entry.Description, "all but secrets") {
+		t.Errorf("description must state that secrets edits stay pending even when the Runtime Broker re-renders at start (changedFields): %q", entry.Description)
 	}
 }
 
@@ -900,6 +925,28 @@ func TestSystemOneExperimentRegistered(t *testing.T) {
 	}
 }
 
+// TestSystemOneEvaluateExperimentRegistered pins hub.system_one_evaluate
+// (ptone/scion#10138): server-only layer, alpha, default off, requiring
+// hub.system_one.
+func TestSystemOneEvaluateExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(SystemOneEvaluate)
+	if !ok {
+		t.Fatalf("%s is not registered", SystemOneEvaluate)
+	}
+	if SystemOneEvaluate != "hub.system_one_evaluate" {
+		t.Fatalf("frozen name changed: %q", SystemOneEvaluate)
+	}
+	if e.Default {
+		t.Fatal("hub.system_one_evaluate must default to off")
+	}
+	if !e.HasLayer(LayerServer) || e.HasLayer(LayerWeb) {
+		t.Fatalf("must have only LayerServer, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#10138" || e.Stage != StageAlpha || e.Owner != "system-one" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
 // TestGitHubTriggersExperimentRegistered pins hub.github_triggers
 // (ptone/scion#836, Stage 3 §8.2): server+web layers, alpha, default off,
 // naming its requirement on hub.triggers.
@@ -925,6 +972,27 @@ func TestGitHubTriggersExperimentRegistered(t *testing.T) {
 	}
 }
 
+// TestJiraIntegrationExperimentRegistered pins hub.jira_integration
+// (ptone/scion#10054): server+web layers, alpha, default off.
+func TestJiraIntegrationExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(JiraIntegration)
+	if !ok {
+		t.Fatalf("%s is not registered", JiraIntegration)
+	}
+	if JiraIntegration != "hub.jira_integration" {
+		t.Fatalf("frozen name changed: %q", JiraIntegration)
+	}
+	if e.Default {
+		t.Fatal("hub.jira_integration must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Title != "Jira Cloud integration" || e.Issue != "ptone/scion#10054" || e.Stage != StageAlpha || e.Owner != "integrations" || e.ReviewBy != "2027-05-31" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
 // TestTriggersExperimentRegistered pins hub.triggers (ptone/scion#7961):
 // default-off alpha experiment gating both server routes/workers and web UI.
 func TestTriggersExperimentRegistered(t *testing.T) {
@@ -947,7 +1015,7 @@ func TestTriggersExperimentRegistered(t *testing.T) {
 }
 
 // TestMessagePoliciesExperimentRegistered pins hub.message_policies
-// (ptone/scion#8047): server-layer only and ships off by default.
+// (ptone/scion#8047): server+web layers and ships off by default.
 func TestMessagePoliciesExperimentRegistered(t *testing.T) {
 	e, ok := Default().Lookup(MessagePolicies)
 	if !ok {
@@ -959,8 +1027,8 @@ func TestMessagePoliciesExperimentRegistered(t *testing.T) {
 	if e.Default {
 		t.Fatal("hub.message_policies must default to off")
 	}
-	if !e.HasLayer(LayerServer) || e.HasLayer(LayerWeb) {
-		t.Fatalf("must be a server-layer (only) experiment, got %v", e.Layers)
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
 	}
 	if e.Issue != "ptone/scion#8047" || e.Stage != StageAlpha || e.Owner != "system-one" {
 		t.Fatalf("unexpected registration: %+v", e)

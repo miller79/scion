@@ -251,6 +251,7 @@ var (
 		{Name: "soft_delete_op_id", Type: field.TypeString, Nullable: true},
 		{Name: "activity_since", Type: field.TypeTime, Nullable: true},
 		{Name: "last_delivery_at", Type: field.TypeTime, Nullable: true},
+		{Name: "last_attached_at", Type: field.TypeTime, Nullable: true},
 		{Name: "idle_suspend_claim_until", Type: field.TypeTime, Nullable: true},
 		{Name: "project_id", Type: field.TypeUUID},
 	}
@@ -262,7 +263,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "agents_projects_agents",
-				Columns:    []*schema.Column{AgentsColumns[102]},
+				Columns:    []*schema.Column{AgentsColumns[103]},
 				RefColumns: []*schema.Column{ProjectsColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
@@ -281,17 +282,17 @@ var (
 			{
 				Name:    "agent_slug_project_id",
 				Unique:  true,
-				Columns: []*schema.Column{AgentsColumns[3], AgentsColumns[102]},
+				Columns: []*schema.Column{AgentsColumns[3], AgentsColumns[103]},
 			},
 			{
 				Name:    "agent_project_id_owner_id",
 				Unique:  false,
-				Columns: []*schema.Column{AgentsColumns[102], AgentsColumns[8]},
+				Columns: []*schema.Column{AgentsColumns[103], AgentsColumns[8]},
 			},
 			{
 				Name:    "agent_project_id_created_by",
 				Unique:  false,
-				Columns: []*schema.Column{AgentsColumns[102], AgentsColumns[7]},
+				Columns: []*schema.Column{AgentsColumns[103], AgentsColumns[7]},
 			},
 			{
 				Name:    "agent_owner_id_phase_activity",
@@ -1096,7 +1097,7 @@ var (
 		{Name: "id", Type: field.TypeUUID},
 		{Name: "code_hash", Type: field.TypeString, Unique: true},
 		{Name: "user_identifier", Type: field.TypeString},
-		{Name: "provider", Type: field.TypeEnum, Enums: []string{"telegram", "discord", "teams"}},
+		{Name: "provider", Type: field.TypeEnum, Enums: []string{"telegram", "discord", "teams", "slack"}},
 		{Name: "status", Type: field.TypeEnum, Enums: []string{"pending", "confirmed"}, Default: "pending"},
 		{Name: "user_id", Type: field.TypeString, Nullable: true},
 		{Name: "user_email", Type: field.TypeString, Nullable: true},
@@ -1227,6 +1228,16 @@ var (
 				Name:    "commandrequest_project_id_created_at",
 				Unique:  false,
 				Columns: []*schema.Column{CommandRequestsColumns[1], CommandRequestsColumns[30]},
+			},
+			{
+				Name:    "commandrequest_approver_user_id_resolved_at",
+				Unique:  false,
+				Columns: []*schema.Column{CommandRequestsColumns[13], CommandRequestsColumns[27]},
+			},
+			{
+				Name:    "commandrequest_approver_user_id_status_expires_at",
+				Unique:  false,
+				Columns: []*schema.Column{CommandRequestsColumns[13], CommandRequestsColumns[18], CommandRequestsColumns[31]},
 			},
 		},
 	}
@@ -1543,6 +1554,7 @@ var (
 		{Name: "choice_id", Type: field.TypeString, Size: 32},
 		{Name: "choice_label", Type: field.TypeString},
 		{Name: "other_text", Type: field.TypeString, Nullable: true, Size: 2147483647},
+		{Name: "comment", Type: field.TypeString, Nullable: true, Size: 2147483647},
 		{Name: "answered_by_user_id", Type: field.TypeString, Nullable: true},
 		{Name: "answered_by_name", Type: field.TypeString, Default: ""},
 		{Name: "answered_by_email", Type: field.TypeString, Default: ""},
@@ -1570,37 +1582,37 @@ var (
 			{
 				Name:    "decisionanswer_decision_row_id_provenance",
 				Unique:  true,
-				Columns: []*schema.Column{DecisionAnswersColumns[1], DecisionAnswersColumns[13]},
+				Columns: []*schema.Column{DecisionAnswersColumns[1], DecisionAnswersColumns[14]},
 			},
 			{
 				Name:    "decisionanswer_decision_row_id_idempotency_key",
 				Unique:  true,
-				Columns: []*schema.Column{DecisionAnswersColumns[1], DecisionAnswersColumns[22]},
+				Columns: []*schema.Column{DecisionAnswersColumns[1], DecisionAnswersColumns[23]},
 			},
 			{
 				Name:    "decisionanswer_project_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{DecisionAnswersColumns[2], DecisionAnswersColumns[26]},
+				Columns: []*schema.Column{DecisionAnswersColumns[2], DecisionAnswersColumns[27]},
 			},
 			{
 				Name:    "decisionanswer_project_id_asker_agent_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{DecisionAnswersColumns[2], DecisionAnswersColumns[3], DecisionAnswersColumns[26]},
+				Columns: []*schema.Column{DecisionAnswersColumns[2], DecisionAnswersColumns[3], DecisionAnswersColumns[27]},
 			},
 			{
 				Name:    "decisionanswer_response_message_id",
 				Unique:  false,
-				Columns: []*schema.Column{DecisionAnswersColumns[19]},
+				Columns: []*schema.Column{DecisionAnswersColumns[20]},
 			},
 			{
 				Name:    "decisionanswer_answered_by_user_id",
 				Unique:  false,
-				Columns: []*schema.Column{DecisionAnswersColumns[10]},
+				Columns: []*schema.Column{DecisionAnswersColumns[11]},
 			},
 			{
 				Name:    "decisionanswer_batch_id",
 				Unique:  false,
-				Columns: []*schema.Column{DecisionAnswersColumns[23]},
+				Columns: []*schema.Column{DecisionAnswersColumns[24]},
 			},
 			{
 				Name:    "decisionanswer_project_id",
@@ -1866,6 +1878,7 @@ var (
 		{Name: "scope_type", Type: field.TypeEnum, Enums: []string{"system", "project", "broker"}},
 		{Name: "scope_id", Type: field.TypeString, Default: ""},
 		{Name: "value", Type: field.TypeInt64},
+		{Name: "token_action", Type: field.TypeString, Nullable: true},
 		{Name: "created_by", Type: field.TypeString, Nullable: true, Default: ""},
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
@@ -1879,7 +1892,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "entitlement_bindings_limit_definitions_entitlement_bindings",
-				Columns:    []*schema.Column{EntitlementBindingsColumns[9]},
+				Columns:    []*schema.Column{EntitlementBindingsColumns[10]},
 				RefColumns: []*schema.Column{LimitDefinitionsColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
@@ -1888,7 +1901,7 @@ var (
 			{
 				Name:    "entitlementbinding_limit_definition_id_subject_type_subject_id_scope_type_scope_id",
 				Unique:  true,
-				Columns: []*schema.Column{EntitlementBindingsColumns[9], EntitlementBindingsColumns[1], EntitlementBindingsColumns[2], EntitlementBindingsColumns[3], EntitlementBindingsColumns[4]},
+				Columns: []*schema.Column{EntitlementBindingsColumns[10], EntitlementBindingsColumns[1], EntitlementBindingsColumns[2], EntitlementBindingsColumns[3], EntitlementBindingsColumns[4]},
 			},
 		},
 	}
@@ -2038,6 +2051,7 @@ var (
 		{Name: "file_entries", Type: field.TypeJSON},
 		{Name: "bundle_hash", Type: field.TypeString},
 		{Name: "token_scope", Type: field.TypeString, Default: "public"},
+		{Name: "etag", Type: field.TypeString, Default: ""},
 		{Name: "expires_at", Type: field.TypeTime},
 		{Name: "create_time", Type: field.TypeTime},
 	}
@@ -2055,7 +2069,7 @@ var (
 			{
 				Name:    "githubresolutioncache_expires_at",
 				Unique:  false,
-				Columns: []*schema.Column{GithubResolutionCacheColumns[7]},
+				Columns: []*schema.Column{GithubResolutionCacheColumns[8]},
 			},
 		},
 	}
@@ -2588,8 +2602,10 @@ var (
 		{Name: "delivery_outcome", Type: field.TypeString, Nullable: true, Size: 256},
 		{Name: "hold_until", Type: field.TypeTime, Nullable: true},
 		{Name: "hold_launch_id", Type: field.TypeString, Nullable: true, Size: 128},
+		{Name: "hold_kind", Type: field.TypeString, Nullable: true, Size: 32},
 		{Name: "not_reached", Type: field.TypeString, Nullable: true, Size: 32},
 		{Name: "not_reached_at", Type: field.TypeTime, Nullable: true},
+		{Name: "chat_v2_origin", Type: field.TypeBool, Default: false},
 		{Name: "channel", Type: field.TypeString, Nullable: true, Size: 64},
 		{Name: "thread_id", Type: field.TypeString, Nullable: true, Size: 256},
 		{Name: "conversation_id", Type: field.TypeUUID, Nullable: true},
@@ -2620,52 +2636,52 @@ var (
 			{
 				Name:    "message_created",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[32]},
+				Columns: []*schema.Column{MessagesColumns[34]},
 			},
 			{
 				Name:    "message_conversation_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[25]},
+				Columns: []*schema.Column{MessagesColumns[27]},
 			},
 			{
 				Name:    "message_conversation_id_conversation_seq",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[25], MessagesColumns[26]},
+				Columns: []*schema.Column{MessagesColumns[27], MessagesColumns[28]},
 			},
 			{
 				Name:    "message_conversation_id_channel_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[25], MessagesColumns[23], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[27], MessagesColumns[25], MessagesColumns[34], MessagesColumns[0]},
 			},
 			{
 				Name:    "message_thread_id_channel_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[24], MessagesColumns[23], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[26], MessagesColumns[25], MessagesColumns[34], MessagesColumns[0]},
 			},
 			{
 				Name:    "message_project_id_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[1], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[1], MessagesColumns[34], MessagesColumns[0]},
 			},
 			{
 				Name:    "message_sender_id_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[3], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[3], MessagesColumns[34], MessagesColumns[0]},
 			},
 			{
 				Name:    "message_recipient_id_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[5], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[5], MessagesColumns[34], MessagesColumns[0]},
 			},
 			{
 				Name:    "message_project_id_sender_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[1], MessagesColumns[2], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[1], MessagesColumns[2], MessagesColumns[34], MessagesColumns[0]},
 			},
 			{
 				Name:    "message_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[34], MessagesColumns[0]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "dispatch_state = 'pending'",
 				},
@@ -2673,7 +2689,7 @@ var (
 			{
 				Name:    "message_failed_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[34], MessagesColumns[0]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "dispatch_state = 'failed'",
 				},
@@ -2689,7 +2705,7 @@ var (
 			{
 				Name:    "message_awaiting_session_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[34], MessagesColumns[0]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "dispatch_state = 'awaiting_session'",
 				},
@@ -2697,7 +2713,7 @@ var (
 			{
 				Name:    "message_awaiting_session_recipient_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[5], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[5], MessagesColumns[34], MessagesColumns[0]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "dispatch_state = 'awaiting_session'",
 				},
@@ -2705,7 +2721,7 @@ var (
 			{
 				Name:    "message_sender_id_recipient_id_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[3], MessagesColumns[5], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[3], MessagesColumns[5], MessagesColumns[34], MessagesColumns[0]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "recipient_id IS NOT NULL",
 				},
@@ -2713,7 +2729,7 @@ var (
 			{
 				Name:    "message_thread_id_created_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagesColumns[24], MessagesColumns[32], MessagesColumns[0]},
+				Columns: []*schema.Column{MessagesColumns[26], MessagesColumns[34], MessagesColumns[0]},
 			},
 		},
 	}
@@ -2762,6 +2778,7 @@ var (
 		{Name: "violation_rule", Type: field.TypeString, Size: 2147483647},
 		{Name: "system_one_rule", Type: field.TypeString, Size: 2147483647, Default: ""},
 		{Name: "system_one_refs", Type: field.TypeJSON, Nullable: true},
+		{Name: "chain", Type: field.TypeJSON, Nullable: true},
 		{Name: "on_uncertain", Type: field.TypeString, Size: 16, Default: ""},
 		{Name: "on_failed", Type: field.TypeEnum, Enums: []string{"admit", "reject"}},
 		{Name: "on_failed_reasons", Type: field.TypeJSON, Nullable: true},
@@ -2810,6 +2827,7 @@ var (
 		{Name: "reason", Type: field.TypeString, Size: 2147483647, Default: ""},
 		{Name: "cel_error_reason", Type: field.TypeString, Size: 64, Default: ""},
 		{Name: "evaluation", Type: field.TypeString, Size: 2147483647, Default: ""},
+		{Name: "chain", Type: field.TypeString, Size: 2147483647, Default: ""},
 		{Name: "elapsed_ms", Type: field.TypeInt64, Default: 0},
 		{Name: "created_at", Type: field.TypeTime},
 	}
@@ -2822,17 +2840,17 @@ var (
 			{
 				Name:    "messagepolicydecision_project_id_policy_id_created_at_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagePolicyDecisionsColumns[1], MessagePolicyDecisionsColumns[2], MessagePolicyDecisionsColumns[18], MessagePolicyDecisionsColumns[0]},
+				Columns: []*schema.Column{MessagePolicyDecisionsColumns[1], MessagePolicyDecisionsColumns[2], MessagePolicyDecisionsColumns[19], MessagePolicyDecisionsColumns[0]},
 			},
 			{
 				Name:    "messagepolicydecision_project_id_created_at_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagePolicyDecisionsColumns[1], MessagePolicyDecisionsColumns[18], MessagePolicyDecisionsColumns[0]},
+				Columns: []*schema.Column{MessagePolicyDecisionsColumns[1], MessagePolicyDecisionsColumns[19], MessagePolicyDecisionsColumns[0]},
 			},
 			{
 				Name:    "messagepolicydecision_created_at_id",
 				Unique:  false,
-				Columns: []*schema.Column{MessagePolicyDecisionsColumns[18], MessagePolicyDecisionsColumns[0]},
+				Columns: []*schema.Column{MessagePolicyDecisionsColumns[19], MessagePolicyDecisionsColumns[0]},
 			},
 		},
 	}
@@ -2852,6 +2870,8 @@ var (
 		{Name: "supported_signals", Type: field.TypeJSON, Nullable: true},
 		{Name: "anomalous_count", Type: field.TypeInt64, Default: 0},
 		{Name: "schema_drift_detected", Type: field.TypeBool, Default: false},
+		{Name: "relocated_undelivered", Type: field.TypeInt64, Default: 0},
+		{Name: "relocated_hub_count", Type: field.TypeInt64, Default: 0},
 		{Name: "final_state", Type: field.TypeString, Default: "open"},
 		{Name: "updated_at", Type: field.TypeTime},
 	}
@@ -2874,12 +2894,12 @@ var (
 			{
 				Name:    "meterhealth_final_state_updated_at",
 				Unique:  false,
-				Columns: []*schema.Column{MeterHealthColumns[14], MeterHealthColumns[15]},
+				Columns: []*schema.Column{MeterHealthColumns[16], MeterHealthColumns[17]},
 			},
 			{
 				Name:    "meterhealth_updated_at",
 				Unique:  false,
-				Columns: []*schema.Column{MeterHealthColumns[15]},
+				Columns: []*schema.Column{MeterHealthColumns[17]},
 			},
 			{
 				Name:    "meterhealth_last_receipt_at_agent_id",
@@ -3170,9 +3190,11 @@ var (
 		{Name: "github_installation_id", Type: field.TypeInt64, Nullable: true},
 		{Name: "github_permissions", Type: field.TypeString, Nullable: true},
 		{Name: "github_app_status", Type: field.TypeString, Nullable: true},
+		{Name: "github_extra_repos", Type: field.TypeString, Nullable: true},
 		{Name: "git_identity", Type: field.TypeString, Nullable: true},
 		{Name: "cross_project_inbound", Type: field.TypeEnum, Enums: []string{"none", "members", "any"}, Default: "none"},
 		{Name: "cross_project_inbound_revision", Type: field.TypeInt64, Default: 1},
+		{Name: "settings_revision", Type: field.TypeInt64, Default: 1},
 		{Name: "system_one_allowed_instances", Type: field.TypeJSON, Nullable: true},
 	}
 	// ProjectsTable holds the schema information for the "projects" table.
@@ -3222,6 +3244,42 @@ var (
 				Name:    "projectcontributor_broker_id",
 				Unique:  false,
 				Columns: []*schema.Column{ProjectContributorsColumns[2]},
+			},
+		},
+	}
+	// ProjectGitSSHKeysColumns holds the columns for the "project_git_ssh_keys" table.
+	ProjectGitSSHKeysColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUUID},
+		{Name: "public_key", Type: field.TypeString, Size: 2147483647},
+		{Name: "fingerprint", Type: field.TypeString},
+		{Name: "key_type", Type: field.TypeString},
+		{Name: "version", Type: field.TypeInt, Default: 1},
+		{Name: "key_version", Type: field.TypeInt, Default: 1},
+		{Name: "created_by", Type: field.TypeString, Default: ""},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "rotated_at", Type: field.TypeTime, Nullable: true},
+		{Name: "known_hosts", Type: field.TypeString, Size: 2147483647, Default: ""},
+		{Name: "known_hosts_source", Type: field.TypeString, Default: ""},
+		{Name: "project_id", Type: field.TypeUUID, Unique: true},
+	}
+	// ProjectGitSSHKeysTable holds the schema information for the "project_git_ssh_keys" table.
+	ProjectGitSSHKeysTable = &schema.Table{
+		Name:       "project_git_ssh_keys",
+		Columns:    ProjectGitSSHKeysColumns,
+		PrimaryKey: []*schema.Column{ProjectGitSSHKeysColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "project_git_ssh_keys_projects_git_ssh_key",
+				Columns:    []*schema.Column{ProjectGitSSHKeysColumns[11]},
+				RefColumns: []*schema.Column{ProjectsColumns[0]},
+				OnDelete:   schema.Cascade,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "projectgitsshkey_project_id",
+				Unique:  true,
+				Columns: []*schema.Column{ProjectGitSSHKeysColumns[11]},
 			},
 		},
 	}
@@ -4358,6 +4416,49 @@ var (
 			},
 		},
 	}
+	// TrajectoryHarvestsColumns holds the columns for the "trajectory_harvests" table.
+	TrajectoryHarvestsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeString},
+		{Name: "harvest_id", Type: field.TypeString},
+		{Name: "hub_id", Type: field.TypeString},
+		{Name: "project_id", Type: field.TypeString},
+		{Name: "agent_id", Type: field.TypeString},
+		{Name: "broker_id", Type: field.TypeString},
+		{Name: "run_id", Type: field.TypeString, Nullable: true, Default: ""},
+		{Name: "trigger", Type: field.TypeString},
+		{Name: "outcome", Type: field.TypeString},
+		{Name: "trajectory", Type: field.TypeString},
+		{Name: "usage", Type: field.TypeString},
+		{Name: "segments_committed", Type: field.TypeInt, Default: 0},
+		{Name: "bytes_committed", Type: field.TypeInt64, Default: 0},
+		{Name: "pending_bytes", Type: field.TypeInt64, Default: 0},
+		{Name: "oldest_pending_at", Type: field.TypeTime, Nullable: true},
+		{Name: "usage_events_drained", Type: field.TypeInt, Default: 0},
+		{Name: "usage_events_pending", Type: field.TypeInt, Default: 0},
+		{Name: "error_code", Type: field.TypeString, Nullable: true, Default: ""},
+		{Name: "error", Type: field.TypeString, Nullable: true, Default: ""},
+		{Name: "started_at", Type: field.TypeTime},
+		{Name: "finished_at", Type: field.TypeTime},
+		{Name: "created_at", Type: field.TypeTime},
+	}
+	// TrajectoryHarvestsTable holds the schema information for the "trajectory_harvests" table.
+	TrajectoryHarvestsTable = &schema.Table{
+		Name:       "trajectory_harvests",
+		Columns:    TrajectoryHarvestsColumns,
+		PrimaryKey: []*schema.Column{TrajectoryHarvestsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "trajectoryharvest_agent_id_harvest_id",
+				Unique:  true,
+				Columns: []*schema.Column{TrajectoryHarvestsColumns[4], TrajectoryHarvestsColumns[1]},
+			},
+			{
+				Name:    "trajectoryharvest_agent_id_created_at",
+				Unique:  false,
+				Columns: []*schema.Column{TrajectoryHarvestsColumns[4], TrajectoryHarvestsColumns[21]},
+			},
+		},
+	}
 	// TrajectorySegmentsColumns holds the columns for the "trajectory_segments" table.
 	TrajectorySegmentsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeString},
@@ -4374,9 +4475,14 @@ var (
 		{Name: "byte_end", Type: field.TypeInt64},
 		{Name: "raw_sha256", Type: field.TypeString},
 		{Name: "compressed_size", Type: field.TypeInt64},
+		{Name: "charged_bytes", Type: field.TypeInt64, Default: 0},
 		{Name: "compressed_sha256", Type: field.TypeString},
 		{Name: "incomplete_tail", Type: field.TypeBool, Default: false},
 		{Name: "session_id", Type: field.TypeString, Nullable: true, Default: ""},
+		{Name: "artifact_size", Type: field.TypeInt64, Nullable: true},
+		{Name: "artifact_sha256", Type: field.TypeString, Nullable: true},
+		{Name: "snapshot_method", Type: field.TypeString, Nullable: true},
+		{Name: "upload_source", Type: field.TypeString, Default: "agent"},
 		{Name: "object_path", Type: field.TypeString},
 		{Name: "manifest_path", Type: field.TypeString, Nullable: true, Default: ""},
 		{Name: "status", Type: field.TypeString, Default: "pending"},
@@ -4404,7 +4510,7 @@ var (
 			{
 				Name:    "trajectorysegment_agent_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{TrajectorySegmentsColumns[4], TrajectorySegmentsColumns[21]},
+				Columns: []*schema.Column{TrajectorySegmentsColumns[4], TrajectorySegmentsColumns[26]},
 			},
 		},
 	}
@@ -4445,6 +4551,7 @@ var (
 		{Name: "coalesce_window_seconds", Type: field.TypeInt, Default: 0},
 		{Name: "max_fires_per_minute", Type: field.TypeInt, Default: 0},
 		{Name: "max_concurrent_dispatches", Type: field.TypeInt, Default: 0},
+		{Name: "notify", Type: field.TypeString, Nullable: true, Size: 2147483647},
 		{Name: "status", Type: field.TypeString, Default: "active"},
 		{Name: "status_reason", Type: field.TypeString, Nullable: true},
 		{Name: "last_fire_at", Type: field.TypeTime, Nullable: true},
@@ -4480,7 +4587,7 @@ var (
 			{
 				Name:    "trigger_project_id_source_kind_source_id_status",
 				Unique:  false,
-				Columns: []*schema.Column{TriggersColumns[16], TriggersColumns[19], TriggersColumns[20], TriggersColumns[35]},
+				Columns: []*schema.Column{TriggersColumns[16], TriggersColumns[19], TriggersColumns[20], TriggersColumns[36]},
 			},
 			{
 				Name:    "trigger_initiator_principal_id",
@@ -4667,6 +4774,101 @@ var (
 			},
 		},
 	}
+	// UploadSessionsColumns holds the columns for the "upload_sessions" table.
+	UploadSessionsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeString},
+		{Name: "hub_id", Type: field.TypeString},
+		{Name: "owner_kind", Type: field.TypeString},
+		{Name: "owner_id", Type: field.TypeString},
+		{Name: "target_kind", Type: field.TypeEnum, Enums: []string{"chat_attachment", "workspace", "shared_dir"}},
+		{Name: "scope_project_id", Type: field.TypeString, Nullable: true},
+		{Name: "scope_shared_dir", Type: field.TypeString, Nullable: true},
+		{Name: "dest_path", Type: field.TypeString, Nullable: true},
+		{Name: "overwrite", Type: field.TypeBool, Default: false},
+		{Name: "file_name", Type: field.TypeString},
+		{Name: "media_type", Type: field.TypeString, Default: ""},
+		{Name: "declared_size", Type: field.TypeInt64},
+		{Name: "received", Type: field.TypeInt64, Default: 0},
+		{Name: "hash_state", Type: field.TypeBytes, Nullable: true},
+		{Name: "head", Type: field.TypeBytes, Nullable: true},
+		{Name: "parts", Type: field.TypeJSON, Nullable: true},
+		{Name: "staging_ref", Type: field.TypeString},
+		{Name: "state", Type: field.TypeEnum, Enums: []string{"uploading", "finalizing", "completed", "failed", "aborted", "expired"}, Default: "uploading"},
+		{Name: "lease_token", Type: field.TypeString, Nullable: true},
+		{Name: "lease_until", Type: field.TypeTime, Nullable: true},
+		{Name: "takeovers", Type: field.TypeInt, Default: 0},
+		{Name: "result", Type: field.TypeJSON, Nullable: true},
+		{Name: "artifact_id", Type: field.TypeString, Nullable: true},
+		{Name: "idle_expires_at", Type: field.TypeTime},
+		{Name: "hard_expires_at", Type: field.TypeTime},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+	}
+	// UploadSessionsTable holds the schema information for the "upload_sessions" table.
+	UploadSessionsTable = &schema.Table{
+		Name:       "upload_sessions",
+		Columns:    UploadSessionsColumns,
+		PrimaryKey: []*schema.Column{UploadSessionsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "uploadsession_owner_kind_owner_id_state",
+				Unique:  false,
+				Columns: []*schema.Column{UploadSessionsColumns[2], UploadSessionsColumns[3], UploadSessionsColumns[17]},
+			},
+			{
+				Name:    "uploadsession_state_idle_expires_at",
+				Unique:  false,
+				Columns: []*schema.Column{UploadSessionsColumns[17], UploadSessionsColumns[23]},
+			},
+			{
+				Name:    "uploadsession_state_hard_expires_at",
+				Unique:  false,
+				Columns: []*schema.Column{UploadSessionsColumns[17], UploadSessionsColumns[24]},
+			},
+		},
+	}
+	// UsageBudgetStateColumns holds the columns for the "usage_budget_state" table.
+	UsageBudgetStateColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUUID},
+		{Name: "limit_definition_id", Type: field.TypeUUID},
+		{Name: "scope_kind", Type: field.TypeString},
+		{Name: "scope_id", Type: field.TypeString},
+		{Name: "project_scope_id", Type: field.TypeString, Default: ""},
+		{Name: "window_start_utc", Type: field.TypeTime},
+		{Name: "window_end_utc", Type: field.TypeTime},
+		{Name: "state", Type: field.TypeString, Default: "ok"},
+		{Name: "consumed_at_eval", Type: field.TypeInt64, Default: 0},
+		{Name: "cap_at_eval", Type: field.TypeInt64, Default: 0},
+		{Name: "thresholds_notified", Type: field.TypeInt64, Default: 0},
+		{Name: "ack_anomalous_through", Type: field.TypeTime, Nullable: true},
+		{Name: "override_until", Type: field.TypeTime, Nullable: true},
+		{Name: "state_version", Type: field.TypeInt64, Default: 1},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+	}
+	// UsageBudgetStateTable holds the schema information for the "usage_budget_state" table.
+	UsageBudgetStateTable = &schema.Table{
+		Name:       "usage_budget_state",
+		Columns:    UsageBudgetStateColumns,
+		PrimaryKey: []*schema.Column{UsageBudgetStateColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "usage_budget_state_key",
+				Unique:  true,
+				Columns: []*schema.Column{UsageBudgetStateColumns[1], UsageBudgetStateColumns[2], UsageBudgetStateColumns[3], UsageBudgetStateColumns[4], UsageBudgetStateColumns[5]},
+			},
+			{
+				Name:    "usagebudgetstate_window_end_utc",
+				Unique:  false,
+				Columns: []*schema.Column{UsageBudgetStateColumns[6]},
+			},
+			{
+				Name:    "usage_budget_state_scope_window",
+				Unique:  false,
+				Columns: []*schema.Column{UsageBudgetStateColumns[2], UsageBudgetStateColumns[3], UsageBudgetStateColumns[4], UsageBudgetStateColumns[5]},
+			},
+		},
+	}
 	// UsageEventsColumns holds the columns for the "usage_events" table.
 	UsageEventsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeUUID},
@@ -4754,6 +4956,82 @@ var (
 				Name:    "usageevent_event_ts",
 				Unique:  false,
 				Columns: []*schema.Column{UsageEventsColumns[28]},
+			},
+		},
+	}
+	// UsageGroupBudgetSeedsColumns holds the columns for the "usage_group_budget_seeds" table.
+	UsageGroupBudgetSeedsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUUID},
+		{Name: "group_id", Type: field.TypeString},
+		{Name: "activated_at", Type: field.TypeTime},
+		{Name: "seed_from_utc", Type: field.TypeTime},
+		{Name: "cutoff_at", Type: field.TypeTime},
+		{Name: "ended_at", Type: field.TypeTime, Nullable: true},
+		{Name: "frozen_member_ids", Type: field.TypeJSON, Nullable: true},
+		{Name: "member_snapshot_set", Type: field.TypeBool, Default: false},
+		{Name: "finalized", Type: field.TypeBool, Default: false},
+		{Name: "state_version", Type: field.TypeInt64, Default: 1},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+	}
+	// UsageGroupBudgetSeedsTable holds the schema information for the "usage_group_budget_seeds" table.
+	UsageGroupBudgetSeedsTable = &schema.Table{
+		Name:       "usage_group_budget_seeds",
+		Columns:    UsageGroupBudgetSeedsColumns,
+		PrimaryKey: []*schema.Column{UsageGroupBudgetSeedsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "usage_group_budget_seeds_group_act_idx",
+				Unique:  true,
+				Columns: []*schema.Column{UsageGroupBudgetSeedsColumns[1], UsageGroupBudgetSeedsColumns[2]},
+			},
+			{
+				Name:    "usage_group_budget_seeds_group_ended_idx",
+				Unique:  false,
+				Columns: []*schema.Column{UsageGroupBudgetSeedsColumns[1], UsageGroupBudgetSeedsColumns[5]},
+			},
+			{
+				Name:    "usage_group_budget_seeds_incomplete_idx",
+				Unique:  false,
+				Columns: []*schema.Column{UsageGroupBudgetSeedsColumns[8], UsageGroupBudgetSeedsColumns[4]},
+			},
+		},
+	}
+	// UsageGroupRollupsDailyColumns holds the columns for the "usage_group_rollups_daily" table.
+	UsageGroupRollupsDailyColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUUID},
+		{Name: "day_utc", Type: field.TypeTime},
+		{Name: "group_id", Type: field.TypeString},
+		{Name: "project_scope_id", Type: field.TypeString, Default: ""},
+		{Name: "origin", Type: field.TypeString},
+		{Name: "tokens_summable", Type: field.TypeInt64, Default: 0},
+		{Name: "input", Type: field.TypeInt64, Default: 0},
+		{Name: "output", Type: field.TypeInt64, Default: 0},
+		{Name: "cache_read", Type: field.TypeInt64, Default: 0},
+		{Name: "cache_write", Type: field.TypeInt64, Default: 0},
+		{Name: "calls", Type: field.TypeInt64, Default: 0},
+		{Name: "events", Type: field.TypeInt64, Default: 0},
+	}
+	// UsageGroupRollupsDailyTable holds the schema information for the "usage_group_rollups_daily" table.
+	UsageGroupRollupsDailyTable = &schema.Table{
+		Name:       "usage_group_rollups_daily",
+		Columns:    UsageGroupRollupsDailyColumns,
+		PrimaryKey: []*schema.Column{UsageGroupRollupsDailyColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "usage_group_rollups_daily_key",
+				Unique:  true,
+				Columns: []*schema.Column{UsageGroupRollupsDailyColumns[1], UsageGroupRollupsDailyColumns[2], UsageGroupRollupsDailyColumns[3], UsageGroupRollupsDailyColumns[4]},
+			},
+			{
+				Name:    "usagegrouprollupdaily_group_id_project_scope_id_day_utc",
+				Unique:  false,
+				Columns: []*schema.Column{UsageGroupRollupsDailyColumns[2], UsageGroupRollupsDailyColumns[3], UsageGroupRollupsDailyColumns[1]},
+			},
+			{
+				Name:    "usagegrouprollupdaily_day_utc",
+				Unique:  false,
+				Columns: []*schema.Column{UsageGroupRollupsDailyColumns[1]},
 			},
 		},
 	}
@@ -5325,6 +5603,7 @@ var (
 		PolicyBindingsTable,
 		ProjectsTable,
 		ProjectContributorsTable,
+		ProjectGitSSHKeysTable,
 		ProjectPreStartHooksTable,
 		ProjectSyncStateTable,
 		ProjectVisitorExclusionsTable,
@@ -5353,12 +5632,17 @@ var (
 		TestInfraMarkerTable,
 		ThreadGroupsTable,
 		ThreadGroupMembersTable,
+		TrajectoryHarvestsTable,
 		TrajectorySegmentsTable,
 		TriggersTable,
 		TriggerEventsTable,
 		TriggerFiresTable,
 		TriggerSubjectClaimsTable,
+		UploadSessionsTable,
+		UsageBudgetStateTable,
 		UsageEventsTable,
+		UsageGroupBudgetSeedsTable,
+		UsageGroupRollupsDailyTable,
 		UsageReservationsTable,
 		UsageRollupsDailyTable,
 		UsageRollupsHourlyTable,
@@ -5583,6 +5867,10 @@ func init() {
 	ProjectContributorsTable.Annotation = &entsql.Annotation{
 		Table: "project_contributors",
 	}
+	ProjectGitSSHKeysTable.ForeignKeys[0].RefTable = ProjectsTable
+	ProjectGitSSHKeysTable.Annotation = &entsql.Annotation{
+		Table: "project_git_ssh_keys",
+	}
 	ProjectPreStartHooksTable.Annotation = &entsql.Annotation{
 		Table: "project_pre_start_hooks",
 	}
@@ -5656,6 +5944,9 @@ func init() {
 	ThreadGroupMembersTable.Annotation = &entsql.Annotation{
 		Table: "thread_group_members",
 	}
+	TrajectoryHarvestsTable.Annotation = &entsql.Annotation{
+		Table: "trajectory_harvests",
+	}
 	TrajectorySegmentsTable.Annotation = &entsql.Annotation{
 		Table: "trajectory_segments",
 	}
@@ -5674,9 +5965,21 @@ func init() {
 	TriggerSubjectClaimsTable.Annotation = &entsql.Annotation{
 		Table: "trigger_subject_claims",
 	}
+	UploadSessionsTable.Annotation = &entsql.Annotation{
+		Table: "upload_sessions",
+	}
+	UsageBudgetStateTable.Annotation = &entsql.Annotation{
+		Table: "usage_budget_state",
+	}
 	UsageEventsTable.ForeignKeys[0].RefTable = RunAttributionTable
 	UsageEventsTable.Annotation = &entsql.Annotation{
 		Table: "usage_events",
+	}
+	UsageGroupBudgetSeedsTable.Annotation = &entsql.Annotation{
+		Table: "usage_group_budget_seeds",
+	}
+	UsageGroupRollupsDailyTable.Annotation = &entsql.Annotation{
+		Table: "usage_group_rollups_daily",
 	}
 	UsageReservationsTable.ForeignKeys[0].RefTable = LimitDefinitionsTable
 	UsageRollupsDailyTable.Annotation = &entsql.Annotation{

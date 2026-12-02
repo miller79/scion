@@ -188,7 +188,8 @@ func TestHandleBrokerInbound_RejectsNonRunningAgent(t *testing.T) {
 			// Build broker inbound request with a user: sender that resolves.
 			topic := "scion.project." + project.ID + ".agent." + agent.Slug + ".messages"
 			payload := inboundMessageRequest{
-				Topic: topic,
+				Surface: "discord",
+				Topic:   topic,
 				Message: &messages.StructuredMessage{
 					Version:   messages.Version,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -205,7 +206,7 @@ func TestHandleBrokerInbound_RejectsNonRunningAgent(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			// Inject broker identity directly to bypass HMAC middleware.
-			req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+			req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 			rec := httptest.NewRecorder()
 			srv.mux.ServeHTTP(rec, req)
@@ -320,12 +321,13 @@ func TestHandleBrokerInbound_ConversationResolution(t *testing.T) {
 			wantConv:    true,
 		},
 		{
-			name:        "no conversation fields - passes through",
+			name:        "no conversation fields - missing surface rejected",
 			surface:     "",
 			externalRef: "",
 			parentRef:   "",
-			wantStatus:  http.StatusServiceUnavailable,
+			wantStatus:  http.StatusBadRequest,
 			wantConv:    false,
+			wantErrMsg:  "surface is required",
 		},
 		{
 			name:        "AC-8 regression: external_ref without surface rejected",
@@ -334,7 +336,7 @@ func TestHandleBrokerInbound_ConversationResolution(t *testing.T) {
 			parentRef:   "",
 			wantStatus:  http.StatusBadRequest,
 			wantConv:    false,
-			wantErrMsg:  "external_ref requires surface to be set",
+			wantErrMsg:  "surface is required",
 		},
 	}
 
@@ -345,7 +347,7 @@ func TestHandleBrokerInbound_ConversationResolution(t *testing.T) {
 				Message: &messages.StructuredMessage{
 					Version:   messages.Version,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
-					Channel:   "discord",
+					Channel:   tt.surface,
 					Sender:    senderRef,
 					Recipient: "agent:" + agent.Slug,
 					Msg:       "hello",
@@ -360,7 +362,7 @@ func TestHandleBrokerInbound_ConversationResolution(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
-			req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+			req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 			rec := httptest.NewRecorder()
 			srv.mux.ServeHTTP(rec, req)
@@ -480,7 +482,7 @@ func TestHandleBrokerInbound_ConversationResolution_PerPlugin_Regression(t *test
 
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
-			req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+			req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 			rec := httptest.NewRecorder()
 			srv.mux.ServeHTTP(rec, req)
@@ -488,7 +490,7 @@ func TestHandleBrokerInbound_ConversationResolution_PerPlugin_Regression(t *test
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			var errResp ErrorResponse
 			require.NoError(t, json.NewDecoder(rec.Body).Decode(&errResp))
-			assert.Contains(t, errResp.Error.Message, "external_ref requires surface to be set")
+			assert.Contains(t, errResp.Error.Message, "surface is required")
 		})
 	}
 }
@@ -542,7 +544,8 @@ func TestHandleBrokerInbound_AllowsRunningAgent(t *testing.T) {
 	// Build broker inbound request with a user: sender that resolves.
 	topic := "scion.project." + project.ID + ".agent." + agent.Slug + ".messages"
 	payload := inboundMessageRequest{
-		Topic: topic,
+		Surface: "discord",
+		Topic:   topic,
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -558,7 +561,7 @@ func TestHandleBrokerInbound_AllowsRunningAgent(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -598,7 +601,8 @@ func TestHandleBrokerInbound_AgentSenderDenied(t *testing.T) {
 
 	topic := "scion.project." + project.ID + ".agent." + agent.Slug + ".messages"
 	payload := inboundMessageRequest{
-		Topic: topic,
+		Surface: "discord",
+		Topic:   topic,
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -614,7 +618,7 @@ func TestHandleBrokerInbound_AgentSenderDenied(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -660,7 +664,8 @@ func TestHandleBrokerInbound_UnmappedExternalSenderDenied(t *testing.T) {
 
 	topic := "scion.project." + project.ID + ".agent." + agent.Slug + ".messages"
 	payload := inboundMessageRequest{
-		Topic: topic,
+		Surface: "discord",
+		Topic:   topic,
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -676,7 +681,7 @@ func TestHandleBrokerInbound_UnmappedExternalSenderDenied(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -757,7 +762,8 @@ func TestHandleBrokerInbound_CrossChannelDM_AdvancesSenderReadState(t *testing.T
 
 	topic := "scion.project." + project.ID + ".agent." + agent.Slug + ".messages"
 	payload := inboundMessageRequest{
-		Topic: topic,
+		Topic:   topic,
+		Surface: "discord",
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -766,7 +772,6 @@ func TestHandleBrokerInbound_CrossChannelDM_AdvancesSenderReadState(t *testing.T
 			Recipient: "agent:" + agent.Slug,
 			Msg:       "hello from discord",
 			Type:      messages.TypeInstruction,
-			ThreadID:  dmKey,
 		},
 	}
 	body, err := json.Marshal(payload)
@@ -774,7 +779,7 @@ func TestHandleBrokerInbound_CrossChannelDM_AdvancesSenderReadState(t *testing.T
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -905,7 +910,8 @@ func TestHandleBrokerInbound_MentionCoAddressees(t *testing.T) {
 		coAddressees, _ := json.Marshal([]string{"coder", "reviewer"})
 
 		payload := inboundMessageRequest{
-			Topic: topic,
+			Surface: "discord",
+			Topic:   topic,
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -926,7 +932,7 @@ func TestHandleBrokerInbound_MentionCoAddressees(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 		rec := httptest.NewRecorder()
 		srv.mux.ServeHTTP(rec, req)
@@ -987,7 +993,8 @@ func TestHandleBrokerInbound_MentionCoAddressees(t *testing.T) {
 		callsBefore := len(dispatcher.getCalls())
 
 		payload := inboundMessageRequest{
-			Topic: topic,
+			Surface: "discord",
+			Topic:   topic,
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -1010,7 +1017,7 @@ func TestHandleBrokerInbound_MentionCoAddressees(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 		rec := httptest.NewRecorder()
 		srv.mux.ServeHTTP(rec, req)
@@ -1150,7 +1157,7 @@ func TestHandleBrokerInbound_SurfaceExternalRefWithoutLegacyFields(t *testing.T)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -1226,12 +1233,13 @@ func TestHandleBrokerInbound_LegacyChannelThreadIDOnly(t *testing.T) {
 
 	// Old plugin binary sends only legacy Channel + ThreadID (no Surface/ExternalRef).
 	payload := inboundMessageRequest{
-		Topic: "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+		Topic:       "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+		Surface:     "slack",
+		ExternalRef: "C9999:1700000001.000200",
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 			Channel:   "slack",
-			ThreadID:  "C9999:1700000001.000200",
 			Sender:    "user:" + user.Email,
 			Recipient: "agent:" + agent.Slug,
 			Msg:       "hello from legacy plugin binary",
@@ -1243,7 +1251,7 @@ func TestHandleBrokerInbound_LegacyChannelThreadIDOnly(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -1317,7 +1325,7 @@ func TestHandleBrokerInbound_ParentRefWithoutExternalRef(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -1433,7 +1441,7 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 		require.NoError(t, err)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 		rec := httptest.NewRecorder()
 		srv.mux.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -1497,11 +1505,11 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 			Surface:     "discord",
 			ExternalRef: "777777777777777777",
 			ParentRef:   "200000000000000001",
+			LegacyRef:   "777777777777777777",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "discord",
-				ThreadID:  "777777777777777777",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "hello from discord thread",
@@ -1515,18 +1523,15 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 		inboundConvID := msgs.Items[0].ConversationID
 		require.NotEmpty(t, inboundConvID)
 
-		// 2. Real agent outbound reply via `--channel discord --thread-id 777777777777777777`.
+		// 2. Legacy `--channel discord --thread-id ...` is rejected with 400 under P5d.
 		rrThread := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
 			Recipient: "user:" + user.Email,
 			Msg:       "reply via --channel/--thread-id",
 			Channel:   "discord",
 			ThreadID:  "777777777777777777",
 		})
-		require.Equal(t, http.StatusOK, rrThread.Code, "body: %s", rrThread.Body.String())
-		var threadResp map[string]any
-		require.NoError(t, json.Unmarshal(rrThread.Body.Bytes(), &threadResp))
-		assert.Equal(t, inboundConvID, threadResp["conversation_id"],
-			"inbound Discord thread and real outbound --thread-id reply must share one conversation")
+		require.Equal(t, http.StatusBadRequest, rrThread.Code, "body: %s", rrThread.Body.String())
+		assert.Contains(t, rrThread.Body.String(), ErrCodeLegacyMessageField)
 
 		// 3. Real agent outbound reply via conversation ref `conv:<id>`.
 		rrConv := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
@@ -1547,7 +1552,8 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 		// 1. Inbound Telegram private-chat message (no forum topic, so
 		// telegramInboundConversation omits surface/external_ref and ThreadID is empty).
 		postInbound(t, srv, inboundMessageRequest{
-			Topic: "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+			Surface: "telegram",
+			Topic:   "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -1577,7 +1583,6 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 		rrDM := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
 			Recipient: "user:" + user.Email,
 			Msg:       "direct reply to telegram user",
-			Channel:   "telegram",
 		})
 		require.Equal(t, http.StatusOK, rrDM.Code, "body: %s", rrDM.Body.String())
 		var dmResp map[string]any
@@ -1596,11 +1601,11 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 			Surface:     "telegram",
 			ExternalRef: "42",
 			ParentRef:   "-100123456",
+			LegacyRef:   "42",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "telegram",
-				ThreadID:  "42",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "hello from telegram forum topic 42",
@@ -1617,12 +1622,10 @@ func TestHandleBrokerInbound_R1_InboundAndOutboundShareConversation(t *testing.T
 		inboundConvID := msgs.Items[0].ConversationID
 		require.NotEmpty(t, inboundConvID)
 
-		// 2. Real agent outbound reply via `--channel telegram --thread-id 42`.
+		// 2. Real agent outbound reply via `conv:<id>` shares the same conversation.
 		rrTopic := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
-			Recipient: "user:" + user.Email,
-			Msg:       "reply on telegram forum topic 42",
-			Channel:   "telegram",
-			ThreadID:  "42",
+			ConversationRef: "conv:" + inboundConvID,
+			Msg:             "reply on telegram forum topic 42",
 		})
 		require.Equal(t, http.StatusOK, rrTopic.Code, "body: %s", rrTopic.Body.String())
 		var topicResp map[string]any
@@ -1691,7 +1694,7 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 		require.NoError(t, err)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 		rec := httptest.NewRecorder()
 		srv.mux.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -1755,11 +1758,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 				Surface:     tc.surface,
 				ExternalRef: tc.p4ExternalRef,
 				ParentRef:   tc.p4ParentRef,
+				LegacyRef:   tc.msgThreadID,
 				Message: &messages.StructuredMessage{
 					Version:   messages.Version,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 					Channel:   tc.msgChannel,
-					ThreadID:  tc.msgThreadID,
 					Sender:    "user:" + user.Email,
 					Recipient: "agent:" + agent.Slug,
 					Msg:       "follow-up in pre-p4 thread",
@@ -1804,11 +1807,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "slack",
 			ExternalRef: "C0123ABC:1700000000.000100",
 			ParentRef:   "C0123ABC",
+			LegacyRef:   "1700000000.000100",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "slack",
-				ThreadID:  "1700000000.000100",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "new key should win",
@@ -1832,11 +1835,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "slack",
 			ExternalRef: "C0123ABC:1700000000.000999",
 			ParentRef:   "C0123ABC",
+			LegacyRef:   "1700000000.000999",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "slack",
-				ThreadID:  "1700000000.000999",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "brand new thread",
@@ -1876,11 +1879,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "teams",
 			ExternalRef: "19:chan@thread.tacv2;messageid=root-a",
 			ParentRef:   "19:chan@thread.tacv2",
+			LegacyRef:   "root-a",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "teams",
-				ThreadID:  "root-a",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "reply in thread A",
@@ -1895,11 +1898,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "teams",
 			ExternalRef: "19:chan@thread.tacv2;messageid=root-b",
 			ParentRef:   "19:chan@thread.tacv2",
+			LegacyRef:   "root-b",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "teams",
-				ThreadID:  "root-b",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "reply in thread B",
@@ -1941,11 +1944,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "teams",
 			ExternalRef: "19:chan@thread.tacv2;messageid=root-new",
 			ParentRef:   "19:chan@thread.tacv2",
+			LegacyRef:   "19:chan@thread.tacv2",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "teams",
-				ThreadID:  "19:chan@thread.tacv2",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "post-upgrade root post",
@@ -1959,11 +1962,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "teams",
 			ExternalRef: "19:chan@thread.tacv2;messageid=root-new",
 			ParentRef:   "19:chan@thread.tacv2",
+			LegacyRef:   "root-new",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "teams",
-				ThreadID:  "root-new",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "reply to post-upgrade root",
@@ -2000,11 +2003,11 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 			Surface:     "slack",
 			ExternalRef: "C0123ABC:1700000000.000777",
 			ParentRef:   "C0123ABC",
+			LegacyRef:   "C0123ABC",
 			Message: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel:   "slack",
-				ThreadID:  "C0123ABC",
 				Sender:    "user:" + user.Email,
 				Recipient: "agent:" + agent.Slug,
 				Msg:       "new thread in slack channel",
@@ -2017,6 +2020,126 @@ func TestHandleBrokerInbound_R2_PreP4LegacyFallback(t *testing.T) {
 		require.Len(t, msgs.Items, 1)
 		assert.NotEqual(t, chanConv.ConversationID, msgs.Items[0].ConversationID,
 			"container-scoped Slack channel row must not be reused for a new thread")
+	})
+
+	t.Run("legacy_ref_reuses_pre_p4_row_without_message_thread_id", func(t *testing.T) {
+		srv, s, user, project, agent := setupEnv(t, "legacy-ref-only")
+		ctx := context.Background()
+
+		legacyKey, err := messaging.ThreadConversationExternalRef(project.ID, "1700000000.000222")
+		require.NoError(t, err)
+		seeded, err := messaging.ResolveOrCreateConversationByKey(
+			ctx, s, slog.Default(), legacyKey, "group", &project.ID,
+			messaging.WithSurface("slack"),
+		)
+		require.NoError(t, err)
+
+		postInbound(t, srv, inboundMessageRequest{
+			Topic:       "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+			Surface:     "slack",
+			ExternalRef: "C0123ABC:1700000000.000222",
+			ParentRef:   "C0123ABC",
+			LegacyRef:   "1700000000.000222",
+			Message: &messages.StructuredMessage{
+				Version:   messages.Version,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Channel:   "slack",
+				Sender:    "user:" + user.Email,
+				Recipient: "agent:" + agent.Slug,
+				Msg:       "follow-up via legacy_ref only",
+				Type:      messages.TypeInstruction,
+			},
+		})
+
+		msgs, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agent.ID}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Len(t, msgs.Items, 1)
+		assert.Equal(t, seeded.ConversationID, msgs.Items[0].ConversationID,
+			"legacy_ref must reuse pre-P4 conversation row even when message.thread_id is empty")
+
+		allConvs, err := s.ListConversations(ctx, store.ConversationFilter{Surface: "slack"}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		assert.Len(t, allConvs.Items, 1, "must not create a duplicate conversation row")
+	})
+
+	t.Run("legacy_ref_takes_precedence_over_message_thread_id", func(t *testing.T) {
+		srv, s, user, project, agent := setupEnv(t, "legacy-ref-precedence")
+		ctx := context.Background()
+
+		refKey, err := messaging.ThreadConversationExternalRef(project.ID, "1700000000.000333")
+		require.NoError(t, err)
+		refConv, err := messaging.ResolveOrCreateConversationByKey(
+			ctx, s, slog.Default(), refKey, "group", &project.ID,
+			messaging.WithSurface("slack"),
+		)
+		require.NoError(t, err)
+
+		tidKey, err := messaging.ThreadConversationExternalRef(project.ID, "1700000000.000444")
+		require.NoError(t, err)
+		_, err = messaging.ResolveOrCreateConversationByKey(
+			ctx, s, slog.Default(), tidKey, "group", &project.ID,
+			messaging.WithSurface("slack"),
+		)
+		require.NoError(t, err)
+
+		postInbound(t, srv, inboundMessageRequest{
+			Topic:       "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+			Surface:     "slack",
+			ExternalRef: "C0123ABC:1700000000.000333",
+			ParentRef:   "C0123ABC",
+			LegacyRef:   "1700000000.000333",
+			Message: &messages.StructuredMessage{
+				Version:   messages.Version,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Channel:   "slack",
+				Sender:    "user:" + user.Email,
+				Recipient: "agent:" + agent.Slug,
+				Msg:       "legacy_ref wins over message.thread_id",
+				Type:      messages.TypeInstruction,
+			},
+		})
+
+		msgs, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agent.ID}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Len(t, msgs.Items, 1)
+		assert.Equal(t, refConv.ConversationID, msgs.Items[0].ConversationID,
+			"legacy_ref must take precedence over message.thread_id")
+	})
+
+	t.Run("legacy_ref_container_scoped_not_reused", func(t *testing.T) {
+		srv, s, user, project, agent := setupEnv(t, "legacy-ref-container")
+		ctx := context.Background()
+
+		chanKey, err := messaging.ThreadConversationExternalRef(project.ID, "C0123ABC")
+		require.NoError(t, err)
+		chanConv, err := messaging.ResolveOrCreateConversationByKey(
+			ctx, s, slog.Default(), chanKey, "group", &project.ID,
+			messaging.WithSurface("slack"),
+		)
+		require.NoError(t, err)
+
+		postInbound(t, srv, inboundMessageRequest{
+			Topic:       "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+			Surface:     "slack",
+			ExternalRef: "C0123ABC:1700000000.000888",
+			ParentRef:   "C0123ABC",
+			LegacyRef:   "C0123ABC",
+			Message: &messages.StructuredMessage{
+				Version:   messages.Version,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Channel:   "slack",
+				Sender:    "user:" + user.Email,
+				Recipient: "agent:" + agent.Slug,
+				Msg:       "container-scoped legacy_ref must not reuse channel row",
+				Type:      messages.TypeInstruction,
+			},
+		})
+
+		msgs, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agent.ID}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Len(t, msgs.Items, 1)
+		assert.NotEqual(t, chanConv.ConversationID, msgs.Items[0].ConversationID,
+			"container-scoped legacy_ref must not reuse channel-wide row")
 	})
 }
 
@@ -2171,7 +2294,8 @@ func TestHandleBrokerInbound_StripsClientSuppliedConversation(t *testing.T) {
 	require.NoError(t, s.CreateAgent(ctx, agent))
 
 	payload := inboundMessageRequest{
-		Topic: "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+		Topic:   "scion.project." + project.ID + ".agent." + agent.Slug + ".messages",
+		Surface: "slack",
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -2191,7 +2315,7 @@ func TestHandleBrokerInbound_StripsClientSuppliedConversation(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, srv, body)))
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
@@ -2284,11 +2408,10 @@ func TestHandleAgentMessage_Phase11_ThreadKeyAndLegacyFallback(t *testing.T) {
 		Surface:     "slack",
 		ExternalRef: "C0123ABC:1700000000.000500",
 		ParentRef:   "C0123ABC",
+		LegacyRef:   "1700000000.000500",
 		StructuredMessage: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
-			Channel:   "slack",
-			ThreadID:  "1700000000.000500",
 			Sender:    "user:" + user.Email,
 			Recipient: "agent:" + agent.Slug,
 			Msg:       "broker agent-message hitting legacy fallback",
@@ -2317,11 +2440,10 @@ func TestHandleAgentMessage_Phase11_ThreadKeyAndLegacyFallback(t *testing.T) {
 		Surface:     "slack",
 		ExternalRef: "C0123ABC:1700000000.000600",
 		ParentRef:   "C0123ABC",
+		LegacyRef:   "1700000000.000600",
 		StructuredMessage: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
-			Channel:   "slack",
-			ThreadID:  "1700000000.000600",
 			Sender:    "user:" + user.Email,
 			Recipient: "agent:" + agent.Slug,
 			Msg:       "broker agent-message creating new canonical thread",
@@ -2346,6 +2468,18 @@ func TestHandleAgentMessage_Phase11_ThreadKeyAndLegacyFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "C0123ABC", newConv.ParentRef)
 
+	msgsAfter2, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agent.ID}, store.ListOptions{Limit: 10})
+	require.NoError(t, err)
+	var foundNewStored bool
+	for _, m := range msgsAfter2.Items {
+		if m.Msg == "broker agent-message creating new canonical thread" {
+			foundNewStored = true
+			assert.Equal(t, newConv.ID, m.ConversationID,
+				"stored message conversation_id must equal Phase-11 canonical conversation")
+		}
+	}
+	assert.True(t, foundNewStored, "expected stored message for new canonical thread request")
+
 	// 3. parent_ref without external_ref is rejected with 400 (matching contract §4).
 	reqBody3 := MessageRequest{
 		Surface:   "slack",
@@ -2353,7 +2487,6 @@ func TestHandleAgentMessage_Phase11_ThreadKeyAndLegacyFallback(t *testing.T) {
 		StructuredMessage: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
-			Channel:   "slack",
 			Sender:    "user:" + user.Email,
 			Recipient: "agent:" + agent.Slug,
 			Msg:       "parent_ref without external_ref",
@@ -2372,4 +2505,66 @@ func TestHandleAgentMessage_Phase11_ThreadKeyAndLegacyFallback(t *testing.T) {
 	srv.mux.ServeHTTP(rec3, r3)
 	require.Equal(t, http.StatusBadRequest, rec3.Code, "body: %s", rec3.Body.String())
 	assert.Contains(t, rec3.Body.String(), "parent_ref requires external_ref")
+
+	// 4. Broker-authenticated POST /api/v1/agents/{id}/message with top-level
+	// legacy_ref and empty StructuredMessage.ThreadID reuses the seeded pre-P4
+	// row and stores the message with that conversation_id.
+	legacyRefKey, err := messaging.ThreadConversationExternalRef(project.ID, "1700000000.000555")
+	require.NoError(t, err)
+	seededLegacyRef, err := messaging.ResolveOrCreateConversationByKey(
+		ctx, s, slog.Default(), legacyRefKey, "group", &project.ID,
+		messaging.WithSurface("slack"),
+	)
+	require.NoError(t, err)
+
+	reqBody4 := MessageRequest{
+		Surface:     "slack",
+		ExternalRef: "C0123ABC:1700000000.000555",
+		ParentRef:   "C0123ABC",
+		LegacyRef:   "1700000000.000555",
+		StructuredMessage: &messages.StructuredMessage{
+			Version:   messages.Version,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Sender:    "user:" + user.Email,
+			Recipient: "agent:" + agent.Slug,
+			Msg:       "broker agent-message hitting legacy_ref without thread_id",
+			Type:      messages.TypeInstruction,
+		},
+	}
+	b4, err := json.Marshal(reqBody4)
+	require.NoError(t, err)
+	r4 := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+agent.ID+"/message", bytes.NewReader(b4))
+	r4.Header.Set("Content-Type", "application/json")
+	r4 = r4.WithContext(contextWithBrokerIdentity(
+		contextWithIdentity(r4.Context(), NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, "test")),
+		NewBrokerIdentity("test-broker"),
+	))
+	rec4 := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec4, r4)
+	require.Equal(t, http.StatusOK, rec4.Code, "body: %s", rec4.Body.String())
+
+	callsAfter4 := dispatcher.getCalls()
+	require.Len(t, callsAfter4, 3)
+	assert.Equal(t, seededLegacyRef.ConversationID, callsAfter4[2].StructuredMessage.Metadata["conversation_id"],
+		"broker agent-message legacy_ref must reuse pre-P4 legacy row when thread_id is empty")
+
+	// Verify no duplicate canonical row was created under thread:<proj>:C0123ABC:1700000000.000555.
+	dupKey, err := messaging.ThreadConversationExternalRef(project.ID, "C0123ABC:1700000000.000555")
+	require.NoError(t, err)
+	_, err = s.GetConversationByExternalRef(ctx, "slack", dupKey)
+	assert.ErrorIs(t, err, store.ErrNotFound, "legacy_ref reuse must not create a duplicate canonical conversation row")
+
+	// Verify the STORED message row carries the seeded pre-P4 conversation_id
+	// (not a Phase-5 fallback DM conversation).
+	storedMsgs, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agent.ID}, store.ListOptions{Limit: 10})
+	require.NoError(t, err)
+	var foundLegacyStored bool
+	for _, m := range storedMsgs.Items {
+		if m.Msg == "broker agent-message hitting legacy_ref without thread_id" {
+			foundLegacyStored = true
+			assert.Equal(t, seededLegacyRef.ConversationID, m.ConversationID,
+				"stored message conversation_id must equal seeded pre-P4 row")
+		}
+	}
+	assert.True(t, foundLegacyStored, "expected stored message for legacy_ref agent-message request")
 }

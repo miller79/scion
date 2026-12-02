@@ -210,10 +210,10 @@ func TestTriggerG4a_Reuse_TwoConcurrentDrainersAndWakeSuspended(t *testing.T) {
 
 	dqStore := f.sched.store.(store.DurableQueueStore)
 	claimNow := time.Now().UTC()
-	itemsA, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "replica-a", claimNow, claimNow.Add(time.Minute), 1)
+	itemsA, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "replica-a", claimNow, claimNow.Add(time.Minute), 1, 0)
 	require.NoError(t, err)
 	require.Len(t, itemsA, 1)
-	itemsB, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "replica-b", claimNow, claimNow.Add(time.Minute), 1)
+	itemsB, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "replica-b", claimNow, claimNow.Add(time.Minute), 1, 0)
 	require.NoError(t, err)
 	require.Len(t, itemsB, 1)
 
@@ -414,8 +414,7 @@ func TestTriggerG4a_Reuse_TerminalSoftDeletedAndCreateFailure(t *testing.T) {
 	// 4. Soft-delete A2 -> claim released, new agent A3 dispatched.
 	ag2, err := f.sched.store.GetAgent(ctx, agentA2)
 	require.NoError(t, err)
-	ag2.DeletedAt = time.Now().UTC()
-	require.NoError(t, f.sched.store.UpdateAgent(ctx, ag2))
+	markAgentSoftDeletedAt(t, ctx, f.sched.store, ag2.ID, time.Now().UTC())
 
 	require.Equal(t, http.StatusAccepted, f.postSignedWebhook(t, ep, "del-softdel-4", "pr_sync", "pr-77", []byte(`{}`)).Code)
 	f.drainOneTriggerEvent(t)
@@ -459,7 +458,7 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 	noWakeIdent := &agentIdentityWrapper{&AgentTokenClaims{
 		Claims:    jwt.Claims{Subject: agNoWake.ID},
 		ProjectID: agNoWake.ProjectID,
-		Scopes:    []AgentTokenScope{ScopeProjectRead, ScopeAgentCreate}, // deliberately omits ScopeAgentLifecycle
+		Scopes:    []AgentTokenScope{ScopeProjectRead, ScopeAgentNotify, ScopeAgentCreate}, // deliberately omits ScopeAgentLifecycle
 	}}
 	noWakeCtx := contextWithIdentity(ctx, noWakeIdent)
 	noWakeCtx = contextWithCredentialContext(noWakeCtx, CredentialContext{Kind: CredentialKindAgentJWT})
@@ -467,7 +466,7 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 	// Agent owns an endpoint so source resolution succeeds.
 	agEP := f.createEndpoint(t, noWakeCtx, "ag-nowake-ep")
 
-	// 1. Authoring reuse without agent.lifecycle in ceiling -> 400 "reuse requires wake authority".
+	// 1. Authoring reuse dispatch_agent without agent.lifecycle in ceiling -> 400 "reuse requires wake authority".
 	rec := f.doJSON(t, noWakeCtx, http.MethodPost,
 		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
 		CreateTriggerRequest{
@@ -476,19 +475,20 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
 			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
 			Action: TriggerActionSpec{
-				Type:    store.TriggerActionMessage,
-				AgentID: agNoWake.ID,
-				Message: "hi",
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
 			},
 		})
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "reuse requires wake authority")
 
-	// 2. UAT without agent:lifecycle scope -> 400 "reuse requires wake authority" on create, PATCH, and resume.
+	// 2. UAT without agent:lifecycle scope -> 400 "reuse requires wake authority" on create, PATCH, and resume
+	// for dispatch_agent triggers.
 	baseUser := NewAuthenticatedUser(owner.ID, owner.Email, owner.DisplayName, owner.Role, "web")
 	projBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.sched.proj.ID}
 	uatNoLifecycle := scheduleTestUAT(t, baseUser, projBoundary,
-		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:message")
+		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:create", "agent:message")
 	uatCtx := contextWithIdentity(ctx, uatNoLifecycle)
 	uatCtx = contextWithCredentialContext(uatCtx, credentialContextForIdentity(uatNoLifecycle))
 
@@ -500,17 +500,17 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
 			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
 			Action: TriggerActionSpec{
-				Type:    store.TriggerActionMessage,
-				AgentID: agNoWake.ID,
-				Message: "hi",
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
 			},
 		})
 	require.Equal(t, http.StatusBadRequest, recUAT.Code, recUAT.Body.String())
 	assert.Contains(t, recUAT.Body.String(), "reuse requires wake authority")
 
-	// 2b. UAT whose hop ceiling includes agent:lifecycle succeeds authoring a reuse trigger.
+	// 2b. UAT whose hop ceiling includes agent:lifecycle and agent:message succeeds authoring a reuse dispatch_agent trigger.
 	uatWithLifecycle := scheduleTestUAT(t, baseUser, projBoundary,
-		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:message", "agent:lifecycle")
+		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:create", "agent:message", "agent:lifecycle")
 	uatWakeCtx := contextWithIdentity(ctx, uatWithLifecycle)
 	uatWakeCtx = contextWithCredentialContext(uatWakeCtx, credentialContextForIdentity(uatWithLifecycle))
 	recUATOK := f.doJSON(t, uatWakeCtx, http.MethodPost,
@@ -521,14 +521,14 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
 			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
 			Action: TriggerActionSpec{
-				Type:    store.TriggerActionMessage,
-				AgentID: agNoWake.ID,
-				Message: "hi",
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
 			},
 		})
 	require.Equal(t, http.StatusCreated, recUATOK.Code, recUATOK.Body.String())
 
-	// Create a valid trigger with mode=new via session user, then try to PATCH to reuse via UAT without lifecycle.
+	// Create a valid dispatch_agent trigger with mode=new via session user, then try to PATCH to reuse via UAT without lifecycle.
 	recNew := f.doJSON(t, userCtx, http.MethodPost,
 		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
 		CreateTriggerRequest{
@@ -537,9 +537,9 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
 			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeNew},
 			Action: TriggerActionSpec{
-				Type:    store.TriggerActionMessage,
-				AgentID: agNoWake.ID,
-				Message: "hi",
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
 			},
 		})
 	require.Equal(t, http.StatusCreated, recNew.Code, recNew.Body.String())
@@ -553,7 +553,7 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, recPatch.Code, recPatch.Body.String())
 	assert.Contains(t, recPatch.Body.String(), "reuse requires wake authority")
 
-	// 3. Session user (EffectCeilingPrincipal) succeeds creating reuse trigger;
+	// 3. Session user (EffectCeilingPrincipal) succeeds creating reuse dispatch_agent trigger;
 	// pausing it and attempting to resume via UAT without agent:lifecycle fails with 400.
 	recOK := f.doJSON(t, userCtx, http.MethodPost,
 		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
@@ -563,9 +563,9 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
 			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
 			Action: TriggerActionSpec{
-				Type:    store.TriggerActionMessage,
-				AgentID: agNoWake.ID,
-				Message: "hi",
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
 			},
 		})
 	require.Equal(t, http.StatusCreated, recOK.Code, recOK.Body.String())
@@ -580,6 +580,197 @@ func TestTriggerG4a_Reuse_AuthoringRequiresWakeAuthority(t *testing.T) {
 		fmt.Sprintf("/api/v1/projects/%s/triggers/%s/resume", f.sched.proj.ID, reuseTrig.ID), nil)
 	require.Equal(t, http.StatusBadRequest, recResume.Code, recResume.Body.String())
 	assert.Contains(t, recResume.Body.String(), "reuse requires wake authority")
+}
+
+func TestTriggerG4a_Reuse_NonDispatchDoesNotRequireLifecycle(t *testing.T) {
+	ctx := context.Background()
+	f := newTriggerDispatchAgentFixture(t, "s3-g4a-reuse-nondispatch")
+	f.sched.srv.authzService.mintDevAuthOverride = false
+	owner := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "reuse-nondisp-owner@example.com",
+		DisplayName: "Reuse NonDisp Owner",
+		Role:        store.UserRoleMember,
+		Status:      store.UserStatusActive,
+		Created:     time.Now().UTC(),
+	}
+	require.NoError(t, f.sched.store.CreateUser(ctx, owner))
+	require.NoError(t, f.sched.srv.createProjectOwnerRoleBinding(ctx, f.sched.proj.ID, owner.ID))
+	userCtx := f.userAuth(t, owner)
+	ep := f.createEndpoint(t, userCtx, "reuse-nondisp-ep")
+
+	targetAgent := &store.Agent{
+		ID:        uuid.NewString(),
+		Slug:      "reuse-nondisp-target",
+		Name:      "reuse-nondisp-target",
+		ProjectID: f.sched.proj.ID,
+		Phase:     string(state.PhaseRunning),
+		OwnerID:   owner.ID,
+	}
+	require.NoError(t, f.sched.store.CreateAgent(ctx, targetAgent))
+
+	baseUser := NewAuthenticatedUser(owner.ID, owner.Email, owner.DisplayName, owner.Role, "web")
+	projBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.sched.proj.ID}
+	// UAT deliberately omits agent:lifecycle.
+	uatNoLifecycle := scheduleTestUAT(t, baseUser, projBoundary,
+		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:message")
+	uatCtx := contextWithIdentity(ctx, uatNoLifecycle)
+	uatCtx = contextWithCredentialContext(uatCtx, credentialContextForIdentity(uatNoLifecycle))
+
+	// Create message trigger with subject.mode=reuse succeeds without agent:lifecycle.
+	recCreate := f.doJSON(t, uatCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
+		CreateTriggerRequest{
+			Name:    "msg-reuse-no-lifecycle",
+			Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
+			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
+			Action: TriggerActionSpec{
+				Type:    store.TriggerActionMessage,
+				AgentID: targetAgent.ID,
+				Message: "hi",
+			},
+		})
+	require.Equal(t, http.StatusCreated, recCreate.Code, recCreate.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(recCreate.Body.Bytes(), &created))
+
+	// PATCH and resume on message trigger with reuse succeed without agent:lifecycle.
+	recPause := f.doJSON(t, userCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s/pause", f.sched.proj.ID, created.ID), nil)
+	require.Equal(t, http.StatusOK, recPause.Code, recPause.Body.String())
+
+	recResume := f.doJSON(t, uatCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s/resume", f.sched.proj.ID, created.ID), nil)
+	require.Equal(t, http.StatusOK, recResume.Code, recResume.Body.String())
+
+	// Create message trigger with mode=new, then PATCH to reuse without agent:lifecycle -> 200.
+	recNew := f.doJSON(t, uatCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
+		CreateTriggerRequest{
+			Name:    "msg-patch-reuse-no-lifecycle",
+			Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
+			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeNew},
+			Action: TriggerActionSpec{
+				Type:    store.TriggerActionMessage,
+				AgentID: targetAgent.ID,
+				Message: "hi",
+			},
+		})
+	require.Equal(t, http.StatusCreated, recNew.Code, recNew.Body.String())
+	var createdNew TriggerResponse
+	require.NoError(t, json.Unmarshal(recNew.Body.Bytes(), &createdNew))
+	reuseMode := store.TriggerSubjectModeReuse
+	recPatch := f.doJSON(t, uatCtx, http.MethodPatch,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s", f.sched.proj.ID, createdNew.ID),
+		UpdateTriggerRequest{Subject: &TriggerSubjectPatchSpec{Mode: &reuseMode}})
+	require.Equal(t, http.StatusOK, recPatch.Code, recPatch.Body.String())
+}
+
+func TestTriggerG4a_Reuse_DispatchRequiresMessageAuthority(t *testing.T) {
+	ctx := context.Background()
+	f := newTriggerDispatchAgentFixture(t, "s3-g4a-reuse-msg-auth")
+	f.sched.srv.authzService.mintDevAuthOverride = false
+	owner := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "reuse-msg-owner@example.com",
+		DisplayName: "Reuse Msg Owner",
+		Role:        store.UserRoleMember,
+		Status:      store.UserStatusActive,
+		Created:     time.Now().UTC(),
+	}
+	require.NoError(t, f.sched.store.CreateUser(ctx, owner))
+	require.NoError(t, f.sched.srv.createProjectOwnerRoleBinding(ctx, f.sched.proj.ID, owner.ID))
+	userCtx := f.userAuth(t, owner)
+	ep := f.createEndpoint(t, userCtx, "reuse-msg-ep")
+
+	baseUser := NewAuthenticatedUser(owner.ID, owner.Email, owner.DisplayName, owner.Role, "web")
+	projBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.sched.proj.ID}
+	// UAT has agent:create and agent:lifecycle, but deliberately omits agent:message.
+	uatNoMessage := scheduleTestUAT(t, baseUser, projBoundary,
+		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:create", "agent:lifecycle")
+	uatNoMsgCtx := contextWithIdentity(ctx, uatNoMessage)
+	uatNoMsgCtx = contextWithCredentialContext(uatNoMsgCtx, credentialContextForIdentity(uatNoMessage))
+
+	// Create reuse dispatch_agent without agent:message -> 400 "reuse requires message authority".
+	recCreate := f.doJSON(t, uatNoMsgCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
+		CreateTriggerRequest{
+			Name:    "reuse-dispatch-no-msg",
+			Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
+			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
+			Action: TriggerActionSpec{
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
+			},
+		})
+	require.Equal(t, http.StatusBadRequest, recCreate.Code, recCreate.Body.String())
+	assert.Contains(t, recCreate.Body.String(), "reuse requires message authority")
+
+	// Control: mode=new dispatch_agent without agent:message succeeds.
+	recNew := f.doJSON(t, uatNoMsgCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
+		CreateTriggerRequest{
+			Name:    "new-dispatch-no-msg",
+			Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
+			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeNew},
+			Action: TriggerActionSpec{
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
+			},
+		})
+	require.Equal(t, http.StatusCreated, recNew.Code, recNew.Body.String())
+	var createdNew TriggerResponse
+	require.NoError(t, json.Unmarshal(recNew.Body.Bytes(), &createdNew))
+
+	// PATCH new -> reuse on dispatch_agent without agent:message -> 400.
+	reuseMode := store.TriggerSubjectModeReuse
+	recPatch := f.doJSON(t, uatNoMsgCtx, http.MethodPatch,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s", f.sched.proj.ID, createdNew.ID),
+		UpdateTriggerRequest{Subject: &TriggerSubjectPatchSpec{Mode: &reuseMode}})
+	require.Equal(t, http.StatusBadRequest, recPatch.Code, recPatch.Body.String())
+	assert.Contains(t, recPatch.Body.String(), "reuse requires message authority")
+
+	// Resume paused reuse dispatch_agent without agent:message -> 400.
+	recFull := f.doJSON(t, userCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
+		CreateTriggerRequest{
+			Name:    "reuse-dispatch-for-resume",
+			Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			Match:   &TriggerMatchSpec{Types: []string{"webhook.received"}},
+			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
+			Action: TriggerActionSpec{
+				Type:   store.TriggerActionDispatchAgent,
+				Task:   "run",
+				NoAuth: true,
+			},
+		})
+	require.Equal(t, http.StatusCreated, recFull.Code, recFull.Body.String())
+	var reuseTrig TriggerResponse
+	require.NoError(t, json.Unmarshal(recFull.Body.Bytes(), &reuseTrig))
+
+	recPause := f.doJSON(t, userCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s/pause", f.sched.proj.ID, reuseTrig.ID), nil)
+	require.Equal(t, http.StatusOK, recPause.Code, recPause.Body.String())
+
+	recResume := f.doJSON(t, uatNoMsgCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s/resume", f.sched.proj.ID, reuseTrig.ID), nil)
+	require.Equal(t, http.StatusBadRequest, recResume.Code, recResume.Body.String())
+	assert.Contains(t, recResume.Body.String(), "reuse requires message authority")
+
+	// Positive control: UAT with agent:create, agent:lifecycle, and agent:message succeeds.
+	uatWithMessage := scheduleTestUAT(t, baseUser, projBoundary,
+		"trigger:create", "trigger:update", "trigger:read", "webhook_endpoint:read", "agent:create", "agent:lifecycle", "agent:message")
+	uatWithMsgCtx := contextWithIdentity(ctx, uatWithMessage)
+	uatWithMsgCtx = contextWithCredentialContext(uatWithMsgCtx, credentialContextForIdentity(uatWithMessage))
+	recResumeOK := f.doJSON(t, uatWithMsgCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers/%s/resume", f.sched.proj.ID, reuseTrig.ID), nil)
+	require.Equal(t, http.StatusOK, recResumeOK.Code, recResumeOK.Body.String())
 }
 
 func TestTriggerG4a_CoalesceWindow_APIRoundTripAndValidation(t *testing.T) {
@@ -912,7 +1103,7 @@ func TestTriggerG4a_ReuseWithCoalesceWindow(t *testing.T) {
 	dqStore := f.sched.store.(store.DurableQueueStore)
 	claimNext := func(t *testing.T) durablequeue.Item {
 		t.Helper()
-		rows, cErr := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "worker-1", time.Now().UTC().Add(time.Hour), time.Now().UTC().Add(2*time.Hour), 1)
+		rows, cErr := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "worker-1", time.Now().UTC().Add(time.Hour), time.Now().UTC().Add(2*time.Hour), 1, 0)
 		require.NoError(t, cErr)
 		require.Len(t, rows, 1)
 		_, _ = dqStore.CompleteDurableItem(ctx, rows[0].Seq, "worker-1")
@@ -1094,4 +1285,191 @@ func TestTriggerG4a_Reuse_PatchedToMessageRunsOwnAction(t *testing.T) {
 	require.Len(t, msgs, 1)
 	assert.Equal(t, targetAg.Slug, msgs[0].AgentID)
 	assert.Contains(t, msgs[0].Message, "own message action")
+}
+
+// TestTriggerG4a_Reuse_UnboundClaimAndLostClaimRaceDeferAndDeliver verifies
+// ptone/scion#9135 end-to-end through serverTriggerCore and fireTriggerDispatchAgent:
+//   - Case 1 (claim-to-bind window): an event arriving while an active unbound
+//     claim exists defers non-terminally with RetryAt and delivers the rendered
+//     reuseMessage once the claim binds to a running agent.
+//   - Case 2 (lost Claim race): an event whose subjectLive saw no claim (e.g.
+//     concurrent replica) loses the atomic Claim inside fireTriggerDispatchAgent
+//     ("subject busy"), defers non-terminally with RetryAt, and delivers the
+//     rendered reuseMessage on re-handle without creating a second agent.
+func TestTriggerG4a_Reuse_UnboundClaimAndLostClaimRaceDeferAndDeliver(t *testing.T) {
+	ctx := context.Background()
+	f := newTriggerDispatchAgentFixture(t, "s3-g4a-9135")
+	userCtx := f.userAuth(t, f.sched.creator)
+
+	ep := f.createEndpoint(t, userCtx, "reuse-9135-ep")
+	rec := f.doJSON(t, userCtx, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID),
+		CreateTriggerRequest{
+			Name:    "reuse-9135-trigger",
+			Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			Match:   &TriggerMatchSpec{Types: []string{"webhook.pr_comment"}},
+			Subject: &TriggerSubjectSpec{Mode: store.TriggerSubjectModeReuse},
+			Action: TriggerActionSpec{
+				Type:          store.TriggerActionDispatchAgent,
+				Task:          "Initial task for ${event.subject}",
+				AgentName:     "pr-9135-${event.id}",
+				ReuseMessage:  "Follow-up for ${event.id}",
+				UntrustedVars: []string{"event.subject"},
+			},
+		})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var trigResp TriggerResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &trigResp))
+
+	var createCalls atomic.Int32
+	tracker := &reuseTrackingBrokerClient{
+		headlessGatherBrokerClient: f.client,
+		storeForUpd:                f.sched.store,
+		onBeforeCreate: func(_ *RemoteCreateAgentRequest) error {
+			createCalls.Add(1)
+			return nil
+		},
+	}
+	f.sched.srv.SetDispatcher(NewHTTPAgentDispatcherWithClient(f.sched.store, tracker, false, slog.Default()))
+
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time { return now }
+	claims := trigger.NewSubjectClaims(f.sched.store, f.sched.store, clock)
+
+	dqStore := f.sched.store.(store.DurableQueueStore)
+	claimNextItem := func(owner string) durablequeue.Item {
+		t.Helper()
+		rows, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, owner, time.Now().UTC(), time.Now().UTC().Add(time.Minute), 1, 0)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		r := rows[0]
+		return durablequeue.Item{
+			Seq: r.Seq, Kind: r.Kind, DedupKey: r.DedupKey,
+			ProjectID: r.ProjectID, Payload: []byte(r.Payload), Attempts: r.Attempts,
+		}
+	}
+
+	// --- Case 1: fresh unbound claim -> defer -> bind -> deliver ---
+	subj1 := "webhook:" + ep.ID + "/pr-case1"
+	unboundClaim, ex, err := claims.Claim(ctx, trigResp.ID, 0, subj1, api.NewUUID(), api.NewUUID())
+	require.NoError(t, err)
+	require.Nil(t, ex)
+
+	require.Equal(t, http.StatusAccepted, f.postSignedWebhook(t, ep, "del-9135-c1", "pr_comment", "pr-case1", []byte(`{"n":1}`)).Code)
+	item1 := claimNextItem("case1-worker")
+
+	disp, err := trigger.NewDispatcher(trigger.DispatcherConfig{
+		Store:         f.sched.store,
+		Core:          serverTriggerCore{srv: f.sched.srv},
+		SubjectClaims: claims,
+		Now:           clock,
+	})
+	require.NoError(t, err)
+
+	res1Defer := disp.HandleItem(ctx, item1, nil)
+	assert.False(t, res1Defer.Done, "Case 1 fresh unbound claim must defer")
+	assert.Equal(t, now.Add(trigger.ReuseDeferBackoff), res1Defer.RetryAt)
+	assert.Equal(t, int32(0), createCalls.Load())
+
+	fires1, err := f.sched.store.ListTriggerFires(ctx, store.TriggerFireFilter{TriggerID: trigResp.ID, EventID: item1.DedupKey}, store.ListOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, fires1.Items, 1)
+	assert.Equal(t, store.TriggerFireStatusDeferred, fires1.Items[0].Status)
+	assert.Equal(t, trigger.ErrFireSubjectDispatchInProgress, fires1.Items[0].Error)
+
+	// Bind the claim to a running agent owned by the trigger author and re-handle at RetryAt.
+	ag1 := &store.Agent{
+		ID:              api.NewUUID(),
+		Slug:            "case1-bound-ag",
+		Name:            "case1-bound-ag",
+		ProjectID:       f.sched.proj.ID,
+		RuntimeBrokerID: f.sched.broker.ID,
+		OwnerID:         f.sched.creator.ID,
+		Phase:           string(state.PhaseRunning),
+		Activity:        string(state.ActivityWaitingForInput),
+	}
+	require.NoError(t, f.sched.store.CreateAgent(ctx, ag1))
+	require.NoError(t, claims.Bind(ctx, unboundClaim, ag1.ID))
+
+	now = res1Defer.RetryAt
+	res1Done := disp.HandleItem(ctx, item1, nil)
+	assert.True(t, res1Done.Done)
+	_, _ = dqStore.CompleteDurableItem(ctx, item1.Seq, "case1-worker")
+
+	fires1Done, err := f.sched.store.ListTriggerFires(ctx, store.TriggerFireFilter{TriggerID: trigResp.ID, EventID: item1.DedupKey}, store.ListOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, fires1Done.Items, 1)
+	assert.Equal(t, store.TriggerFireStatusFired, fires1Done.Items[0].Status, "error=%q", fires1Done.Items[0].Error)
+	assert.Empty(t, fires1Done.Items[0].Error)
+
+	msgs := tracker.messages()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, ag1.Slug, msgs[0].AgentID)
+	assert.Contains(t, msgs[0].Message, "Follow-up for "+item1.DedupKey)
+
+	// --- Case 2: lost Claim race inside real fireTriggerDispatchAgent -> defer -> deliver ---
+	// First dispatch creates a live bound agent for pr-case2.
+	require.Equal(t, http.StatusAccepted, f.postSignedWebhook(t, ep, "del-9135-c2-winner", "pr_comment", "pr-case2", []byte(`{"n":2}`)).Code)
+	item2Win := claimNextItem("case2-winner")
+	resWin := disp.HandleItem(ctx, item2Win, nil)
+	require.True(t, resWin.Done)
+	_, _ = dqStore.CompleteDurableItem(ctx, item2Win.Seq, "case2-winner")
+	require.Equal(t, int32(1), createCalls.Load())
+
+	subj2 := "webhook:" + ep.ID + "/pr-case2"
+	winClaim, err := f.sched.store.GetActiveTriggerSubjectClaim(ctx, trigResp.ID, 0, subj2)
+	require.NoError(t, err)
+	require.NotEmpty(t, winClaim.AgentID)
+	winAg, err := f.sched.store.GetAgent(ctx, winClaim.AgentID)
+	require.NoError(t, err)
+	winAg.Phase = string(state.PhaseRunning)
+	winAg.Activity = string(state.ActivityWaitingForInput)
+	require.NoError(t, f.sched.store.UpdateAgent(ctx, winAg))
+
+	// Now post a second event for pr-case2 and run a dispatcher with SubjectClaims=nil
+	// so subjectLive returns nil and enters real fireTriggerDispatchAgent, which runs
+	// atomic claims.Claim against the store, loses to winClaim, and returns
+	// FireStatusSkipped / ErrFireSubjectBusy. The dispatcher must defer it instead of skipping.
+	require.Equal(t, http.StatusAccepted, f.postSignedWebhook(t, ep, "del-9135-c2-loser", "pr_comment", "pr-case2", []byte(`{"n":3}`)).Code)
+	item2Lose := claimNextItem("case2-loser")
+
+	dispBlind, err := trigger.NewDispatcher(trigger.DispatcherConfig{
+		Store:         f.sched.store,
+		Core:          serverTriggerCore{srv: f.sched.srv},
+		SubjectClaims: nil, // forces default -> fireTriggerDispatchAgent -> Claim race loss
+		Now:           clock,
+	})
+	require.NoError(t, err)
+
+	res2Defer := dispBlind.HandleItem(ctx, item2Lose, nil)
+	assert.False(t, res2Defer.Done, "Case 2 lost Claim race must defer instead of skipping")
+	assert.Equal(t, now.Add(trigger.ReuseDeferBackoff), res2Defer.RetryAt)
+	assert.Equal(t, int32(1), createCalls.Load(), "lost Claim race must not create a second agent")
+
+	fires2, err := f.sched.store.ListTriggerFires(ctx, store.TriggerFireFilter{TriggerID: trigResp.ID, EventID: item2Lose.DedupKey}, store.ListOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, fires2.Items, 1)
+	assert.Equal(t, store.TriggerFireStatusDeferred, fires2.Items[0].Status)
+	assert.Equal(t, trigger.ErrFireSubjectDispatchInProgress, fires2.Items[0].Error)
+	c2FireID := fires2.Items[0].ID
+
+	// On re-handle at RetryAt with real SubjectClaims, the deferred fire promotes
+	// in place and delivers the rendered reuseMessage to winAg.
+	now = res2Defer.RetryAt
+	res2Done := disp.HandleItem(ctx, item2Lose, nil)
+	assert.True(t, res2Done.Done)
+	_, _ = dqStore.CompleteDurableItem(ctx, item2Lose.Seq, "case2-loser")
+	assert.Equal(t, int32(1), createCalls.Load(), "re-handle must reuse winner agent")
+
+	fires2Done, err := f.sched.store.ListTriggerFires(ctx, store.TriggerFireFilter{TriggerID: trigResp.ID, EventID: item2Lose.DedupKey}, store.ListOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, fires2Done.Items, 1)
+	assert.Equal(t, c2FireID, fires2Done.Items[0].ID)
+	assert.Equal(t, store.TriggerFireStatusFired, fires2Done.Items[0].Status)
+	assert.Empty(t, fires2Done.Items[0].Error)
+
+	msgs = tracker.messages()
+	require.Len(t, msgs, 2)
+	assert.Equal(t, winAg.Slug, msgs[1].AgentID)
+	assert.Contains(t, msgs[1].Message, "Follow-up for "+item2Lose.DedupKey)
 }

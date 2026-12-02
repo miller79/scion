@@ -49,6 +49,7 @@ type Config struct {
 	DBPath         string
 	DBType         string // "sqlite" (default) or "postgres"
 	DBDSN          string // PostgreSQL DSN (required when DBType=postgres)
+	DBMaxOpenConns int    // PostgreSQL MaxOpenConns cap (<=0 uses DefaultPostgresMaxOpenConns)
 	MentionRouting bool
 
 	// Phase 2: Hub connection.
@@ -145,6 +146,11 @@ func (b *TeamsBroker) Configure(config map[string]string) error {
 	if v, ok := config["db_dsn"]; ok {
 		b.config.DBDSN = v
 	}
+	// Hub-injected database_max_open_conns takes precedence over the
+	// plugin-specific db_max_open_conns when both are present.
+	if n := parsePostgresMaxOpenConns(config); n > 0 {
+		b.config.DBMaxOpenConns = n
+	}
 	if v, ok := config["mention_routing"]; ok {
 		b.config.MentionRouting = v != "false"
 	}
@@ -164,7 +170,7 @@ func (b *TeamsBroker) Configure(config map[string]string) error {
 				if b.config.DBDSN == "" {
 					return fmt.Errorf("db_dsn is required when db_type=postgres")
 				}
-				b.store, storeErr = NewPostgresStore(b.config.DBDSN)
+				b.store, storeErr = NewPostgresStoreWithMaxConns(b.config.DBDSN, b.config.DBMaxOpenConns)
 			} else {
 				b.store, storeErr = NewSQLiteStore(b.config.DBPath)
 			}
@@ -382,9 +388,20 @@ func (b *TeamsBroker) Publish(ctx context.Context, topic string, msg *messages.S
 	b.mu.Unlock()
 
 	// Priority 1: Resolved conversation target (Conversation.ExternalRef /
-	// ParentRef, falling back to legacy ThreadID).
+	// ParentRef, falling back to legacy ThreadID when Conversation is nil).
 	convTarget := plugin.ResolveConversationTarget(msg)
-	if convTarget.ExternalRef != "" && store != nil {
+	// Direct user conversations and any native-surface user-addressed
+	// conversation (direct or group) are strictly recipient-routed and must
+	// never broadcast to project-linked channels. Against a pre-P5a hub
+	// (Conversation == nil), a "dm:" ExternalRef for a user recipient is also
+	// treated as recipient-only. Agent-to-agent observer copies
+	// (Recipient: "agent:...") remain eligible for channel-link delivery.
+	isUserRecipient := strings.HasPrefix(msg.Recipient, "user:")
+	isNativeSurface := msg.Conversation != nil && msg.Conversation.Surface == "native"
+	isPreP5aDM := msg.Conversation == nil && strings.HasPrefix(convTarget.ExternalRef, "dm:")
+	recipientOnly := isUserRecipient && (convTarget.Kind == "direct" || isNativeSurface || isPreP5aDM)
+
+	if convTarget.Kind != "direct" && convTarget.ExternalRef != "" && store != nil {
 		ref, err := store.GetConversationReference(ctx, convTarget.ExternalRef)
 		if err != nil {
 			b.log.Warn("Error looking up conversation reference", "external_ref", convTarget.ExternalRef, "error", err)
@@ -469,7 +486,7 @@ func (b *TeamsBroker) Publish(ctx context.Context, topic string, msg *messages.S
 	}
 
 	// Priority 4: ChannelLinks broadcast.
-	if len(targets) == 0 && projectID != "" && store != nil {
+	if len(targets) == 0 && !recipientOnly && projectID != "" && store != nil {
 		links, err := store.GetChannelLinksForProject(ctx, projectID)
 		if err != nil {
 			b.log.Warn("Error looking up channel links", "project_id", projectID, "error", err)
@@ -976,13 +993,14 @@ func (b *TeamsBroker) handleMessage(ctx context.Context, activity *Activity) err
 
 	// Populate Channel on the structured message so the hub can correlate.
 	msg.Channel = "teams"
-
-	// Ensure ThreadID is set so the hub can route replies back to the
-	// correct Teams conversation.  resolveThreadID only sets it for
-	// thread replies (replyToId); for top-level messages we fall back to
-	// the normalized conversation ID, matching Discord's pattern.
-	if msg.ThreadID == "" {
-		msg.ThreadID = convID
+	if msg.Metadata == nil {
+		msg.Metadata = make(map[string]string)
+	}
+	if msg.Metadata["teams_conversation_id"] == "" && convID != "" {
+		msg.Metadata["teams_conversation_id"] = convID
+	}
+	if msg.Metadata["teams_reply_to_id"] == "" && convID != "" {
+		msg.Metadata["teams_legacy_ref"] = convID
 	}
 
 	topic := projectkeys.AgentTopic(link.ProjectID, agentSlug)

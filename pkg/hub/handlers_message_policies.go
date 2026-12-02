@@ -15,10 +15,12 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -30,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messagepolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/systemone"
 	systemoneruntime "github.com/GoogleCloudPlatform/scion/pkg/systemone/runtime"
 )
 
@@ -67,18 +70,30 @@ const (
 )
 
 // MessagePolicyResponse represents a persisted message policy along with the
-// build's surface enforcement coverage declaration (consumer design §5.3, §11).
+// build's surface enforcement coverage declaration (consumer design §5.3, §11;
+// SP1 §1.2) and structural chain-authoring capability signal.
+//
+// ChainAuthoring reports structural admission only: it does not reflect the
+// caller's mutation permission (clients still use _capabilities.actions) or
+// System One instance usability, and server validation remains authoritative.
+// Clients talking to older Hubs that omit chain_authoring must offer no
+// chain-authoring choices (legacy authoring is unaffected by its absence).
 type MessagePolicyResponse struct {
 	store.MessagePolicy
-	Coverage messagepolicy.CoverageInfo `json:"coverage"`
+	Steps          []store.MessagePolicyStep             `json:"steps,omitempty"`
+	Coverage       messagepolicy.CoverageInfo            `json:"coverage"`
+	ChainAuthoring messagepolicy.ChainAuthoringScopeInfo `json:"chain_authoring"`
 }
 
 // ListMessagePoliciesResponse is the response for GET .../message-policies.
+// ChainAuthoring carries the Hub's structural chain-authoring capability
+// signal (see MessagePolicyResponse for semantics).
 type ListMessagePoliciesResponse struct {
-	Policies   []MessagePolicyResponse    `json:"policies"`
-	Coverage   messagepolicy.CoverageInfo `json:"coverage"`
-	NextCursor string                     `json:"next_cursor,omitempty"`
-	TotalCount int                        `json:"total_count"`
+	Policies       []MessagePolicyResponse               `json:"policies"`
+	Coverage       messagepolicy.CoverageInfo            `json:"coverage"`
+	ChainAuthoring messagepolicy.ChainAuthoringScopeInfo `json:"chain_authoring"`
+	NextCursor     string                                `json:"next_cursor,omitempty"`
+	TotalCount     int                                   `json:"total_count"`
 }
 
 // ListMessagePolicyDecisionsResponse is the content-free response for
@@ -91,36 +106,34 @@ type ListMessagePolicyDecisionsResponse struct {
 
 // CreateMessagePolicyRequest is the request body for POST .../message-policies.
 type CreateMessagePolicyRequest struct {
-	Name              string                   `json:"name"`
-	Description       string                   `json:"description,omitempty"`
-	Enabled           *bool                    `json:"enabled,omitempty"`
-	Mode              string                   `json:"mode,omitempty"`
-	Scope             store.MessagePolicyScope `json:"scope"`
-	ViolationRule     string                   `json:"violation_rule"`
-	SystemOneRule     string                   `json:"system_one_rule,omitempty"`
-	OnUncertain       string                   `json:"on_uncertain,omitempty"`
-	OnFailed          string                   `json:"on_failed"`
-	OnFailedReasons   map[string]string        `json:"on_failed_reasons,omitempty"`
-	RejectReason      string                   `json:"reject_reason,omitempty"`
-	RejectRemediation string                   `json:"reject_remediation,omitempty"`
+	Name              string                    `json:"name"`
+	Description       string                    `json:"description,omitempty"`
+	Enabled           *bool                     `json:"enabled,omitempty"`
+	Mode              string                    `json:"mode,omitempty"`
+	Scope             store.MessagePolicyScope  `json:"scope"`
+	Steps             []store.MessagePolicyStep `json:"steps,omitempty"`
+	OnUncertain       string                    `json:"on_uncertain,omitempty"`
+	OnFailed          string                    `json:"on_failed"`
+	OnFailedReasons   map[string]string         `json:"on_failed_reasons,omitempty"`
+	RejectReason      string                    `json:"reject_reason,omitempty"`
+	RejectRemediation string                    `json:"reject_remediation,omitempty"`
 }
 
 // PatchMessagePolicyRequest is the request body for PATCH .../message-policies/{policyId}.
 // Omitted pointer fields preserve the stored policy's value.
 type PatchMessagePolicyRequest struct {
-	Name              *string                   `json:"name,omitempty"`
-	Description       *string                   `json:"description,omitempty"`
-	Enabled           *bool                     `json:"enabled,omitempty"`
-	Mode              *string                   `json:"mode,omitempty"`
-	Scope             *store.MessagePolicyScope `json:"scope,omitempty"`
-	ViolationRule     *string                   `json:"violation_rule,omitempty"`
-	SystemOneRule     *string                   `json:"system_one_rule,omitempty"`
-	OnUncertain       *string                   `json:"on_uncertain,omitempty"`
-	OnFailed          *string                   `json:"on_failed,omitempty"`
-	OnFailedReasons   *map[string]string        `json:"on_failed_reasons,omitempty"`
-	RejectReason      *string                   `json:"reject_reason,omitempty"`
-	RejectRemediation *string                   `json:"reject_remediation,omitempty"`
-	ExpectedRevision  int64                     `json:"expected_revision,omitempty"`
+	Name              *string                    `json:"name,omitempty"`
+	Description       *string                    `json:"description,omitempty"`
+	Enabled           *bool                      `json:"enabled,omitempty"`
+	Mode              *string                    `json:"mode,omitempty"`
+	Scope             *store.MessagePolicyScope  `json:"scope,omitempty"`
+	Steps             *[]store.MessagePolicyStep `json:"steps,omitempty"`
+	OnUncertain       *string                    `json:"on_uncertain,omitempty"`
+	OnFailed          *string                    `json:"on_failed,omitempty"`
+	OnFailedReasons   *map[string]string         `json:"on_failed_reasons,omitempty"`
+	RejectReason      *string                    `json:"reject_reason,omitempty"`
+	RejectRemediation *string                    `json:"reject_remediation,omitempty"`
+	ExpectedRevision  int64                      `json:"expected_revision,omitempty"`
 }
 
 // MessagePolicyInlineSpec carries an inline policy definition for the policy
@@ -130,8 +143,7 @@ type MessagePolicyInlineSpec struct {
 	Description       string                    `json:"description,omitempty"`
 	Mode              string                    `json:"mode,omitempty"`
 	Scope             *store.MessagePolicyScope `json:"scope,omitempty"`
-	ViolationRule     string                    `json:"violation_rule,omitempty"`
-	SystemOneRule     string                    `json:"system_one_rule,omitempty"`
+	Steps             []store.MessagePolicyStep `json:"steps,omitempty"`
 	OnUncertain       string                    `json:"on_uncertain,omitempty"`
 	OnFailed          string                    `json:"on_failed,omitempty"`
 	OnFailedReasons   map[string]string         `json:"on_failed_reasons,omitempty"`
@@ -140,10 +152,7 @@ type MessagePolicyInlineSpec struct {
 }
 
 // MessagePolicyTestSample carries synthetic send facts for the policy test
-// endpoint. The sample body is never persisted or echoed in the response. When
-// the tested policy has a system_one_rule and synthetic judgments are not
-// supplied, selected sample fields are sent to the configured provider, which
-// may incur provider cost, with no automatic replay or retry.
+// endpoint. The sample body is never persisted or echoed in the response.
 type MessagePolicyTestSample struct {
 	Surface           string                           `json:"surface,omitempty"`
 	Body              string                           `json:"body"`
@@ -156,9 +165,7 @@ type MessagePolicyTestSample struct {
 	Sender            *messagepolicy.SenderFacts       `json:"sender,omitempty"`
 	Recipient         *messagepolicy.RecipientFacts    `json:"recipient,omitempty"`
 	Conversation      *messagepolicy.ConversationFacts `json:"conversation,omitempty"`
-	Judgments         *messagepolicy.Judgments         `json:"judgments,omitempty"`
-	JudgmentFlags     map[string]bool                  `json:"judgment_flags,omitempty"`
-	JudgmentLabels    map[string]string                `json:"judgment_labels,omitempty"`
+	StepJudgments     map[string]json.RawMessage       `json:"step_judgments,omitempty"`
 }
 
 // TestMessagePolicyRequest is the request body for POST .../message-policies/test
@@ -169,8 +176,7 @@ type TestMessagePolicyRequest struct {
 	Name              string                    `json:"name,omitempty"`
 	Mode              string                    `json:"mode,omitempty"`
 	Scope             *store.MessagePolicyScope `json:"scope,omitempty"`
-	ViolationRule     string                    `json:"violation_rule,omitempty"`
-	SystemOneRule     string                    `json:"system_one_rule,omitempty"`
+	Steps             []store.MessagePolicyStep `json:"steps,omitempty"`
 	OnUncertain       string                    `json:"on_uncertain,omitempty"`
 	OnFailed          string                    `json:"on_failed,omitempty"`
 	OnFailedReasons   map[string]string         `json:"on_failed_reasons,omitempty"`
@@ -182,35 +188,119 @@ type TestMessagePolicyRequest struct {
 	Body    string                   `json:"body,omitempty"`
 }
 
+// TestMessagePolicyDecidingStep identifies the step that terminated a chain
+// policy /test evaluation (SP1 §1.6).
+type TestMessagePolicyDecidingStep struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// TestMessagePolicyStepResult reports one step's outcome from a chain policy
+// /test evaluation (SP1 §1.6). Unexecuted steps carry Executed: false and omit
+// runtime outcome fields.
+type TestMessagePolicyStepResult struct {
+	Index            int      `json:"index"`
+	ID               string   `json:"id"`
+	Role             string   `json:"role"`
+	Dialect          string   `json:"dialect"`
+	Executed         bool     `json:"executed"`
+	Synthetic        *bool    `json:"synthetic,omitempty"`
+	Class            string   `json:"class,omitempty"`
+	ConsumerHandling string   `json:"consumer_handling,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	Observed         *float64 `json:"observed,omitempty"`
+	DurationMs       *int64   `json:"duration_ms,omitempty"`
+}
+
 // TestMessagePolicyResponse is the content-free policy test evaluation response.
 // It never echoes the sample message body.
 type TestMessagePolicyResponse struct {
-	PolicyID       string          `json:"policy_id,omitempty"`
-	PolicyName     string          `json:"policy_name"`
-	PolicyRevision int64           `json:"policy_revision,omitempty"`
-	Mode           string          `json:"mode"`
-	Surface        string          `json:"surface"`
-	ScopeMatched   bool            `json:"scope_matched"`
-	Class          string          `json:"class"`
-	ReasonCode     string          `json:"reason_code,omitempty"`
-	Outcome        string          `json:"outcome"`
-	Action         string          `json:"action"`
-	Reason         string          `json:"reason,omitempty"`
-	Remediation    string          `json:"remediation,omitempty"`
-	Evaluation     json.RawMessage `json:"evaluation,omitempty"`
-	ElapsedMs      int64           `json:"elapsed_ms"`
-	BodyBytes      int             `json:"body_bytes"`
-	BodyTruncated  bool            `json:"body_truncated"`
+	PolicyID       string                         `json:"policy_id,omitempty"`
+	PolicyName     string                         `json:"policy_name"`
+	PolicyRevision int64                          `json:"policy_revision,omitempty"`
+	Mode           string                         `json:"mode"`
+	Surface        string                         `json:"surface"`
+	ScopeMatched   bool                           `json:"scope_matched"`
+	Class          string                         `json:"class"`
+	ReasonCode     string                         `json:"reason_code,omitempty"`
+	Outcome        string                         `json:"outcome"`
+	Action         string                         `json:"action"`
+	Reason         string                         `json:"reason,omitempty"`
+	Remediation    string                         `json:"remediation,omitempty"`
+	Evaluation     json.RawMessage                `json:"evaluation,omitempty"`
+	ElapsedMs      int64                          `json:"elapsed_ms"`
+	BodyBytes      int                            `json:"body_bytes"`
+	BodyTruncated  bool                           `json:"body_truncated"`
+	Through        *int                           `json:"through,omitempty"`
+	DecidingStep   *TestMessagePolicyDecidingStep `json:"deciding_step,omitempty"`
+	Verdict        string                         `json:"verdict,omitempty"`
+	Steps          []TestMessagePolicyStepResult  `json:"steps,omitempty"`
 }
 
-func toMessagePolicyResponse(pol store.MessagePolicy) MessagePolicyResponse {
+func cloneStoreSteps(in []store.MessagePolicyStep) []store.MessagePolicyStep {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]store.MessagePolicyStep, len(in))
+	for i, st := range in {
+		out[i] = st.Clone()
+	}
+	return out
+}
+
+func chainStepSpecsFromStore(in []store.MessagePolicyStep) []messagepolicy.ChainStepSpec {
+	out := make([]messagepolicy.ChainStepSpec, len(in))
+	for i, st := range in {
+		out[i] = messagepolicy.ChainStepSpec{
+			ID:                st.ID,
+			Role:              st.Role,
+			Dialect:           st.Dialect,
+			Expr:              st.Expr,
+			SystemOne:         st.SystemOne,
+			Reason:            st.Reason,
+			Remediation:       st.Remediation,
+			VerdictMapping:    verdictMappingInputFromStore(st.VerdictMapping),
+			HasVerdictMapping: st.VerdictMapping != nil,
+		}
+	}
+	return out
+}
+
+func (s *Server) chainAuthoringScope() messagepolicy.ChainAuthoringScopeInfo {
+	chainsOn := s.experimentEnabled(experiments.MessagePolicies)
+	systemOneOn := s.experimentEnabled(experiments.SystemOne)
+	if systemOneOn {
+		if ev := s.MessagePolicyEvaluator(); ev != nil {
+			systemOneOn = ev.SystemOneAdmitted()
+		} else {
+			systemOneOn = false
+		}
+	}
+	return messagepolicy.ChainAuthoringScope(chainsOn, systemOneOn)
+}
+
+func toMessagePolicyResponse(pol store.MessagePolicy, chainScope messagepolicy.ChainAuthoringScopeInfo, _ bool) MessagePolicyResponse {
 	cp := pol.Clone()
 	if cp.Scope.Surfaces == nil {
 		cp.Scope.Surfaces = []string{}
 	}
+	var steps []store.MessagePolicyStep
+	if cp.HasChain() {
+		steps = cloneStoreSteps(cp.Chain.Steps)
+		// O3: do not expose the legacy downgrade sentinel (violation_rule: "true")
+		// as the user's rule on API responses, and avoid duplicating steps under
+		// both `chain` and top-level `steps`. Storage is unchanged.
+		cp.ViolationRule = ""
+		cp.SystemOneRule = ""
+		cp.RejectReason = cp.Chain.RejectReason
+		cp.RejectRemediation = cp.Chain.RejectRemediation
+		cp.Chain = nil
+	}
 	return MessagePolicyResponse{
-		MessagePolicy: *cp,
-		Coverage:      messagepolicy.Coverage(),
+		MessagePolicy:  *cp,
+		Steps:          steps,
+		Coverage:       messagepolicy.Coverage(),
+		ChainAuthoring: chainScope,
 	}
 }
 
@@ -623,13 +713,17 @@ func messagePolicyTestBucketKey(ctx context.Context, projectID string) (string, 
 	return identity.Type() + ":" + identity.ID() + ":" + projectID, true
 }
 
-// allowMessagePolicyLiveTest enforces the per-caller per-project rate limit on
-// live System One /test evaluations. Called after authz, authoring validation,
-// scope matching, and credential-boundary checks so 400/403 and out-of-scope
-// requests are never charged, and before any secret lookup, token mint, or
-// provider call. Fails closed (401 Unauthorized, no shared bucket) if no
-// verified identity is present on the request context.
-func (s *Server) allowMessagePolicyLiveTest(w http.ResponseWriter, r *http.Request, projectID string) bool {
+// allowMessagePolicyLiveTestN enforces the per-caller per-project rate limit on
+// live System One /test evaluations (charging n tokens for n live judgment
+// steps). Called after authz, authoring validation, scope matching, and
+// credential-boundary checks so 400/403 and out-of-scope requests are never
+// charged, and before any secret lookup, token mint, or provider call. Fails
+// closed (401 Unauthorized, no shared bucket) if no verified identity is present
+// on the request context.
+func (s *Server) allowMessagePolicyLiveTestN(w http.ResponseWriter, r *http.Request, projectID string, n int) bool {
+	if n <= 0 {
+		return true
+	}
 	key, ok := messagePolicyTestBucketKey(r.Context(), projectID)
 	if !ok {
 		Unauthorized(w)
@@ -638,7 +732,7 @@ func (s *Server) allowMessagePolicyLiveTest(w http.ResponseWriter, r *http.Reque
 	if s.messagePolicyTestLimiter == nil {
 		return true
 	}
-	allowed, retryAfter := s.messagePolicyTestLimiter.Allow(key)
+	allowed, retryAfter := s.messagePolicyTestLimiter.AllowN(key, n)
 	if allowed {
 		return true
 	}
@@ -880,15 +974,17 @@ func (s *Server) handleListMessagePolicies(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	chainScope := s.chainAuthoringScope()
 	out := make([]MessagePolicyResponse, 0, len(res.Items))
 	for i := range res.Items {
-		out = append(out, toMessagePolicyResponse(res.Items[i]))
+		out = append(out, toMessagePolicyResponse(res.Items[i], chainScope, true))
 	}
 	writeJSON(w, http.StatusOK, ListMessagePoliciesResponse{
-		Policies:   out,
-		Coverage:   messagepolicy.Coverage(),
-		NextCursor: res.NextCursor,
-		TotalCount: res.TotalCount,
+		Policies:       out,
+		Coverage:       messagepolicy.Coverage(),
+		ChainAuthoring: chainScope,
+		NextCursor:     res.NextCursor,
+		TotalCount:     res.TotalCount,
 	})
 }
 
@@ -898,15 +994,145 @@ func (s *Server) handleGetMessagePolicy(w http.ResponseWriter, r *http.Request, 
 		writeErrorFromErr(w, err, "Message policy")
 		return
 	}
-	writeJSON(w, http.StatusOK, toMessagePolicyResponse(*pol))
+	writeJSON(w, http.StatusOK, toMessagePolicyResponse(*pol, s.chainAuthoringScope(), false))
+}
+
+type messagePolicyBodyCheck struct {
+	hasDirection bool
+	legacyField  string
+}
+
+// readMessagePolicyBody decodes the bounded JSON request body into dst while
+// preserving unknown-field and trailing-data tolerance for existing clients,
+// and reports whether the unsupported DS4 field scope.direction or any retired
+// legacy authoring field (violation_rule, system_one_rule, chain_source, or
+// on /test: sample.judgments / sample.judgment_flags / sample.judgment_labels)
+// was supplied.
+func readMessagePolicyBody(r *http.Request, dst any, allowNestedPolicy bool) (messagePolicyBodyCheck, error) {
+	if r.Body == nil {
+		return messagePolicyBodyCheck{}, fmt.Errorf("empty request body")
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return messagePolicyBodyCheck{}, err
+	}
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(dst); err != nil {
+		return messagePolicyBodyCheck{}, err
+	}
+	return inspectMessagePolicyBody(raw, allowNestedPolicy), nil
+}
+
+func inspectMessagePolicyBody(raw []byte, allowNestedPolicy bool) messagePolicyBodyCheck {
+	var top map[string]json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&top); err != nil {
+		return messagePolicyBodyCheck{}
+	}
+	isNonNull := func(v json.RawMessage) bool {
+		return strings.TrimSpace(string(v)) != "null"
+	}
+	findLegacyKey := func(obj map[string]json.RawMessage, prefix string) string {
+		for _, name := range []string{"violation_rule", "system_one_rule", "chain_source"} {
+			for k, v := range obj {
+				if strings.EqualFold(k, name) && isNonNull(v) {
+					return prefix + name
+				}
+			}
+		}
+		return ""
+	}
+	hasDir := func(scopeRaw json.RawMessage) bool {
+		if len(scopeRaw) == 0 {
+			return false
+		}
+		var scopeObj map[string]json.RawMessage
+		if err := json.Unmarshal(scopeRaw, &scopeObj); err != nil {
+			return false
+		}
+		for k, v := range scopeObj {
+			if strings.EqualFold(k, "direction") && isNonNull(v) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var res messagePolicyBodyCheck
+	if lf := findLegacyKey(top, ""); lf != "" {
+		res.legacyField = lf
+	}
+	for k, v := range top {
+		if strings.EqualFold(k, "scope") && hasDir(v) {
+			res.hasDirection = true
+		}
+		if allowNestedPolicy && strings.EqualFold(k, "policy") {
+			var polObj map[string]json.RawMessage
+			if err := json.Unmarshal(v, &polObj); err == nil {
+				if res.legacyField == "" {
+					if lf := findLegacyKey(polObj, "policy."); lf != "" {
+						res.legacyField = lf
+					}
+				}
+				for pk, pv := range polObj {
+					if strings.EqualFold(pk, "scope") && hasDir(pv) {
+						res.hasDirection = true
+					}
+				}
+			}
+		}
+		if allowNestedPolicy && strings.EqualFold(k, "sample") && res.legacyField == "" {
+			var sampleObj map[string]json.RawMessage
+			if err := json.Unmarshal(v, &sampleObj); err == nil {
+				for _, name := range []string{"judgments", "judgment_flags", "judgment_labels"} {
+					for sk, sv := range sampleObj {
+						if strings.EqualFold(sk, name) && isNonNull(sv) {
+							res.legacyField = "sample." + name
+							break
+						}
+					}
+					if res.legacyField != "" {
+						break
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
+func writeScopeDirectionUnsupported(w http.ResponseWriter) {
+	writeError(w, http.StatusBadRequest, messagepolicy.ErrCodeNotYetSupported,
+		"scope.direction is not yet supported",
+		map[string]interface{}{"field": "scope.direction"})
+}
+
+func writeLegacyFieldRejected(w http.ResponseWriter, field string) {
+	writeError(w, http.StatusBadRequest, ErrCodeValidationError,
+		fmt.Sprintf("%s is no longer supported; author message policies using steps", field),
+		map[string]interface{}{"field": field})
 }
 
 func (s *Server) handleCreateMessagePolicy(w http.ResponseWriter, r *http.Request, project *store.Project, actorID string) {
 	ctx := r.Context()
 	r.Body = http.MaxBytesReader(w, r.Body, maxMessagePolicyWriteBodyBytes)
 	var req CreateMessagePolicyRequest
-	if err := readJSON(r, &req); err != nil {
+	check, err := readMessagePolicyBody(r, &req, false)
+	if err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+	if check.legacyField != "" {
+		writeLegacyFieldRejected(w, check.legacyField)
+		return
+	}
+	if check.hasDirection {
+		writeScopeDirectionUnsupported(w)
+		return
+	}
+
+	if len(req.Steps) == 0 {
+		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
+			"steps is required; supply between 1 and 8 steps",
+			map[string]interface{}{"field": "steps"})
 		return
 	}
 
@@ -914,8 +1140,8 @@ func (s *Server) handleCreateMessagePolicy(w http.ResponseWriter, r *http.Reques
 		Name:              strings.TrimSpace(req.Name),
 		Mode:              req.Mode,
 		Scope:             authoringScopeFromStore(req.Scope),
-		ViolationRule:     req.ViolationRule,
-		SystemOneRule:     req.SystemOneRule,
+		HasSteps:          true,
+		Steps:             chainStepSpecsFromStore(req.Steps),
 		OnUncertain:       strings.TrimSpace(req.OnUncertain),
 		OnFailed:          strings.TrimSpace(req.OnFailed),
 		OnFailedReasons:   req.OnFailedReasons,
@@ -939,20 +1165,27 @@ func (s *Server) handleCreateMessagePolicy(w http.ResponseWriter, r *http.Reques
 	scope.Recipient.AgentIDs = canonicalRecipientIDs
 
 	policy := &store.MessagePolicy{
-		ProjectID:         project.ID,
-		Name:              spec.Name,
-		Description:       req.Description,
-		Enabled:           enabled,
-		Mode:              mode,
-		Scope:             scope,
-		ViolationRule:     req.ViolationRule,
-		SystemOneRule:     req.SystemOneRule,
-		SystemOneRefs:     messagepolicy.ExtractSystemOneRefs(req.SystemOneRule),
-		OnUncertain:       spec.OnUncertain,
-		OnFailed:          spec.OnFailed,
-		OnFailedReasons:   req.OnFailedReasons,
-		RejectReason:      req.RejectReason,
-		RejectRemediation: req.RejectRemediation,
+		ProjectID:       project.ID,
+		Name:            spec.Name,
+		Description:     req.Description,
+		Enabled:         enabled,
+		Mode:            mode,
+		Scope:           scope,
+		OnUncertain:     spec.OnUncertain,
+		OnFailed:        spec.OnFailed,
+		OnFailedReasons: req.OnFailedReasons,
+		Chain: &store.MessagePolicyChain{
+			Version:           store.MessagePolicyChainVersion,
+			Steps:             cloneStoreSteps(req.Steps),
+			RejectReason:      req.RejectReason,
+			RejectRemediation: req.RejectRemediation,
+		},
+		// D6 downgrade safeguard: store fail-closed sentinel in legacy columns.
+		ViolationRule:     messagepolicy.ChainLegacySentinelViolationRule,
+		SystemOneRule:     "",
+		SystemOneRefs:     messagepolicy.ExtractChainSystemOneRefs(spec.Steps),
+		RejectReason:      messagepolicy.ChainLegacySentinelRejectReason(spec.Name),
+		RejectRemediation: "",
 		CreatedBy:         actorID,
 		UpdatedBy:         actorID,
 	}
@@ -984,7 +1217,7 @@ func (s *Server) handleCreateMessagePolicy(w http.ResponseWriter, r *http.Reques
 		AfterSummary: string(afterSummary),
 	})
 
-	writeJSON(w, http.StatusCreated, toMessagePolicyResponse(*policy))
+	writeJSON(w, http.StatusCreated, toMessagePolicyResponse(*policy, s.chainAuthoringScope(), false))
 }
 
 func (s *Server) handlePatchMessagePolicy(w http.ResponseWriter, r *http.Request, project *store.Project, policyRef, actorID string) {
@@ -997,8 +1230,17 @@ func (s *Server) handlePatchMessagePolicy(w http.ResponseWriter, r *http.Request
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxMessagePolicyWriteBodyBytes)
 	var req PatchMessagePolicyRequest
-	if err := readJSON(r, &req); err != nil {
+	check, err := readMessagePolicyBody(r, &req, false)
+	if err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+	if check.legacyField != "" {
+		writeLegacyFieldRejected(w, check.legacyField)
+		return
+	}
+	if check.hasDirection {
+		writeScopeDirectionUnsupported(w)
 		return
 	}
 
@@ -1010,6 +1252,26 @@ func (s *Server) handlePatchMessagePolicy(w http.ResponseWriter, r *http.Request
 				"expected_revision": req.ExpectedRevision,
 				"current_revision":  prevRevision,
 			})
+		return
+	}
+
+	isEnabledOnly := req.Enabled != nil &&
+		req.Steps == nil &&
+		req.Name == nil &&
+		req.Description == nil &&
+		req.Mode == nil &&
+		req.Scope == nil &&
+		req.OnUncertain == nil &&
+		req.OnFailed == nil &&
+		req.OnFailedReasons == nil &&
+		req.RejectReason == nil &&
+		req.RejectRemediation == nil
+	isChainDisableOnly := existing.HasChain() && isEnabledOnly && !*req.Enabled
+
+	if !existing.HasChain() {
+		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
+			"old-format message policies are no longer supported; delete and recreate with steps",
+			map[string]interface{}{"field": "steps"})
 		return
 	}
 
@@ -1029,12 +1291,6 @@ func (s *Server) handlePatchMessagePolicy(w http.ResponseWriter, r *http.Request
 	if req.Scope != nil {
 		candidate.Scope = req.Scope.Clone()
 	}
-	if req.ViolationRule != nil {
-		candidate.ViolationRule = *req.ViolationRule
-	}
-	if req.SystemOneRule != nil {
-		candidate.SystemOneRule = *req.SystemOneRule
-	}
 	if req.OnUncertain != nil {
 		candidate.OnUncertain = strings.TrimSpace(*req.OnUncertain)
 	}
@@ -1052,49 +1308,70 @@ func (s *Server) handlePatchMessagePolicy(w http.ResponseWriter, r *http.Request
 			candidate.OnFailedReasons = cp
 		}
 	}
-	if req.RejectReason != nil {
-		candidate.RejectReason = *req.RejectReason
-	}
-	if req.RejectRemediation != nil {
-		candidate.RejectRemediation = *req.RejectRemediation
-	}
 	candidate.UpdatedBy = actorID
 	// Pin optimistic concurrency against the revision we loaded.
 	candidate.Revision = prevRevision
 
-	spec := messagepolicy.AuthoringSpec{
-		Name:              candidate.Name,
-		Mode:              candidate.Mode,
-		Scope:             authoringScopeFromStore(candidate.Scope),
-		ViolationRule:     candidate.ViolationRule,
-		SystemOneRule:     candidate.SystemOneRule,
-		OnUncertain:       candidate.OnUncertain,
-		OnFailed:          candidate.OnFailed,
-		OnFailedReasons:   candidate.OnFailedReasons,
-		RejectReason:      candidate.RejectReason,
-		RejectRemediation: candidate.RejectRemediation,
+	if req.RejectReason != nil {
+		candidate.Chain.RejectReason = *req.RejectReason
 	}
-	// Attach project.ID to ctx so System One authoring enforces the P2b
-	// per-project instance allowlist and runtime binding checks via
-	// ValidateCompiled, except when PATCH results in a disabled policy with
-	// system_one_rule unchanged (so operators can always disable a policy
-	// whose provider binding is broken, ambiguous, deleted, or while
-	// hub.system_one is off). Re-enabling or changing system_one_rule stays
-	// strictly validated.
-	authorCtx := ctx
-	if req.SystemOneRule == nil && !candidate.Enabled {
-		spec.SkipSystemOneBindingValidation = true
-	} else {
-		authorCtx = systemoneruntime.WithEvalProjectID(ctx, project.ID)
+	if req.RejectRemediation != nil {
+		candidate.Chain.RejectRemediation = *req.RejectRemediation
 	}
-	mode, canonicalSenderIDs, canonicalRecipientIDs, ok := s.validateMessagePolicyAuthoring(authorCtx, w, project.ID, spec, true)
-	if !ok {
-		return
+	if req.Steps != nil {
+		candidate.Chain.Steps = cloneStoreSteps(*req.Steps)
 	}
-	candidate.Mode = mode
-	candidate.Scope.Sender.AgentIDs = canonicalSenderIDs
-	candidate.Scope.Recipient.AgentIDs = canonicalRecipientIDs
-	candidate.SystemOneRefs = messagepolicy.ExtractSystemOneRefs(candidate.SystemOneRule)
+	// D6 downgrade safeguard: maintain fail-closed sentinel in legacy columns.
+	candidate.ViolationRule = messagepolicy.ChainLegacySentinelViolationRule
+	candidate.SystemOneRule = ""
+	candidate.SystemOneRefs = messagepolicy.ExtractChainSystemOneRefs(chainStepSpecsFromStore(candidate.Chain.Steps))
+	candidate.RejectReason = messagepolicy.ChainLegacySentinelRejectReason(candidate.Name)
+	candidate.RejectRemediation = ""
+
+	// Skip full chain validation on disable-only PATCH so operators can always
+	// disable a stored chain policy even if it would no longer validate.
+	if !isChainDisableOnly {
+		// Tolerate retired on_failed_reasons keys (e.g. chain_disabled) that
+		// were already persisted on existing when PATCH does not add or modify
+		// them (R-F: stored keys remain tolerated without rewriting the row).
+		var toleratedRetired map[string]bool
+		for k, prevVal := range existing.OnFailedReasons {
+			if messagepolicy.IsRetiredFailureReason(k) {
+				if curVal, ok := candidate.OnFailedReasons[k]; ok && curVal == prevVal {
+					if toleratedRetired == nil {
+						toleratedRetired = make(map[string]bool)
+					}
+					toleratedRetired[k] = true
+				}
+			}
+		}
+		spec := messagepolicy.AuthoringSpec{
+			Name:                            candidate.Name,
+			Mode:                            candidate.Mode,
+			Scope:                           authoringScopeFromStore(candidate.Scope),
+			HasSteps:                        true,
+			Steps:                           chainStepSpecsFromStore(candidate.Chain.Steps),
+			OnUncertain:                     candidate.OnUncertain,
+			OnFailed:                        candidate.OnFailed,
+			OnFailedReasons:                 candidate.OnFailedReasons,
+			RejectReason:                    candidate.Chain.RejectReason,
+			RejectRemediation:               candidate.Chain.RejectRemediation,
+			ToleratedRetiredOnFailedReasons: toleratedRetired,
+		}
+		authorCtx := ctx
+		if req.Steps == nil && !candidate.Enabled {
+			spec.SkipSystemOneBindingValidation = true
+		} else {
+			authorCtx = systemoneruntime.WithEvalProjectID(ctx, project.ID)
+		}
+		mode, canonicalSenderIDs, canonicalRecipientIDs, ok := s.validateMessagePolicyAuthoring(authorCtx, w, project.ID, spec, true)
+		if !ok {
+			return
+		}
+		candidate.Mode = mode
+		candidate.Scope.Sender.AgentIDs = canonicalSenderIDs
+		candidate.Scope.Recipient.AgentIDs = canonicalRecipientIDs
+	}
 
 	if err := s.store.UpdateMessagePolicy(ctx, candidate); err != nil {
 		switch {
@@ -1135,7 +1412,7 @@ func (s *Server) handlePatchMessagePolicy(w http.ResponseWriter, r *http.Request
 		AfterSummary:  string(afterSummary),
 	})
 
-	writeJSON(w, http.StatusOK, toMessagePolicyResponse(*candidate))
+	writeJSON(w, http.StatusOK, toMessagePolicyResponse(*candidate, s.chainAuthoringScope(), false))
 }
 
 func (s *Server) handleDeleteMessagePolicy(w http.ResponseWriter, r *http.Request, project *store.Project, policyRef string) {
@@ -1187,8 +1464,17 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxMessagePolicyTestBodyBytes)
 	var req TestMessagePolicyRequest
-	if err := readJSON(r, &req); err != nil {
+	check, err := readMessagePolicyBody(r, &req, true)
+	if err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+	if check.legacyField != "" {
+		writeLegacyFieldRejected(w, check.legacyField)
+		return
+	}
+	if check.hasDirection {
+		writeScopeDirectionUnsupported(w)
 		return
 	}
 
@@ -1199,8 +1485,7 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 		Name:              req.Name,
 		Mode:              req.Mode,
 		Scope:             req.Scope,
-		ViolationRule:     req.ViolationRule,
-		SystemOneRule:     req.SystemOneRule,
+		Steps:             req.Steps,
 		OnUncertain:       req.OnUncertain,
 		OnFailed:          req.OnFailed,
 		OnFailedReasons:   req.OnFailedReasons,
@@ -1213,6 +1498,12 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 
 	var effective store.MessagePolicy
 	if stored != nil {
+		if !stored.HasChain() && len(inline.Steps) == 0 {
+			writeError(w, http.StatusBadRequest, ErrCodeValidationError,
+				"old-format message policies cannot be tested without supplying steps",
+				map[string]interface{}{"field": "steps"})
+			return
+		}
 		effective = *stored.Clone()
 		if inline.Name != "" {
 			effective.Name = strings.TrimSpace(inline.Name)
@@ -1223,12 +1514,6 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 		if inline.Scope != nil {
 			effective.Scope = inline.Scope.Clone()
 		}
-		if inline.ViolationRule != "" {
-			effective.ViolationRule = inline.ViolationRule
-		}
-		if inline.SystemOneRule != "" {
-			effective.SystemOneRule = inline.SystemOneRule
-		}
 		if inline.OnUncertain != "" {
 			effective.OnUncertain = strings.TrimSpace(inline.OnUncertain)
 		}
@@ -1238,13 +1523,29 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 		if inline.OnFailedReasons != nil {
 			effective.OnFailedReasons = inline.OnFailedReasons
 		}
+		if effective.Chain == nil {
+			effective.Chain = &store.MessagePolicyChain{
+				Version: store.MessagePolicyChainVersion,
+			}
+		}
+		if inline.Steps != nil {
+			effective.Chain.Steps = cloneStoreSteps(inline.Steps)
+		}
 		if inline.RejectReason != "" {
-			effective.RejectReason = inline.RejectReason
+			effective.Chain.RejectReason = inline.RejectReason
 		}
 		if inline.RejectRemediation != "" {
-			effective.RejectRemediation = inline.RejectRemediation
+			effective.Chain.RejectRemediation = inline.RejectRemediation
 		}
+		effective.ViolationRule = ""
+		effective.SystemOneRule = ""
 	} else {
+		if len(inline.Steps) == 0 {
+			writeError(w, http.StatusBadRequest, ErrCodeValidationError,
+				"steps is required; supply between 1 and 8 steps",
+				map[string]interface{}{"field": "steps"})
+			return
+		}
 		name := strings.TrimSpace(inline.Name)
 		if name == "" {
 			name = "inline-test"
@@ -1258,32 +1559,49 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 			}
 		}
 		effective = store.MessagePolicy{
-			ProjectID:         project.ID,
-			Name:              name,
-			Enabled:           true,
-			Mode:              inline.Mode,
-			Scope:             scope,
-			ViolationRule:     inline.ViolationRule,
-			SystemOneRule:     inline.SystemOneRule,
-			OnUncertain:       strings.TrimSpace(inline.OnUncertain),
-			OnFailed:          strings.TrimSpace(inline.OnFailed),
-			OnFailedReasons:   inline.OnFailedReasons,
-			RejectReason:      inline.RejectReason,
-			RejectRemediation: inline.RejectRemediation,
+			ProjectID:       project.ID,
+			Name:            name,
+			Enabled:         true,
+			Mode:            inline.Mode,
+			Scope:           scope,
+			OnUncertain:     strings.TrimSpace(inline.OnUncertain),
+			OnFailed:        strings.TrimSpace(inline.OnFailed),
+			OnFailedReasons: inline.OnFailedReasons,
+			Chain: &store.MessagePolicyChain{
+				Version:           store.MessagePolicyChainVersion,
+				Steps:             cloneStoreSteps(inline.Steps),
+				RejectReason:      inline.RejectReason,
+				RejectRemediation: inline.RejectRemediation,
+			},
+		}
+	}
+
+	var toleratedRetired map[string]bool
+	if stored != nil {
+		for k, prevVal := range stored.OnFailedReasons {
+			if messagepolicy.IsRetiredFailureReason(k) {
+				if curVal, ok := effective.OnFailedReasons[k]; ok && curVal == prevVal {
+					if toleratedRetired == nil {
+						toleratedRetired = make(map[string]bool)
+					}
+					toleratedRetired[k] = true
+				}
+			}
 		}
 	}
 
 	spec := messagepolicy.AuthoringSpec{
-		Name:              effective.Name,
-		Mode:              effective.Mode,
-		Scope:             authoringScopeFromStore(effective.Scope),
-		ViolationRule:     effective.ViolationRule,
-		SystemOneRule:     effective.SystemOneRule,
-		OnUncertain:       effective.OnUncertain,
-		OnFailed:          effective.OnFailed,
-		OnFailedReasons:   effective.OnFailedReasons,
-		RejectReason:      effective.RejectReason,
-		RejectRemediation: effective.RejectRemediation,
+		Name:                            effective.Name,
+		Mode:                            effective.Mode,
+		Scope:                           authoringScopeFromStore(effective.Scope),
+		HasSteps:                        true,
+		Steps:                           chainStepSpecsFromStore(effective.Chain.Steps),
+		OnUncertain:                     effective.OnUncertain,
+		OnFailed:                        effective.OnFailed,
+		OnFailedReasons:                 effective.OnFailedReasons,
+		RejectReason:                    effective.Chain.RejectReason,
+		RejectRemediation:               effective.Chain.RejectRemediation,
+		ToleratedRetiredOnFailedReasons: toleratedRetired,
 	}
 	// Attach project.ID to evalCtx so System One validation on /test enforces
 	// the exact same project allowlist and binding rules as create/update
@@ -1305,6 +1623,19 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 	}
 	if req.Sample != nil {
 		sample = *req.Sample
+	}
+	var syntheticStepJudgments map[string]*systemone.Evaluation
+	if len(sample.StepJudgments) > 0 {
+		var parseErr *messagepolicy.ValidationError
+		syntheticStepJudgments, parseErr = messagepolicy.ParseSyntheticStepJudgments(
+			chainStepInputsFromStore(effective.Chain.Steps),
+			sample.StepJudgments,
+		)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, parseErr.Code, parseErr.Message,
+				map[string]interface{}{"field": parseErr.Field})
+			return
+		}
 	}
 
 	surface := strings.TrimSpace(sample.Surface)
@@ -1417,19 +1748,6 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 	}
 
 	var judgments messagepolicy.Judgments
-	manualJudgments := false
-	if sample.Judgments != nil {
-		judgments = *sample.Judgments
-		manualJudgments = true
-	}
-	if len(sample.JudgmentFlags) > 0 {
-		judgments.Flags = sample.JudgmentFlags
-		manualJudgments = true
-	}
-	if len(sample.JudgmentLabels) > 0 {
-		judgments.Labels = sample.JudgmentLabels
-		manualJudgments = true
-	}
 
 	facts := messagepolicy.Facts{
 		Surface:   surface,
@@ -1448,46 +1766,54 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 		Judgments:         judgments,
 	}
 
-	hasSystemOne := strings.TrimSpace(effective.SystemOneRule) != ""
-	if hasSystemOne && !manualJudgments {
-		if !s.authorizeMessagePolicyTestSystemOne(w, r, project, effective.SystemOneRule) {
-			return
+	var cls messagepolicy.Classification
+	var elapsedMs int64
+	chainSteps := chainStepInputsFromStore(effective.Chain.Steps)
+	var liveJudgmentSteps []messagepolicy.ChainStepInput
+	for _, st := range chainSteps {
+		if st.Role == messagepolicy.StepRoleJudgment {
+			if _, isSynth := syntheticStepJudgments[st.ID]; !isSynth {
+				liveJudgmentSteps = append(liveJudgmentSteps, st)
+			}
 		}
-		if !s.allowMessagePolicyLiveTest(w, r, project.ID) {
+	}
+	if len(liveJudgmentSteps) > 0 {
+		// Check authz for every live judgment step before any evaluation
+		// (reached or not) and atomically charge n_live tokens up front (§1.5).
+		for _, st := range liveJudgmentSteps {
+			if !s.authorizeMessagePolicyTestSystemOne(w, r, project, string(st.SystemOne)) {
+				return
+			}
+		}
+		if !s.allowMessagePolicyLiveTestN(w, r, project.ID, len(liveJudgmentSteps)) {
 			return
 		}
 	}
 
-	var cls messagepolicy.Classification
-	var elapsedMs int64
-	if !hasSystemOne && bodyTruncated {
+	if bodyTruncated && !messagepolicy.ChainHasJudgmentSteps(chainSteps) {
+		prov := messagepolicy.NewPreRunChainProvenance("", messagepolicy.ReasonBodyTruncated)
+		prov.Digest = computePolicyChainDigest(&effective)
 		cls = messagepolicy.Classification{
-			Class:  messagepolicy.ClassFailed,
-			Reason: messagepolicy.ReasonBodyTruncated,
+			Class:           messagepolicy.ClassFailed,
+			Reason:          messagepolicy.ReasonBodyTruncated,
+			ChainProvenance: prov,
 		}
 	} else {
 		ev := s.MessagePolicyEvaluator()
+		soBudget := s.messagePolicyGate.systemOneSendBudget()
 		start := time.Now()
-		if hasSystemOne && !manualJudgments {
-			soBudget := s.messagePolicyGate.systemOneSendBudget()
-			cls = ev.EvaluatePolicyTest(
-				evalCtx,
-				effective.ID,
-				effective.Revision,
-				effective.ViolationRule,
-				effective.SystemOneRule,
-				project.ID,
-				facts,
-				[]messagepolicy.EvalOption{messagepolicy.WithBudget(messagepolicy.NewSendBudget())},
-				[]messagepolicy.EvalOption{messagepolicy.WithMaxEvalTime(soBudget)},
-			)
-			judgments = cls.Judgments
-		} else {
-			act := messagepolicy.NewActivation(facts)
-			cls = ev.EvaluateExpr(ctx, effective.ViolationRule, act,
-				messagepolicy.WithBudget(messagepolicy.NewSendBudget()),
-			)
-		}
+		cls = ev.EvaluateChainTestWithJudgments(
+			evalCtx,
+			chainSteps,
+			effective.Chain.RejectReason,
+			effective.Chain.RejectRemediation,
+			project.ID,
+			facts,
+			syntheticStepJudgments,
+			[]messagepolicy.EvalOption{messagepolicy.WithBudget(messagepolicy.NewSendBudget())},
+			soBudget,
+		)
+		judgments = cls.Judgments
 		elapsedMs = time.Since(start).Milliseconds()
 		if elapsedMs < 0 {
 			elapsedMs = 0
@@ -1524,11 +1850,11 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 			JudgmentFlags:  judgments.Flags,
 			JudgmentLabels: judgments.Labels,
 		}
-		reason = renderPolicyRejectReason(&effective, tplData)
-		remediation = messagepolicy.RenderTemplate(effective.RejectRemediation, tplData)
+		reason = renderClassificationRejectReason(&effective, cls, tplData)
+		remediation = renderClassificationRejectRemediation(&effective, cls, tplData)
 	}
 
-	writeJSON(w, http.StatusOK, TestMessagePolicyResponse{
+	resp := TestMessagePolicyResponse{
 		PolicyID:       effective.ID,
 		PolicyName:     effective.Name,
 		PolicyRevision: effective.Revision,
@@ -1545,7 +1871,73 @@ func (s *Server) handleTestMessagePolicy(w http.ResponseWriter, r *http.Request,
 		ElapsedMs:      elapsedMs,
 		BodyBytes:      bodyBytes,
 		BodyTruncated:  bodyTruncated,
-	})
+	}
+	populateTestChainResponse(&resp, effective.Chain.Steps, cls.ChainProvenance, syntheticStepJudgments, cls.ObservedMetrics)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func populateTestChainResponse(
+	resp *TestMessagePolicyResponse,
+	steps []store.MessagePolicyStep,
+	prov *messagepolicy.ChainDecisionProvenance,
+	syntheticJudgments map[string]*systemone.Evaluation,
+	observedMetrics map[string]float64,
+) {
+	stepResults := make([]TestMessagePolicyStepResult, len(steps))
+	for i, st := range steps {
+		sr := TestMessagePolicyStepResult{
+			Index:    i,
+			ID:       st.ID,
+			Role:     st.Role,
+			Dialect:  st.Dialect,
+			Executed: false,
+		}
+		if st.Role == store.MessagePolicyStepRoleJudgment {
+			_, isSynth := syntheticJudgments[st.ID]
+			sr.Synthetic = &isSynth
+			if isSynth {
+				// Concurrence condition 2: never relabel synthetic steps as system_one.
+				sr.Dialect = messagepolicy.SyntheticDialectName
+			}
+		}
+		if obs, ok := observedMetrics[st.ID]; ok {
+			obsCopy := obs
+			sr.Observed = &obsCopy
+		}
+		stepResults[i] = sr
+	}
+	if prov != nil {
+		through := prov.Through
+		resp.Through = &through
+		resp.Verdict = prov.Verdict
+		if prov.Deciding != nil {
+			resp.DecidingStep = &TestMessagePolicyDecidingStep{
+				ID:   prov.Deciding.ID,
+				Role: prov.Deciding.Role,
+			}
+		}
+		for _, tr := range prov.Steps {
+			if tr.Index < 0 || tr.Index >= len(stepResults) {
+				continue
+			}
+			dur := tr.DurationMs
+			stepResults[tr.Index].Executed = true
+			if tr.Dialect != "" {
+				stepResults[tr.Index].Dialect = tr.Dialect
+			}
+			stepResults[tr.Index].Class = tr.Class
+			stepResults[tr.Index].Reason = tr.Reason
+			stepResults[tr.Index].DurationMs = &dur
+			if tr.Handling != "" {
+				stepResults[tr.Index].ConsumerHandling = tr.Handling
+			} else if prov.Deciding != nil && tr.Index == prov.Deciding.Index {
+				stepResults[tr.Index].ConsumerHandling = prov.ConsumerHandling
+			} else {
+				stepResults[tr.Index].ConsumerHandling = messagepolicy.HandlingContinue
+			}
+		}
+	}
+	resp.Steps = stepResults
 }
 
 func (s *Server) handleListMessagePolicyDecisions(w http.ResponseWriter, r *http.Request, project *store.Project, policyRef string) {

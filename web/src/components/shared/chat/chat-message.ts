@@ -20,7 +20,7 @@
  * Renders one message in the chat thread. Handles:
  * - User messages right-aligned, agent messages left-aligned
  * - Agent avatar (colour + initials hashed from slug)
- * - Markdown content via the shared utility (or preformatted for plain:true)
+ * - Markdown content via the shared utility
  * - Code blocks: monospace, horizontal scroll, copy button (no syntax highlighting)
  * - Attachments: chip showing basename, full path on hover, NOT clickable
  * - Text/code attachments: a short read-only preview slice with expand + download
@@ -48,12 +48,14 @@ import {
   isMarkdownFileName,
   formatFileSize,
   GCS_URI_PATTERN,
+  buildAttachmentDownloadUrl,
   buildGcsLinkElement,
   parseGcsUri,
   resolveGcsMatch,
   ARTIFACT_REF_PATTERN,
   buildArtifactLinkElement,
 } from '../../../utils/chat-file-links.js';
+import { triggerFileDownload } from '../../../utils/download-url.js';
 import {
   agentSecretsEnabled,
   codeSpanMentionsEnabled,
@@ -1405,10 +1407,6 @@ export class ScionChatMessage extends LitElement {
   @property({ type: Boolean })
   senderIsAgent = false;
 
-  /** Whether the message is plain text (no markdown rendering). */
-  @property({ type: Boolean })
-  plain = false;
-
   /** Agent slug for avatar generation. */
   @property()
   agentSlug = '';
@@ -1974,6 +1972,30 @@ export class ScionChatMessage extends LitElement {
       padding: 0.75rem;
       overflow-x: auto;
       margin: 0.5em 0;
+    }
+
+    /* Frame around a plain markdown <pre> with an injected .copy-btn: keeps
+       <pre> at full width as the horizontal scroller (for mobile swipe/pinch
+       gestures) while reserving top clearance so line 1 starts below the
+       top-right Copy button and never runs underneath it, even on 320px screens
+       or while scrolled horizontally. */
+    .md-content .md-pre-wrap {
+      position: relative;
+      background: var(--scion-bg-subtle);
+      border: 1px solid var(--scion-border);
+      border-radius: calc(var(--scion-radius) * 0.75);
+      padding-top: calc(var(--chat-fs-sm, 0.875rem) * 1.35 + 0.75rem);
+      margin: 0.5em 0;
+    }
+
+    .md-content .md-pre-wrap > pre {
+      position: static;
+      background: none;
+      border: none;
+      border-radius: 0;
+      margin: 0;
+      padding: 0.375rem 0.75rem 0.75rem;
+      overflow-x: auto;
     }
 
     .md-content pre code {
@@ -3259,7 +3281,6 @@ export class ScionChatMessage extends LitElement {
       : '';
     if (
       changed.has('body') ||
-      changed.has('plain') ||
       changed.has('decisionIntro') ||
       changed.has('secretRequestCard') ||
       changed.has('secretRequestError') ||
@@ -3276,11 +3297,11 @@ export class ScionChatMessage extends LitElement {
     }
     if (changed.has('renderedContent')) {
       this.wrapTables();
-      this.injectCopyButtons();
       this.injectSyntaxHighlighting();
       this.injectDiffBlocks();
       this.injectCollapsibleBlocks();
       this.injectTestResults();
+      this.injectCopyButtons();
     } else if (
       changed.has('execContainer') ||
       changed.has('isDirectConversation') ||
@@ -3379,8 +3400,11 @@ export class ScionChatMessage extends LitElement {
     /** A copy button that carries the timer that resets its label. */
     type CopyButton = HTMLButtonElement & { _copyTimer?: ReturnType<typeof setTimeout> };
     this.shadowRoot?.querySelectorAll('.md-content pre').forEach((pre) => {
-      if (pre.querySelector('.copy-btn')) return;
+      if (pre.parentElement?.classList.contains('md-pre-wrap')) return;
+      const wrapper = document.createElement('div');
+      wrapper.className = 'md-pre-wrap';
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'copy-btn';
       btn.textContent = 'Copy';
       btn.addEventListener('click', () => {
@@ -3399,7 +3423,9 @@ export class ScionChatMessage extends LitElement {
           }, 1500);
         });
       });
-      pre.appendChild(btn);
+      pre.replaceWith(wrapper);
+      wrapper.appendChild(pre);
+      wrapper.appendChild(btn);
     });
   }
 
@@ -3983,7 +4009,7 @@ export class ScionChatMessage extends LitElement {
 
   private async renderContent(): Promise<void> {
     const body = this.displayBody;
-    if (!body || this.plain) {
+    if (!body) {
       this.renderedContent = null;
       return;
     }
@@ -3991,7 +4017,7 @@ export class ScionChatMessage extends LitElement {
     try {
       const renderer = await getMarkdownRenderer();
       if (taskId !== this.renderTaskId) return;
-      const fragment = renderer.renderFragment(body);
+      const fragment = renderer.renderFragment(body, { sameOriginImagesOnly: true });
       // gs:// links are gated on the message being agent-sent — a user-sent
       // message never links, however the body happens to be spelled.
       const codeSpans = codeSpanMentionsEnabled();
@@ -4768,7 +4794,7 @@ export class ScionChatMessage extends LitElement {
   }
 
   private renderBody() {
-    if (this.plain || !this.renderedContent) {
+    if (!this.renderedContent) {
       return html`<div class="plain-text">${this.displayBody}</div>`;
     }
     return this.renderedContent;
@@ -4855,7 +4881,7 @@ export class ScionChatMessage extends LitElement {
                       <sl-icon-button
                         name="download"
                         label="Download ${img.name}"
-                        href=${attachmentURL(img.id)}
+                        href=${buildAttachmentDownloadUrl(img.id)}
                         download=${img.name}
                       ></sl-icon-button>
                       ${this.renderAttachmentMenu(img)}
@@ -4875,7 +4901,7 @@ export class ScionChatMessage extends LitElement {
                   <span class="download-chip-wrap">
                     <a
                       class="download-chip"
-                      href="/api/v1/chat/attachments/${file.id}"
+                      href=${buildAttachmentDownloadUrl(file.id)}
                       download=${file.name}
                       title="Download ${file.name}"
                     >
@@ -4967,16 +4993,7 @@ export class ScionChatMessage extends LitElement {
       return;
     }
     if (action === 'download') {
-      const a = document.createElement('a');
-      a.href = attachmentURL(file.id);
-      a.download = file.name;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      try {
-        a.click();
-      } finally {
-        a.remove();
-      }
+      triggerFileDownload(buildAttachmentDownloadUrl(file.id), file.name);
     }
   }
 
@@ -5035,7 +5052,7 @@ export class ScionChatMessage extends LitElement {
             <sl-icon-button
               name="download"
               label="Download ${ref.name}"
-              href=${attachmentURL(ref.id)}
+              href=${buildAttachmentDownloadUrl(ref.id)}
               download=${ref.name}
             ></sl-icon-button>
             ${this.renderAttachmentMenu(ref)}
@@ -5093,7 +5110,10 @@ export class ScionChatMessage extends LitElement {
     if (state.status === 'error') {
       return html`<div class="preview-placeholder error">${state.error}</div>`;
     }
-    return html`<scion-markdown-preview .content=${state.text ?? ''}></scion-markdown-preview>`;
+    return html`<scion-markdown-preview
+      .content=${state.text ?? ''}
+      same-origin-images
+    ></scion-markdown-preview>`;
   }
 
   /**

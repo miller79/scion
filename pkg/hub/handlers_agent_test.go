@@ -2887,9 +2887,10 @@ func TestBrokerHeartbeat_PublishesActivitySSE(t *testing.T) {
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3022,9 +3023,10 @@ func TestBrokerHeartbeat_RepeatedActivityDoesNotRefreshLastActivityEvent(t *test
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3050,9 +3052,10 @@ func TestBrokerHeartbeat_RepeatedActivityDoesNotRefreshLastActivityEvent(t *test
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3132,9 +3135,10 @@ func TestBrokerHeartbeat_StalledAgentNotOverwrittenBySameActivity(t *testing.T) 
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3639,8 +3643,7 @@ func TestHandleAgentMessage_StructuredMessagePopulatesSender(t *testing.T) {
 	// Send a structured_message without sender (simulates web UI)
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/message", map[string]interface{}{
 		"structured_message": map[string]interface{}{
-			"msg":   "hello from web UI",
-			"plain": true,
+			"msg": "hello from web UI",
 		},
 		"interrupt": false,
 	})
@@ -5356,8 +5359,7 @@ func TestAgentStatusUpdate_DeleteGuard_MessageOnlyPostNotApplied(t *testing.T) {
 			seedAgentDeletion(t, s, agent.ID, seedLiveDeleting)
 		}},
 		{"soft deleted", func(t *testing.T, s store.Store, agent *store.Agent) {
-			agent.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(context.Background(), agent))
+			markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

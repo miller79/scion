@@ -196,7 +196,7 @@ type brokerAttachmentCheckResponse struct {
 // req. It returns the sender (nil when it could not be resolved) and the
 // refusal (403 or 500), nil when the sender is authorized.
 func (s *Server) authorizeBrokerAttachmentRequest(ctx context.Context, req *brokerAttachmentRequest) (*AuthenticatedUser, *apiError) {
-	sender, refusal := s.resolveBrokerInboundSender(ctx, req.Sender)
+	sender, _, refusal := s.resolveBrokerInboundSender(ctx, req.Sender)
 	if refusal != nil {
 		return nil, refusal
 	}
@@ -231,8 +231,7 @@ func (s *Server) handleBrokerAttachmentsCheck(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var req brokerAttachmentRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &req) {
 		return
 	}
 	if req.tooManyTargets() {
@@ -257,12 +256,7 @@ func (s *Server) handleBrokerAttachmentsCheck(w http.ResponseWriter, r *http.Req
 		// delivery_max_bytes is the largest single file the hub takes: the
 		// smaller of the total for one message and the per-file artifact
 		// limit. The upload enforces the total across all its files.
-		// (No builtin min here: the package's tests declare their own
-		// min(int, int).)
-		limit := s.brokerAttachmentDeliveryMaxBytes()
-		if perFile := s.attachmentMaxBytes(ctx, true); perFile < limit {
-			limit = perFile
-		}
+		limit := min(s.brokerAttachmentDeliveryMaxBytes(), s.attachmentMaxBytes(ctx, true))
 		answer.DeliveryMaxBytes = &limit
 	}
 	decision := "authorized"

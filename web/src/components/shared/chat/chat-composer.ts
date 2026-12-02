@@ -20,8 +20,8 @@
  * Textarea with:
  * - Character counter (rune-aware via Intl.Segmenter where available)
  * - 2000 character limit with visual feedback (AC10)
- * - Always sends formatted (plain: false)
- * - Sends via `chat-send` custom event: {text, plain, interrupt, mentions}
+ * - Always sends formatted
+ * - Sends via `chat-send` custom event: {text, interrupt, mentions}
  * - @-mention autocomplete integration (Phase 4)
  * - The composer knows nothing about the network
  * - Send on Enter (Shift+Enter for newline); on touch-primary devices Enter
@@ -31,6 +31,10 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
+import {
+  syncSingleSelectMenuChecked,
+  type SlCheckboxMenuItem,
+} from '../../../utils/menu-checkbox.js';
 import type { TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { guard } from 'lit/directives/guard.js';
@@ -109,7 +113,6 @@ export const ATTACHMENT_ACCEPT = '';
 /** Event detail for the chat-send custom event. */
 export interface ChatSendDetail {
   text: string;
-  plain: boolean;
   interrupt: boolean;
   onSuccess: () => void;
   /** Restore composer state on send failure. */
@@ -313,6 +316,19 @@ export class ScionChatComposer extends LitElement {
   /** W7: Upload in progress. */
   @state() private uploading = false;
 
+  /** Active chunked chat attachment upload batches, each with its own AbortController. */
+  @state() private _uploadBatches: Array<{
+    id: number;
+    label: string;
+    percent: number;
+    controller: AbortController;
+  }> = [];
+
+  private _nextUploadBatchId = 0;
+
+  /** Active legacy upload IDs for the current conversation. */
+  @state() private _legacyUploadIds: number[] = [];
+
   /** Artifacts picked with "Attach artifact", sent as references. */
   @state() private pendingArtifacts: PendingArtifact[] = [];
 
@@ -379,10 +395,10 @@ export class ScionChatComposer extends LitElement {
       // made in: a topic upload carries the topic's project, which a DM
       // refuses at send. Drafts keep only text, so they are dropped rather
       // than carried over.
+      this.abortAllUploads();
       this.pendingFiles = [];
       this.uploadFailures = [];
       this.pendingArtifacts = [];
-      this.uploading = false;
       this.resetMentionTracking();
       this.restoreDraft();
     }
@@ -908,6 +924,9 @@ export class ScionChatComposer extends LitElement {
     }
 
     .upload-progress {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
       font-size: var(--chat-fs-sm);
       color: var(--scion-text-muted, #64748b);
       padding: 0 0.25rem;
@@ -1160,6 +1179,7 @@ export class ScionChatComposer extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.abortAllUploads();
     // Flush any pending draft so it is not lost when the component unmounts.
     this.flushDraft(this.conversationKey);
   }
@@ -1400,7 +1420,29 @@ export class ScionChatComposer extends LitElement {
           ${this.pendingArtifacts.length > 0 ? this.renderPendingArtifacts() : nothing}
           ${this.pendingFiles.length > 0 ? this.renderPendingFiles() : nothing}
           ${this.uploadFailures.length > 0 ? this.renderUploadFailures() : nothing}
-          ${this.uploading ? html`<div class="upload-progress">Uploading...</div>` : nothing}
+          ${this._uploadBatches.map(
+            (batch) =>
+              html`<div class="upload-progress" role="status" data-upload-batch=${batch.id}>
+                <span
+                  >${this._uploadBatches.length > 1
+                    ? `Uploading ${batch.label}... ${batch.percent}%`
+                    : `Uploading... ${batch.percent}%`}</span
+                >
+                <sl-button
+                  size="small"
+                  variant="text"
+                  class="upload-cancel-btn"
+                  data-upload-batch=${batch.id}
+                  @click=${() => this.cancelUpload(batch.id)}
+                  >Cancel</sl-button
+                >
+              </div>`
+          )}
+          ${this._legacyUploadIds.length > 0
+            ? html`<div class="upload-progress" role="status">
+                <span>Uploading...</span>
+              </div>`
+            : nothing}
         </div>
       </div>
     `;
@@ -1532,14 +1574,14 @@ export class ScionChatComposer extends LitElement {
         >
         ${agentMembers.map(
           (m) => html`
-            <sl-menu-item value=${m.name} ?checked=${current === m}>
+            <sl-menu-item type="checkbox" value=${m.name} ?checked=${current === m}>
               <span slot="prefix" style="font-size: 1.1em;">🤖</span>
               ${m.name}
             </sl-menu-item>
           `
         )}
         <sl-divider></sl-divider>
-        <sl-menu-item value="__clear__" ?checked=${!this.defaultAgent}>
+        <sl-menu-item type="checkbox" value="__clear__" ?checked=${!this.defaultAgent}>
           <sl-icon slot="prefix" name="x-circle"></sl-icon>
           No agent
         </sl-menu-item>
@@ -1549,10 +1591,12 @@ export class ScionChatComposer extends LitElement {
 
   /** Handle agent selection from the dropdown menu. */
   private handleAgentMenuSelect(e: Event): void {
-    const detail = (e as CustomEvent<{ item?: HTMLElement }>).detail;
+    const detail = (e as CustomEvent<{ item?: SlCheckboxMenuItem }>).detail;
     const item = detail?.item;
     const value = item?.getAttribute('value') || '';
     const newDefault = value === '__clear__' ? '' : value;
+    const currentValue = this.defaultAgentMember()?.name ?? (this.defaultAgent ? '' : '__clear__');
+    syncSingleSelectMenuChecked(item, value === currentValue);
 
     if (newDefault === this.defaultAgent) return;
     // Picking the agent that is already the default (stored by ID or slug)
@@ -1980,6 +2024,33 @@ export class ScionChatComposer extends LitElement {
     await this.uploadFiles(Array.from(files));
   }
 
+  private syncUploadingState(): void {
+    this.uploading = this._uploadBatches.length > 0 || this._legacyUploadIds.length > 0;
+  }
+
+  private recordUploadFailures(newFailures: UploadFailure[]): void {
+    if (newFailures.length === 0) return;
+    this.uploadFailures = [...this.uploadFailures, ...newFailures];
+  }
+
+  private abortAllUploads(): void {
+    for (const batch of this._uploadBatches) {
+      batch.controller.abort();
+    }
+    this._uploadBatches = [];
+    this._legacyUploadIds = [];
+    this.uploading = false;
+  }
+
+  /** Cancel an in-progress large attachment upload batch (by ID, or latest if omitted). */
+  private cancelUpload(batchId?: number): void {
+    if (batchId !== undefined) {
+      this._uploadBatches.find((b) => b.id === batchId)?.controller.abort();
+      return;
+    }
+    this._uploadBatches[this._uploadBatches.length - 1]?.controller.abort();
+  }
+
   /**
    * Upload one or more files to the attachment endpoint.
    * Shared by the file picker, paste handler, and drag-and-drop handler.
@@ -2005,7 +2076,93 @@ export class ScionChatComposer extends LitElement {
     const uploadKey = this.conversationKey;
     const switchedAway = (): boolean => this.conversationKey !== uploadKey;
 
-    this.uploading = true;
+    // Clear stale failures from a previous completed upload when no other
+    // batch is currently in flight; overlapping batches append instead of
+    // replacing each other's failures.
+    if (this._uploadBatches.length === 0 && this._legacyUploadIds.length === 0) {
+      this.uploadFailures = [];
+    }
+
+    if (isFeatureEnabled('hub.large_uploads')) {
+      const batchId = ++this._nextUploadBatchId;
+      const controller = new AbortController();
+      const label = files.length === 1 ? files[0].name : `${files.length} files`;
+      this._uploadBatches = [
+        ...this._uploadBatches,
+        { id: batchId, label, percent: 0, controller },
+      ];
+      this.syncUploadingState();
+      try {
+        const [{ uploadChatAttachments }, { getUploadLimits, formatUploadSize }] =
+          await Promise.all([
+            import('../../../client/chunked-upload.js'),
+            import('../../../client/upload-limits.js'),
+          ]);
+        const limits = await getUploadLimits();
+        if (switchedAway()) return;
+
+        // Pre-send check against the hub's effective chat attachment limit
+        // (the chunked / artifact limit, not the 100 MiB legacy clamp).
+        const failures: UploadFailure[] = [];
+        const accepted: File[] = [];
+        for (const file of files) {
+          if (file.size > limits.maxAttachmentSize) {
+            failures.push({
+              name: file.name,
+              error: `exceeds the maximum size of ${formatUploadSize(limits.maxAttachmentSize)}`,
+            });
+          } else {
+            accepted.push(file);
+          }
+        }
+
+        if (accepted.length === 0) {
+          this.recordUploadFailures(failures);
+          return;
+        }
+
+        const result = await uploadChatAttachments(accepted, {
+          ...(!this.isDirectMessage() ? { projectId: this.projectId } : {}),
+          legacyMaxFileSize: limits.maxAttachmentSize,
+          onProgress: (sent, total) => {
+            if (switchedAway()) return;
+            const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 100;
+            this._uploadBatches = this._uploadBatches.map((b) =>
+              b.id === batchId ? { ...b, percent: pct } : b
+            );
+          },
+          signal: controller.signal,
+        });
+        if (switchedAway()) return;
+
+        this.recordUploadFailures([...failures, ...result.failures]);
+        if (result.attachments.length > 0) {
+          this.pendingFiles = [...this.pendingFiles, ...result.attachments];
+        }
+      } catch (err) {
+        if (switchedAway()) return;
+        if (err instanceof Error && err.name === 'UploadCancelledError') {
+          return;
+        }
+        this.dispatchEvent(
+          new CustomEvent('composer-error', {
+            detail: { message: err instanceof Error ? err.message : 'Upload failed' },
+            bubbles: true,
+            composed: true,
+          })
+        );
+      } finally {
+        this._uploadBatches = this._uploadBatches.filter((b) => b.id !== batchId);
+        if (!switchedAway()) {
+          this.syncUploadingState();
+        }
+      }
+      return;
+    }
+
+    const legacyId = ++this._nextUploadBatchId;
+    this._legacyUploadIds = [...this._legacyUploadIds, legacyId];
+    this.syncUploadingState();
     try {
       const { apiFetch } = await import('../../../client/api.js');
       const { getUploadLimits, formatUploadSize } =
@@ -2029,7 +2186,7 @@ export class ScionChatComposer extends LitElement {
       }
 
       if (accepted.length === 0) {
-        this.uploadFailures = failures;
+        this.recordUploadFailures(failures);
         return;
       }
 
@@ -2064,13 +2221,14 @@ export class ScionChatComposer extends LitElement {
       // The server reports per file: some may be stored while others are
       // refused. Anything it did take is attached, and the refusals are named
       // rather than collapsed into one "upload failed".
-      this.uploadFailures = [...failures, ...(data.failures ?? [])];
+      const batchFailures = [...failures, ...(data.failures ?? [])];
+      this.recordUploadFailures(batchFailures);
       if (data.attachments?.length) {
         this.pendingFiles = [...this.pendingFiles, ...data.attachments];
       }
 
       // A failure with no per-file detail is about the request itself.
-      if (!res.ok && this.uploadFailures.length === 0) {
+      if (!res.ok && batchFailures.length === 0) {
         this.dispatchEvent(
           new CustomEvent('composer-error', {
             detail: { message: data.error?.message || data.message || 'Upload failed' },
@@ -2089,9 +2247,10 @@ export class ScionChatComposer extends LitElement {
         })
       );
     } finally {
-      // After a switch the indicator belongs to the new conversation, which
-      // the switch already reset; an upload started there may be running.
-      if (!switchedAway()) this.uploading = false;
+      // Remove only this upload's own ID so a settle from an earlier
+      // conversation cannot corrupt an active upload in the current one.
+      this._legacyUploadIds = this._legacyUploadIds.filter((id) => id !== legacyId);
+      if (!switchedAway()) this.syncUploadingState();
     }
   }
 
@@ -2218,7 +2377,6 @@ export class ScionChatComposer extends LitElement {
     // Phase-3: Build detail with optional replyToId.
     const detail: ChatSendDetail = {
       text: trimmed,
-      plain: false,
       interrupt,
       mentions,
       attachmentIds,

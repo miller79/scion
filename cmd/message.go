@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/clitime"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
@@ -40,6 +42,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
+
+// cliClientTimezone returns the host's local IANA time zone when running as a
+// human CLI user, or "" when running inside an agent container (where the
+// sender is an agent, not a person). The Hub uses this only when the user's
+// profile has no pinned time zone (ptone/scion#10366).
+func cliClientTimezone() string {
+	if os.Getenv("SCION_AGENT_NAME") != "" {
+		return ""
+	}
+	return clitime.DetectLocalIANA()
+}
 
 var msgInterrupt bool
 var msgAttach []string
@@ -389,19 +402,20 @@ Examples:
 		// validation and staging run unchanged.
 		msgAttachUpload = nil
 		var attachFallback string
+		var attachMaxBytes int64
 		if len(msgAttach) > 0 {
 			toAgent := agentName != "" || (convRef != nil && convRef.Kind == messaging.RefAgent) || groupHasAgent(groupRecipients)
-			upload, staged, fallback, err := resolveAttachMode(hubCtx.Client, msgAttach, toAgent)
+			upload, staged, fallback, maxBytes, err := resolveAttachMode(hubCtx.Client, msgAttach, toAgent)
 			if err != nil {
 				return err
 			}
-			msgAttachUpload, msgAttach, attachFallback = upload, staged, fallback
+			msgAttachUpload, msgAttach, attachFallback, attachMaxBytes = upload, staged, fallback, maxBytes
 		}
 
 		// Stage attachments to shared volume; once staged, say why they were
 		// not uploaded.
 		if len(msgAttach) > 0 {
-			staged, err := stageAttachmentsWithWarning(msgAttach, attachFallback)
+			staged, err := stageAttachmentsWithWarning(msgAttach, attachFallback, attachMaxBytes)
 			if err != nil {
 				return fmt.Errorf("attachment staging failed: %w", err)
 			}
@@ -536,6 +550,10 @@ func printAgentSendConfirmation(name, target string, resp *hubclient.MessageResp
 		fmt.Printf("agent %s is reincarnating; message saved to history and will be seen on catch-up%s.\n", name, receiptSuffix(resp.MessageID, resp.ConversationID))
 		return
 	}
+	if resp != nil && resp.Held {
+		fmt.Printf("Message accepted; it is held and will be delivered when the agent is ready%s.\n", receiptSuffix(resp.MessageID, resp.ConversationID))
+		return
+	}
 	fmt.Println(agentAcceptedLine(target, resp))
 }
 
@@ -557,6 +575,35 @@ func messageResponseConversationID(resp *hubclient.MessageResponse) string {
 	return resp.ConversationID
 }
 
+// isSendTimeoutError reports whether err represents a client-side request
+// timeout (context deadline exceeded or a net.Error with Timeout() == true,
+// such as http.Client.Timeout). Hub HTTP error responses (apiclient.APIError)
+// return false.
+func isSendTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *apiclient.APIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// outboundMessageSendError formats a failed outbound-message send. When the
+// request timed out on the client, delivery status is unknown because the hub
+// may still finish persisting or delivering the message (ptone/scion#9757).
+func outboundMessageSendError(recipient string, err error) error {
+	if isSendTimeoutError(err) {
+		return wrapHubError(fmt.Errorf("timed out waiting for Hub confirmation sending message to %s; delivery status is unknown (the Hub may still deliver it). Check the conversation before resending: %w", recipient, err))
+	}
+	return wrapHubError(fmt.Errorf("failed to send message to %s: %w", recipient, err))
+}
+
 // agentMessageSendError renders a failed agent-message send. A 404 with the
 // hub's agent_not_found code means the recipient does not exist (deleted,
 // reaped, or misspelled), so the error states that plainly and names the
@@ -570,6 +617,9 @@ func agentMessageSendError(agentName string, err error) error {
 	var apiErr *apiclient.APIError
 	if errors.As(err, &apiErr) && apiErr.IsNotFound() && apiErr.Code == apiclient.ErrCodeAgentNotFound {
 		return wrapHubError(fmt.Errorf("agent '%s' not found; message not sent: %w", agentName, err))
+	}
+	if isSendTimeoutError(err) {
+		return wrapHubError(fmt.Errorf("timed out waiting for Hub confirmation sending message to agent '%s'; delivery status is unknown (the Hub may still be waking the agent or delivering the message). Check the conversation before resending: %w", agentName, err))
 	}
 	return wrapHubError(fmt.Errorf("failed to send message to agent '%s' via Hub: %w", agentName, err))
 }
@@ -595,7 +645,7 @@ func sendMessageViaHub(hubCtx *HubContext, agentName string, message string, int
 
 	msg := buildStructuredMessage(sender, "agent:"+agentName, message, msgAttach, interrupt)
 	// Validate through the new envelope choke point (Phase 7, AC-8).
-	if err := messaging.ValidateLegacyMessage(msg); err != nil {
+	if err := messaging.ValidateStructured(msg); err != nil {
 		return fmt.Errorf("message validation failed: %w", err)
 	}
 
@@ -608,16 +658,17 @@ func sendMessageViaHub(hubCtx *HubContext, agentName string, message string, int
 		messages.DedupMentionNames(extractMentions(message)),
 		strings.TrimPrefix(sender, "agent:"), agentName)
 
-	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+	attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 	if err != nil {
 		return err
 	}
 	defer sendCancel()
 	resp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, agentName, msg, hubclient.SendMessageOptions{
-		Interrupt:     interrupt,
-		Wake:          wake,
-		Mentions:      mentions,
-		AttachmentIDs: attachmentIDs,
+		Interrupt:      interrupt,
+		Wake:           wake,
+		Mentions:       mentions,
+		AttachmentIDs:  attachmentIDs,
+		ClientTimezone: cliClientTimezone(),
 	})
 	if err != nil {
 		return agentMessageSendError(agentName, err)
@@ -671,7 +722,7 @@ func sendCrossProjectMessage(hubCtx *HubContext, targetProject, agentSlug, messa
 	// Step 2: Build the structured message with the sender's identity.
 	sender := resolveSenderIdentity(hubCtx)
 	msg := buildStructuredMessage(sender, "agent:"+agentSlug, message, attachments, interrupt)
-	if err := messaging.ValidateLegacyMessage(msg); err != nil {
+	if err := messaging.ValidateStructured(msg); err != nil {
 		return fmt.Errorf("message validation failed: %w", err)
 	}
 
@@ -679,15 +730,18 @@ func sendCrossProjectMessage(hubCtx *HubContext, targetProject, agentSlug, messa
 	// ProjectAgents("") produces /api/v1/agents/{uuid}/message which bypasses
 	// the project-scoped slug lookup and its project isolation check.
 	agentSvc := hubCtx.Client.ProjectAgents("")
-	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+	attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 	if err != nil {
 		return err
 	}
 	defer sendCancel()
 	resp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, result.Agent.ID, msg, hubclient.SendMessageOptions{
-		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs,
+		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs, ClientTimezone: cliClientTimezone(),
 	})
 	if err != nil {
+		if isSendTimeoutError(err) {
+			return wrapHubError(fmt.Errorf("timed out waiting for Hub confirmation sending cross-project message to agent '%s'; delivery status is unknown (the Hub may still be waking the agent or delivering the message). Check the conversation before resending: %w", agentSlug, err))
+		}
 		return wrapHubError(fmt.Errorf("failed to send cross-project message to agent '%s': %w", agentSlug, err))
 	}
 
@@ -700,12 +754,10 @@ func sendCrossProjectMessage(hubCtx *HubContext, targetProject, agentSlug, messa
 		}
 		return nil
 	}
-	// No attachment warnings here: an agent sender's cross-project send
-	// with attachments is rejected with a 422, and a human sender's
-	// attachments are not ingested, so neither case carries warnings.
 	if resp != nil {
 		printMentionResults(resp.MentionResults)
 		printArtifactWarning(resp.ArtifactWarning)
+		printAttachmentWarnings(resp.AttachmentWarnings)
 	}
 	printAgentSendConfirmation(fmt.Sprintf("%s in project '%s'", agentSlug, targetProject), fmt.Sprintf("'%s' in project '%s'", agentSlug, targetProject), resp)
 
@@ -755,14 +807,14 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 		if ref.Kind == messaging.RefAgent {
 			sender := "agent:" + senderAgent
 			agentMsg := buildStructuredMessage(sender, "agent:"+ref.Value, message, attachments, interrupt)
-			if err := messaging.ValidateLegacyMessage(agentMsg); err != nil {
+			if err := messaging.ValidateStructured(agentMsg); err != nil {
 				return fmt.Errorf("message validation failed: %w", err)
 			}
 			// Server-side @mention fan-out: no --cc here (not accepted on
 			// this path), just the body's @mentions, filtered of the sender
 			// and the primary for old-hub compatibility.
 			mentions := filterMentionNames(extractMentions(message), senderAgent, ref.Value)
-			attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+			attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 			if err != nil {
 				return err
 			}
@@ -829,12 +881,12 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 		// are the hub's to set (the body may be empty), so only an ordinary
 		// message is probed.
 		if msgDecisionsPayload == nil && msgSecretRequestsPayload == nil && msgCommandReqPayload == nil {
-			if err := messaging.ValidateLegacyMessage(probe); err != nil {
+			if err := messaging.ValidateStructured(probe); err != nil {
 				return fmt.Errorf("message validation failed: %w", err)
 			}
 		}
 
-		ids, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+		ids, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 		if err != nil {
 			return err
 		}
@@ -897,20 +949,17 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 	// sender/recipient principals (DEF-138 Rule 3).
 	sender := resolveSenderIdentity(hubCtx)
 	agentMsg := buildStructuredMessage(sender, "agent:"+ref.Value, message, attachments, interrupt)
-	if err := messaging.ValidateLegacyMessage(agentMsg); err != nil {
+	if err := messaging.ValidateStructured(agentMsg); err != nil {
 		return fmt.Errorf("message validation failed: %w", err)
 	}
 
-	// The hub ingests attachments, and so reports attachment warnings,
-	// only for agent senders; this human path has none to print. It can
-	// report an artifact warning.
-	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+	attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 	if err != nil {
 		return err
 	}
 	defer sendCancel()
 	humanResp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, ref.Value, agentMsg, hubclient.SendMessageOptions{
-		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs,
+		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs, ClientTimezone: cliClientTimezone(),
 	})
 	if err != nil {
 		return agentMessageSendError(ref.Value, err)
@@ -923,6 +972,7 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 	}
 	if humanResp != nil {
 		printArtifactWarning(humanResp.ArtifactWarning)
+		printAttachmentWarnings(humanResp.AttachmentWarnings)
 	}
 	printAgentSendConfirmation(ref.Value, fmt.Sprintf("'%s'", ref.Value), humanResp)
 	return nil
@@ -1237,7 +1287,8 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 	}
 	agentSvc := hubCtx.Client.ProjectAgents(projectID)
 
-	// Build the recipients string once before the fan-out loop.
+	// Build the recipients string once before the fan-out loop (used for
+	// user-recipient metadata and @mention source formatting).
 	recipientStrs := make([]string, len(recipients))
 	for i, r := range recipients {
 		recipientStrs[i] = r.String()
@@ -1333,7 +1384,6 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 			slug := api.Slugify(recip.Name)
 			msg := buildStructuredMessage(sender, "agent:"+slug, message, msgAttach, interrupt)
 			msg.Type = messages.TypeGroupSet
-			msg.Recipients = recipientsStr
 			msg.Metadata = map[string]string{"group_id": groupID}
 			attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(fanCtx)
 			if err != nil {
@@ -1342,7 +1392,7 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 			}
 			defer sendCancel()
 			sendResp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, slug, msg, hubclient.SendMessageOptions{
-				Interrupt: interrupt, AttachmentIDs: attachmentIDs,
+				Interrupt: interrupt, AttachmentIDs: attachmentIDs, ClientTimezone: cliClientTimezone(),
 			})
 			if err != nil {
 				recordErr(idx, recipStr, err)
@@ -1846,21 +1896,20 @@ func printMentionResults(results []messages.MentionResult) {
 }
 
 // printAttachmentWarnings prints one stderr line per attachment the hub
-// could not record on a sent message (ptone/scion#3667). The message itself
-// was sent, so this is a warning and the exit status is unchanged. Skipped
-// under --json output, where the warnings are part of the JSON response.
-//
-// The hub ingests attachments only when the sender is an agent: an agent
-// DM to another agent (including each per-recipient send of a CLI group
-// fan-out) and an agent's outbound message. Human sends and cross-project
-// sends never carry warnings. Paths shared by humans and agents still call
-// this; for a human sender the list is simply empty.
+// could not record or bind on a sent message (ptone/scion#3667,
+// ptone/scion#6766). The message itself was sent, so this is a warning and the
+// exit status is unchanged. Skipped under --json output, where the warnings
+// are part of the JSON response.
 func printAttachmentWarnings(warnings []hubclient.AttachmentWarning) {
 	if isJSONOutput() {
 		return
 	}
 	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "Warning: attachment %s was not delivered: %s\n", w.Path, w.Reason)
+		name := w.Path
+		if name == "" {
+			name = w.ID
+		}
+		fmt.Fprintf(os.Stderr, "Warning: attachment %s was not delivered: %s\n", name, w.Reason)
 	}
 }
 
@@ -1936,7 +1985,9 @@ func sendMentionMessages(hubCtx *HubContext, sender, primaryRecipient, messageTe
 			defer cancel()
 
 			mentionMsg := messages.NewMention(sender, "agent:"+agentSlug, messageText, primaryRecipient)
-			if _, err := agentSvc.SendStructuredMessage(ctx, agentSlug, mentionMsg, false, false, false); err != nil {
+			if _, err := agentSvc.SendStructuredMessageWithOptions(ctx, agentSlug, mentionMsg, hubclient.SendMessageOptions{
+				ClientTimezone: cliClientTimezone(),
+			}); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to send mention to @%s: %s\n", agentSlug, err)
 				return
 			}
@@ -1999,7 +2050,7 @@ func init() {
 	messageCmd.Flags().BoolVarP(&msgInterrupt, "interrupt", "i", false, "Interrupt the harness before sending the message")
 	messageCmd.Flags().BoolVarP(&msgWake, "wake", "w", false, "Resume a suspended agent before delivering the message")
 	messageCmd.Flags().StringArrayVar(&msgArtifacts, "artifact", nil, "Reference a published artifact (work product to review, version or find later; use --attach for a file that is part of this message) (scion://artifact/<id>[@<seq>]), repeatable, at most 10. The reference is added to the message text and the recipient is shown how to fetch it; the hub attaches only artifacts you can read.")
-	messageCmd.Flags().StringArrayVar(&msgAttach, "attach", nil, "Attach a file as part of this message, repeatable (use --artifact for work product to review, version or find later). When the hub stores attachments as artifacts, the file is uploaded and an agent recipient gets it in ~/.scion/inbox/<message-id>/; HTML and SVG are refused. Otherwise use paths under /workspace or /scion-volumes (bare relative paths resolve to /workspace); attachments the hub cannot read are reported as warnings after an agent's send.")
+	messageCmd.Flags().StringArrayVar(&msgAttach, "attach", nil, "Attach a file as part of this message, repeatable (use --artifact for work product to review, version or find later). Files exceeding the hub's per-file size limit for the active attachment path are refused before uploading or staging. When the hub stores attachments as artifacts, the file is uploaded and an agent recipient gets it in ~/.scion/inbox/<message-id>/; HTML and SVG are refused. Otherwise use paths under /workspace or /scion-volumes (bare relative paths resolve to /workspace); attachments the hub cannot read are reported as warnings after an agent's send.")
 	messageCmd.Flags().StringVar(&msgBodyFile, "body-file", "", "Read message body from a file instead of positional args ('-' reads stdin; trailing CR/LF characters are trimmed)")
 	messageCmd.Flags().StringVar(&msgDecisions, "decisions", "", "Send a decision prompt: a JSON array of decisions for a user or conversation to answer (agents only; needs the web.decisions experiment). The body becomes the optional intro")
 	messageCmd.Flags().StringVar(&msgDecisionsFile, "decisions-file", "", "Read the --decisions JSON from a file ('-' reads stdin, which then excludes --body-file -)")
@@ -2153,6 +2204,14 @@ func findScratchpad() string {
 // and returns the new paths. Returns an error if the scratchpad is not
 // available — attachments require shared storage for cross-agent delivery.
 func stageAttachments(paths []string) (staged []string, err error) {
+	return stageAttachmentsWithLimit(paths, 0)
+}
+
+// stageAttachmentsWithLimit copies attachment files to the scratchpad shared
+// volume and returns the new paths. When maxBytes > 0, any file whose target
+// size exceeds maxBytes is rejected before any file is copied, and the
+// staging directory is cleaned up.
+func stageAttachmentsWithLimit(paths []string, maxBytes int64) (staged []string, err error) {
 	scratchpad := findScratchpad()
 
 	// Check scratchpad availability — hard error if absent
@@ -2187,7 +2246,11 @@ func stageAttachments(paths []string) (staged []string, err error) {
 		}
 	}()
 
-	staged = make([]string, 0, len(paths))
+	type resolvedAttachment struct {
+		orig     string
+		resolved string
+	}
+	validated := make([]resolvedAttachment, 0, len(paths))
 	for _, p := range paths {
 		// Resolve path
 		resolved := resolveAttachmentPath(p)
@@ -2195,7 +2258,9 @@ func stageAttachments(paths []string) (staged []string, err error) {
 			continue // filtered out (warning already printed)
 		}
 
-		// Validate file exists and is a regular file
+		// Validate file exists, is a regular file, and fits the hub's advertised limit.
+		// resolveAttachmentPath already resolved symlinks via filepath.EvalSymlinks,
+		// so resolved points to the target file whose size is checked here.
 		info, err := os.Stat(resolved)
 		if err != nil {
 			return nil, fmt.Errorf("attachment %q: %w", p, err)
@@ -2203,14 +2268,21 @@ func stageAttachments(paths []string) (staged []string, err error) {
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("attachment %q: not a regular file", p)
 		}
-
-		// Copy to staging directory (handle duplicate basenames)
-		dest, err := uniqueDest(stageDir, filepath.Base(resolved))
-		if err != nil {
-			return nil, fmt.Errorf("failed to determine destination for attachment %q: %w", p, err)
+		if err := checkAttachmentSize(p, info.Size(), maxBytes); err != nil {
+			return nil, err
 		}
-		if err := copyFile(resolved, dest); err != nil {
-			return nil, fmt.Errorf("failed to stage attachment %q: %w", p, err)
+		validated = append(validated, resolvedAttachment{orig: p, resolved: resolved})
+	}
+
+	staged = make([]string, 0, len(validated))
+	for _, item := range validated {
+		// Copy to staging directory (handle duplicate basenames)
+		dest, err := uniqueDest(stageDir, filepath.Base(item.resolved))
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine destination for attachment %q: %w", item.orig, err)
+		}
+		if err := copyFile(item.resolved, dest); err != nil {
+			return nil, fmt.Errorf("failed to stage attachment %q: %w", item.orig, err)
 		}
 		staged = append(staged, dest)
 	}

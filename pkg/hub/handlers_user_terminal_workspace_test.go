@@ -364,8 +364,7 @@ func TestTerminalWorkspace_Pruning(t *testing.T) {
 
 	agentA := twAgent(t, s, alice.ID) // kept: owned by alice
 	agentB := twAgent(t, s, alice.ID) // soft-deleted
-	agentB.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, agentB))
+	markAgentSoftDeletedAt(t, ctx, s, agentB.ID, time.Now())
 	agentCID := api.NewUUID()   // does not exist at all
 	agentD := twAgent(t, s, "") // exists, but alice cannot attach (not owned by her, no binding)
 	agentE := twAgent(t, s, alice.ID)
@@ -413,7 +412,7 @@ func TestTerminalWorkspace_Pruning_KeepsErrorDerivedDenies(t *testing.T) {
 		require.Equal(t, http.StatusOK, putRec.Code, putRec.Body.String())
 
 		srv.authzService = NewAuthzService(
-			&failEffectiveGroupsStore{Store: s, failErr: errors.New("injected principal resolution failure")},
+			newFailEffectiveGroupsStore(s, errors.New("injected principal resolution failure")),
 			slog.Default(),
 		)
 
@@ -433,7 +432,7 @@ func TestTerminalWorkspace_Pruning_KeepsErrorDerivedDenies(t *testing.T) {
 		require.Equal(t, http.StatusOK, putRec.Code, putRec.Body.String())
 
 		srv.authzService = NewAuthzService(
-			&failBindingsStore{Store: s, failErr: errors.New("injected binding resolution failure")},
+			newFailBindingsStore(s, errors.New("injected binding resolution failure")),
 			slog.Default(),
 		)
 
@@ -458,7 +457,7 @@ func TestTerminalWorkspace_Pruning_KeepsErrorDerivedDenies(t *testing.T) {
 		require.Equal(t, http.StatusOK, putRec.Code, putRec.Body.String())
 
 		srv.authzService = NewAuthzService(
-			&failRoleDefsStore{Store: s, failErr: errors.New("injected role-definition resolution failure")},
+			newFailRoleDefsStore(s, errors.New("injected role-definition resolution failure")),
 			slog.Default(),
 		)
 
@@ -478,7 +477,7 @@ func TestTerminalWorkspace_Pruning_KeepsErrorDerivedDenies(t *testing.T) {
 		require.Equal(t, http.StatusOK, putRec.Code, putRec.Body.String())
 
 		srv.authzService = NewAuthzService(
-			&failConstraintsStore{Store: s, failErr: errors.New("injected access-constraint load failure")},
+			newFailConstraintsStore(s, errors.New("injected access-constraint load failure")),
 			slog.Default(),
 		)
 

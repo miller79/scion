@@ -352,7 +352,8 @@ func (c *Client) CommitTrajectorySegment(
 
 // TrajectoryUploader adapts a sciontool Hub Client to shipper.Uploader.
 type TrajectoryUploader struct {
-	newClient func() *Client
+	newClient      func() *Client
+	harnessVersion func() string
 }
 
 // NewTrajectoryUploader returns a shipper.Uploader backed by client.
@@ -367,6 +368,16 @@ func NewTrajectoryUploader(client *Client) *TrajectoryUploader {
 // call.
 func NewTrajectoryUploaderWithProvider(newClient func() *Client) *TrajectoryUploader {
 	return &TrajectoryUploader{newClient: newClient}
+}
+
+// WithHarnessVersion configures an optional provider returning the detected
+// harness version (for example from Track 1 telemetry resource attributes) to
+// send on segments:prepare. Empty or invalid values are omitted.
+func (u *TrajectoryUploader) WithHarnessVersion(fn func() string) *TrajectoryUploader {
+	if u != nil {
+		u.harnessVersion = fn
+	}
+	return u
 }
 
 // Probe checks whether the Hub currently accepts trajectory capture by calling
@@ -384,19 +395,49 @@ func (u *TrajectoryUploader) Probe(ctx context.Context, seg shipper.Segment) (sh
 		return shipper.ShipResult{Outcome: shipper.OutcomeRetryable, Message: "hub client not configured"},
 			errors.New("trajectory uploader: hub client not configured")
 	}
-	prepReq := buildPrepareRequest(seg)
+	prepReq := u.buildPrepareRequest(seg)
 	prepResp, err := client.PrepareTrajectorySegment(ctx, prepReq)
 	if err != nil {
 		return mapTrajectoryShipError(err)
 	}
 	return shipper.ShipResult{
-		Outcome:   shipper.OutcomeCommitted,
-		SegmentID: prepResp.SegmentID,
+		Outcome:      shipper.OutcomeCommitted,
+		SegmentID:    prepResp.SegmentID,
+		PrepareState: prepResp.State,
 	}, nil
 }
 
-func buildPrepareRequest(seg shipper.Segment) telemetrycontract.TrajectorySegmentPrepareRequest {
-	return telemetrycontract.TrajectorySegmentPrepareRequest{
+// Commit implements shipper.Committer by invoking segments:commit for an
+// already-prepared segment ID without re-uploading payload bytes.
+func (u *TrajectoryUploader) Commit(ctx context.Context, segmentID string) (shipper.ShipResult, error) {
+	if u == nil || u.newClient == nil {
+		return shipper.ShipResult{Outcome: shipper.OutcomeRetryable, Message: "hub client provider not configured"},
+			errors.New("trajectory uploader: hub client provider not configured")
+	}
+	client := u.newClient()
+	if client == nil || !client.IsConfigured() {
+		return shipper.ShipResult{Outcome: shipper.OutcomeRetryable, Message: "hub client not configured"},
+			errors.New("trajectory uploader: hub client not configured")
+	}
+	commitResp, err := client.CommitTrajectorySegment(ctx, segmentID)
+	if err != nil {
+		return mapTrajectoryShipError(err)
+	}
+	if commitResp.State != "" && commitResp.State != telemetrycontract.TrajectorySegmentStateCommitted {
+		err := fmt.Errorf("trajectory commit returned unexpected state %q", commitResp.State)
+		return shipper.ShipResult{
+			Outcome: shipper.OutcomeRetryable,
+			Message: err.Error(),
+		}, err
+	}
+	return shipper.ShipResult{
+		Outcome:   shipper.OutcomeCommitted,
+		SegmentID: commitResp.SegmentID,
+	}, nil
+}
+
+func (u *TrajectoryUploader) buildPrepareRequest(seg shipper.Segment) telemetrycontract.TrajectorySegmentPrepareRequest {
+	req := telemetrycontract.TrajectorySegmentPrepareRequest{
 		Harness:            seg.Harness,
 		NativeRelativePath: seg.NativeRelativePath,
 		ArtifactKind:       string(seg.ArtifactKind),
@@ -410,7 +451,16 @@ func buildPrepareRequest(seg shipper.Segment) telemetrycontract.TrajectorySegmen
 		IncompleteTail:     seg.IncompleteTail,
 		SessionID:          seg.SessionID,
 		OriginHubID:        seg.OriginHubID,
+		ArtifactSize:       seg.ArtifactSize,
+		ArtifactSHA256:     seg.ArtifactSHA256,
+		SnapshotMethod:     seg.SnapshotMethod,
 	}
+	if u != nil && u.harnessVersion != nil {
+		if v := u.harnessVersion(); v != "" && telemetrycontract.ValidateTrajectoryHarnessVersion(v) == nil {
+			req.HarnessVersion = v
+		}
+	}
+	return req
 }
 
 // Ship delivers a prepared segment to the Hub (prepare -> PUT -> commit) and
@@ -426,7 +476,7 @@ func (u *TrajectoryUploader) Ship(ctx context.Context, seg shipper.Segment) (shi
 			errors.New("trajectory uploader: hub client not configured")
 	}
 
-	prepReq := buildPrepareRequest(seg)
+	prepReq := u.buildPrepareRequest(seg)
 
 	prepResp, err := client.PrepareTrajectorySegment(ctx, prepReq)
 	if err != nil {
@@ -486,69 +536,5 @@ func mapTrajectoryShipError(err error) (shipper.ShipResult, error) {
 			Message: err.Error(),
 		}, err
 	}
-
-	msg := httpErr.Code
-	if msg == "" {
-		msg = httpErr.Message
-	}
-	if msg == "" {
-		msg = httpErr.Error()
-	}
-
-	switch httpErr.StatusCode {
-	case http.StatusNotFound:
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeCaptureUnavailable,
-			Message: msg,
-		}, nil
-
-	case http.StatusConflict:
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeConflict,
-			Message: msg,
-		}, err
-
-	case http.StatusBadRequest:
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeRejected,
-			Message: msg,
-		}, err
-
-	case http.StatusRequestEntityTooLarge:
-		if httpErr.Code == telemetrycontract.TrajectoryErrRunCapExceeded {
-			return shipper.ShipResult{
-				Outcome: shipper.OutcomeRunCapExceeded,
-				Message: msg,
-			}, nil
-		}
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeRejected,
-			Message: msg,
-		}, err
-
-	case http.StatusForbidden:
-		if httpErr.Code == telemetrycontract.TrajectoryErrCaptureDisabled ||
-			httpErr.Code == telemetrycontract.TrajectoryErrCaptureMetadataOnly {
-			return shipper.ShipResult{
-				Outcome: shipper.OutcomePolicyRefused,
-				Message: httpErr.Code,
-			}, nil
-		}
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeRetryable,
-			Message: msg,
-		}, err
-
-	case http.StatusGone, http.StatusUnprocessableEntity:
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeRetryable,
-			Message: msg,
-		}, err
-
-	default:
-		return shipper.ShipResult{
-			Outcome: shipper.OutcomeRetryable,
-			Message: msg,
-		}, err
-	}
+	return shipper.MapHTTPStatusToShipResult(httpErr.StatusCode, httpErr.Code, httpErr.Message, err)
 }

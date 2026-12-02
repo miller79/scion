@@ -26,6 +26,7 @@ import (
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common"
 	celast "cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/operators"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/ext"
 	"cel.dev/cel-go/interpreter"
@@ -41,15 +42,16 @@ var (
 // Engine compiles, caches, and evaluates CEL expressions for a single immutable
 // consumer Environment and ceiling Limits.
 type Engine struct {
-	env       Environment
-	limits    Limits
-	celEnv    *cel.Env
-	rawFormat cel.Program
-	tzCache   *tzLRUCache
-	functions []string
-	fnSetMap  map[string]struct{}
-	fnSetHash [32]byte
-	cache     *programCache
+	env           Environment
+	limits        Limits
+	celEnv        *cel.Env
+	declaredTypes map[string]struct{}
+	rawFormat     cel.Program
+	tzCache       *tzLRUCache
+	functions     []string
+	fnSetMap      map[string]struct{}
+	fnSetHash     [32]byte
+	cache         *programCache
 }
 
 // New validates env, limits, and cache configuration, and builds the underlying
@@ -104,6 +106,16 @@ func New(env Environment, limits Limits, cache CacheConfig) (*Engine, error) {
 		}
 	}
 
+	var declaredTypes map[string]struct{}
+	if len(env.Types) > 0 {
+		prov, adap, nameSet, err := newObjectTypeRegistry(env.Types)
+		if err != nil {
+			return nil, err
+		}
+		declaredTypes = nameSet
+		opts = append(opts, cel.CustomTypeProvider(prov), cel.CustomTypeAdapter(adap))
+	}
+
 	seenVars := make(map[string]bool, len(env.Variables))
 	varsCopy := make([]Variable, len(env.Variables))
 	for i, v := range env.Variables {
@@ -114,6 +126,9 @@ func New(env Environment, limits Limits, cache CacheConfig) (*Engine, error) {
 			return nil, fmt.Errorf("celengine: duplicate Variable.Name %q", v.Name)
 		}
 		seenVars[v.Name] = true
+		if err := validateObjectTypeRefs(v.Type, declaredTypes); err != nil {
+			return nil, fmt.Errorf("celengine: variable %q: %w", v.Name, err)
+		}
 		ct, err := v.Type.toCELType()
 		if err != nil {
 			return nil, fmt.Errorf("celengine: variable %q: %w", v.Name, err)
@@ -140,6 +155,7 @@ func New(env Environment, limits Limits, cache CacheConfig) (*Engine, error) {
 		Name:       env.Name,
 		Version:    env.Version,
 		Variables:  varsCopy,
+		Types:      cloneObjectTypeDecls(env.Types),
 		Extensions: slices.Clone(env.Extensions),
 		Macros:     env.Macros,
 	}
@@ -148,15 +164,16 @@ func New(env Environment, limits Limits, cache CacheConfig) (*Engine, error) {
 	}
 
 	return &Engine{
-		env:       envCopy,
-		limits:    limits,
-		celEnv:    celEnv,
-		rawFormat: rawFormat,
-		tzCache:   newTZLRUCache(maxCachedTimezones),
-		functions: fns,
-		fnSetMap:  fnSetMap,
-		fnSetHash: fnSetHash,
-		cache:     newProgramCache(normCache),
+		env:           envCopy,
+		limits:        limits,
+		celEnv:        celEnv,
+		declaredTypes: declaredTypes,
+		rawFormat:     rawFormat,
+		tzCache:       newTZLRUCache(maxCachedTimezones),
+		functions:     fns,
+		fnSetMap:      fnSetMap,
+		fnSetHash:     fnSetHash,
+		cache:         newProgramCache(normCache),
 	}, nil
 }
 
@@ -219,6 +236,7 @@ func (e *Engine) Functions() []string {
 func (e *Engine) Environment() Environment {
 	out := e.env
 	out.Variables = slices.Clone(e.env.Variables)
+	out.Types = cloneObjectTypeDecls(e.env.Types)
 	out.Extensions = slices.Clone(e.env.Extensions)
 	return out
 }
@@ -361,6 +379,12 @@ func (e *Engine) compileInternal(expr string, kind Kind, maxBytes int) (Program,
 		return Program{}, e.classifyCheckIssues(parsed, iss, kind)
 	}
 
+	if len(e.declaredTypes) > 0 {
+		if cerr := rejectDeclaredObjectConstruction(checked, e.declaredTypes, kind); cerr != nil {
+			return Program{}, cerr
+		}
+	}
+
 	outType := checked.OutputType()
 	if !kind.Result.matchesStaticOutput(outType) {
 		line, col := rootLocation(checked)
@@ -493,13 +517,95 @@ func (e *Engine) classifyCheckIssues(parsed *cel.Ast, iss *cel.Issues, kind Kind
 		}
 	}
 
+	var path string
+	if strings.HasPrefix(msg, "undefined field '") || strings.HasPrefix(msg, "undeclared reference to '") {
+		path = extractExprPath(parsed, first.ExprID)
+	}
+
 	return &CompileError{
 		Line:     line,
 		Column:   col,
 		Message:  msg,
 		Kind:     kind.Name,
 		Category: cat,
+		Path:     path,
 	}
+}
+
+func rejectDeclaredObjectConstruction(checked *cel.Ast, declared map[string]struct{}, kind Kind) *CompileError {
+	if checked == nil || checked.NativeRep() == nil || checked.NativeRep().Expr() == nil {
+		return nil
+	}
+	rep := checked.NativeRep()
+	nav := celast.NavigateAST(rep)
+	var rejected celast.NavigableExpr
+	celast.MatchDescendants(nav, func(n celast.NavigableExpr) bool {
+		if rejected != nil {
+			return false
+		}
+		if n.Kind() == celast.StructKind {
+			if _, ok := declared[n.AsStruct().TypeName()]; ok {
+				rejected = n
+				return true
+			}
+		}
+		return false
+	})
+	if rejected == nil {
+		return nil
+	}
+	line, col := 1, 1
+	if rep.SourceInfo() != nil {
+		line, col = oneBasedPos(rep.SourceInfo().GetStartLocation(rejected.ID()))
+	}
+	return &CompileError{
+		Line:     line,
+		Column:   col,
+		Message:  fmt.Sprintf("object type %q cannot be constructed in rules", rejected.AsStruct().TypeName()),
+		Kind:     kind.Name,
+		Category: CategoryType,
+	}
+}
+
+// extractExprPath returns the dotted identifier/select path for exprID in
+// parsed (e.g. "message.event.subject" or "recipient"), or "" if exprID does
+// not denote a plain identifier or field-selection chain.
+func extractExprPath(parsed *cel.Ast, exprID int64) string {
+	if parsed == nil || exprID == 0 {
+		return ""
+	}
+	rep := parsed.NativeRep()
+	if rep == nil || rep.Expr() == nil {
+		return ""
+	}
+	nav := celast.NavigateAST(rep)
+	matched := celast.MatchDescendants(nav, func(n celast.NavigableExpr) bool {
+		return n.ID() == exprID
+	})
+	if len(matched) == 0 {
+		return ""
+	}
+	return dottedSelectPath(matched[0])
+}
+
+func dottedSelectPath(e celast.Expr) string {
+	var parts []string
+	cur := e
+	for cur != nil {
+		switch cur.Kind() {
+		case celast.SelectKind:
+			sel := cur.AsSelect()
+			parts = append(parts, sel.FieldName())
+			cur = sel.Operand()
+		case celast.IdentKind:
+			parts = append(parts, cur.AsIdent())
+			slices.Reverse(parts)
+			return strings.Join(parts, ".")
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 func exprNodeIsCall(parsed *cel.Ast, exprID int64) bool {
@@ -633,6 +739,135 @@ func (p Program) ReferencesIdent(names ...string) (bool, error) {
 		return true, walkErr
 	}
 	return found, nil
+}
+
+// MapKeyAccesses inspects p's checked AST for all free (unshadowed) references
+// to the top-level map identifier rootName (e.g. "chain"). It returns sorted
+// unique literal string keys accessed via rootName.key, has(rootName.key),
+// rootName["key"], or "key" in rootName. If rootName is accessed with a
+// non-literal key (e.g. rootName[x] or x in rootName) or used directly as a
+// value (e.g. size(chain), chain == {}), dynamic is true. Comprehension
+// iteration and accumulator variables shadow rootName inside the loop
+// condition/step/result as appropriate, but never in the range or init
+// expressions. It is conservative: a missing checked AST or empty rootName
+// returns an error.
+func (p Program) MapKeyAccesses(rootName string) ([]string, bool, error) {
+	if p.checked == nil {
+		return nil, true, errors.New("celengine: program has no checked AST")
+	}
+	if rootName == "" {
+		return nil, true, errors.New("celengine: empty root identifier name")
+	}
+	rep := p.checked.NativeRep()
+	if rep == nil || rep.Expr() == nil {
+		return nil, true, errors.New("celengine: program has empty checked AST")
+	}
+	keySet := make(map[string]struct{})
+	dynamic := false
+
+	var walk func(expr celast.Expr, parent celast.Expr, shadowed bool)
+	walk = func(expr celast.Expr, parent celast.Expr, shadowed bool) {
+		if expr == nil {
+			return
+		}
+		switch expr.Kind() {
+		case celast.IdentKind:
+			if shadowed || expr.AsIdent() != rootName {
+				return
+			}
+			if parent == nil {
+				dynamic = true
+				return
+			}
+			switch parent.Kind() {
+			case celast.SelectKind:
+				sel := parent.AsSelect()
+				if sel.Operand() != nil && sel.Operand().ID() == expr.ID() {
+					if field := sel.FieldName(); field != "" {
+						keySet[field] = struct{}{}
+						return
+					}
+				}
+				dynamic = true
+			case celast.CallKind:
+				call := parent.AsCall()
+				args := call.Args()
+				switch call.FunctionName() {
+				case operators.Index:
+					if len(args) == 2 && args[0].ID() == expr.ID() && args[1].Kind() == celast.LiteralKind {
+						if s, ok := args[1].AsLiteral().Value().(string); ok {
+							keySet[s] = struct{}{}
+							return
+						}
+					}
+					dynamic = true
+				case operators.In, operators.OldIn:
+					if len(args) == 2 && args[1].ID() == expr.ID() && args[0].Kind() == celast.LiteralKind {
+						if s, ok := args[0].AsLiteral().Value().(string); ok {
+							keySet[s] = struct{}{}
+							return
+						}
+					}
+					dynamic = true
+				default:
+					dynamic = true
+				}
+			default:
+				dynamic = true
+			}
+		case celast.SelectKind:
+			sel := expr.AsSelect()
+			walk(sel.Operand(), expr, shadowed)
+		case celast.CallKind:
+			call := expr.AsCall()
+			if call.IsMemberFunction() {
+				walk(call.Target(), expr, shadowed)
+			}
+			for _, arg := range call.Args() {
+				walk(arg, expr, shadowed)
+			}
+		case celast.ListKind:
+			for _, el := range expr.AsList().Elements() {
+				walk(el, expr, shadowed)
+			}
+		case celast.MapKind:
+			for _, ent := range expr.AsMap().Entries() {
+				me := ent.AsMapEntry()
+				walk(me.Key(), expr, shadowed)
+				walk(me.Value(), expr, shadowed)
+			}
+		case celast.StructKind:
+			for _, f := range expr.AsStruct().Fields() {
+				walk(f.AsStructField().Value(), expr, shadowed)
+			}
+		case celast.ComprehensionKind:
+			comp := expr.AsComprehension()
+			// Range and accumulator init evaluate in the outer scope.
+			walk(comp.IterRange(), expr, shadowed)
+			walk(comp.AccuInit(), expr, shadowed)
+			accuShadowed := shadowed || comp.AccuVar() == rootName
+			loopShadowed := accuShadowed ||
+				comp.IterVar() == rootName ||
+				(comp.IterVar2() != "" && comp.IterVar2() == rootName)
+			walk(comp.LoopCondition(), expr, accuShadowed)
+			walk(comp.LoopStep(), expr, loopShadowed)
+			walk(comp.Result(), expr, accuShadowed)
+		case celast.LiteralKind:
+			// No identifiers inside literals.
+		default:
+			// Conservative fallback for any unexpected AST node kind.
+			dynamic = true
+		}
+	}
+
+	walk(rep.Expr(), nil, false)
+
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys, dynamic, nil
 }
 
 // nowFunc is the clock used to measure Program.Eval elapsed wall-clock time;

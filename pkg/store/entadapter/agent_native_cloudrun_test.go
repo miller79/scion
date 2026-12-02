@@ -300,13 +300,13 @@ func TestAgentStore_UpdateAgentRacesNativeRecord(t *testing.T) {
 	cur.Phase = "stopped"
 	uid := uuid.MustParse(a.ID)
 
-	update, err := buildAgentUpdate(ctx, s.client.Agent, uid, cur, cur.StateVersion, cur.StateVersion+1, time.Now(), false)
+	update, _, err := buildAgentUpdate(ctx, s.client.Agent, uid, cur, cur.StateVersion, cur.StateVersion+1, time.Now(), false)
 	require.NoError(t, err)
 	require.NoError(t, s.SetAgentNativeCloudRun(ctx, a.ID, true))
 	n, err := update.Save(ctx)
 	require.NoError(t, err)
 	assert.Zero(t, n, "the write built before the record matches nothing")
-	assert.ErrorIs(t, agentUpdateConflictError(ctx, s.client.Agent, uid), store.ErrVersionConflict)
+	assert.ErrorIs(t, agentUpdateConflictError(ctx, s.client.Agent, uid, cur.StateVersion), store.ErrVersionConflict)
 	assert.True(t, storedNativeCloudRun(t, s, a.ID))
 
 	require.NoError(t, s.UpdateAgent(ctx, cur), "a retry reads the row again")

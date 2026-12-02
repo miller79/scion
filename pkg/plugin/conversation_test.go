@@ -28,16 +28,16 @@ func TestResolveConversationTarget(t *testing.T) {
 		assert.Equal(t, ConversationTarget{}, ResolveConversationTarget(nil))
 	})
 
-	t.Run("prefers conversation over legacy fields", func(t *testing.T) {
+	t.Run("prefers conversation over channel", func(t *testing.T) {
 		msg := &messages.StructuredMessage{
 			ConversationID: "conv-123",
 			Channel:        "legacy-channel",
-			ThreadID:       "legacy-thread",
 			Conversation: &messages.Conversation{
 				Surface:     "slack",
 				ExternalRef: "C0123:1700.001",
 				ParentRef:   "C0123",
 				DisplayName: "#general",
+				Kind:        "group",
 			},
 		}
 		got := ResolveConversationTarget(msg)
@@ -47,48 +47,48 @@ func TestResolveConversationTarget(t *testing.T) {
 			ExternalRef:    "C0123:1700.001",
 			ParentRef:      "C0123",
 			DisplayName:    "#general",
+			Kind:           "group",
 		}, got)
 	})
 
-	t.Run("falls back to legacy channel and thread_id when conversation is nil", func(t *testing.T) {
+	t.Run("falls back to channel when conversation is nil", func(t *testing.T) {
 		msg := &messages.StructuredMessage{
 			ConversationID: "conv-456",
 			Channel:        "discord",
-			ThreadID:       "987654321",
 		}
 		got := ResolveConversationTarget(msg)
 		assert.Equal(t, ConversationTarget{
 			ConversationID: "conv-456",
 			Surface:        "discord",
-			ExternalRef:    "987654321",
 		}, got)
 	})
 
-	t.Run("falls back field-by-field when conversation is partial", func(t *testing.T) {
+	t.Run("empty external_ref stays empty when conversation is present", func(t *testing.T) {
 		msg := &messages.StructuredMessage{
-			Channel:  "telegram",
-			ThreadID: "42",
+			Channel: "telegram",
 			Conversation: &messages.Conversation{
 				Surface:     "telegram",
 				DisplayName: "Ops Chat",
+				Kind:        "group",
 			},
 		}
 		got := ResolveConversationTarget(msg)
 		assert.Equal(t, ConversationTarget{
 			Surface:     "telegram",
-			ExternalRef: "42",
+			ExternalRef: "",
 			DisplayName: "Ops Chat",
+			Kind:        "group",
 		}, got)
 	})
-	t.Run("ignores native conversation so hub keys never become external targets", func(t *testing.T) {
+	t.Run("native conversation preserves kind and display_name without external refs", func(t *testing.T) {
 		msg := &messages.StructuredMessage{
 			ConversationID: "conv-dm-1",
 			Channel:        "discord",
-			ThreadID:       "",
 			Conversation: &messages.Conversation{
 				Surface:     "native",
 				ExternalRef: "dm:agent:a1:user:u1",
 				DisplayName: "DM",
+				Kind:        "direct",
 			},
 		}
 		got := ResolveConversationTarget(msg)
@@ -96,6 +96,8 @@ func TestResolveConversationTarget(t *testing.T) {
 			ConversationID: "conv-dm-1",
 			Surface:        "discord",
 			ExternalRef:    "",
+			DisplayName:    "DM",
+			Kind:           "direct",
 		}, got)
 	})
 }
@@ -199,6 +201,7 @@ func TestInboundConversationJSONEmbedding(t *testing.T) {
 			ExternalRef: "C0123:1700.001",
 			ParentRef:   "C0123",
 			DisplayName: "#eng",
+			LegacyRef:   "1700.001",
 		},
 	})
 	require.NoError(t, err)
@@ -210,6 +213,7 @@ func TestInboundConversationJSONEmbedding(t *testing.T) {
 	assert.Equal(t, "C0123:1700.001", decoded["external_ref"])
 	assert.Equal(t, "C0123", decoded["parent_ref"])
 	assert.Equal(t, "#eng", decoded["display_name"])
+	assert.Equal(t, "1700.001", decoded["legacy_ref"])
 }
 
 func TestHubSupportsInboundConversation(t *testing.T) {

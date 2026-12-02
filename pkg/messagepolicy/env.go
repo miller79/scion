@@ -32,15 +32,52 @@ import (
 // Consumer and environment identifiers (consumer design §5.4, brief §§1, 1a).
 const (
 	ConsumerName       = "message_policy"
+	TestConsumerName   = "message_policy_test"
 	EnvironmentName    = "message_policy"
 	EnvironmentVersion = 1
 
-	// KindViolation is the boolean rule projection slot for violation_rule.
-	KindViolation ruleengine.Kind = "violation"
+	// SyntheticDialectName is the consumer-local IO dialect used exclusively by
+	// /test for synthetic per-step judgments (P4+P5 §1.5). It is admitted only
+	// for TestConsumerName, never for ConsumerName or trigger consumers.
+	SyntheticDialectName = "system_one_synthetic"
 
-	// KindJudgments is the multi-question System One projection slot for system_one_rule.
+	// ChainEnvironmentName and ChainEnvironmentVersion identify the v2 CEL
+	// environment for ordered rule-chain policies (SP1 §1.2, Amendment A1 §5).
+	// It omits the legacy top-level judgment_* names and exposes `chain` as
+	// map(string, dyn) keyed by earlier judgment step id.
+	ChainEnvironmentName    = "message_policy_chain"
+	ChainEnvironmentVersion = 2
+
+	// KindJudgments is the multi-question System One projection slot for judgment steps.
 	KindJudgments ruleengine.Kind = ruleengine.Kind(spec.KindJudgments)
 )
+
+// Ordered rule-chain step constants and bounds (SP1 §1.2).
+const (
+	ChainVersion          = 1
+	MaxChainSteps         = 8
+	MaxChainJudgmentSteps = 2
+	MaxChainBytes         = 64 * 1024
+
+	StepRoleGuard     = "guard"
+	StepRoleViolation = "violation"
+	StepRoleJudgment  = "judgment"
+
+	StepDialectCEL       = "cel"
+	StepDialectSystemOne = "system_one"
+
+	ChainSourceAuthored = "authored"
+
+	// ChainLegacySentinelViolationRule is stored in the legacy violation_rule
+	// column of chain-native policies so older binaries fail closed (SP1 §1.7, D6).
+	ChainLegacySentinelViolationRule = "true"
+)
+
+// ChainLegacySentinelRejectReason returns the fail-closed reject_reason stored
+// in the legacy column of a chain-native policy for older binaries (SP1 §1.7, D6).
+func ChainLegacySentinelRejectReason(policyName string) string {
+	return "Policy " + policyName + " requires a newer Hub (rule chain); send blocked."
+}
 
 // Size and budget bounds (consumer design §§5.3, 5.4, 5.5; brief §1).
 const (
@@ -97,14 +134,24 @@ const (
 
 // Failure reason codes produced or consumed by message_policy (consumer design §§5.3, 5.5, 5.8).
 const (
-	ReasonBodyTruncated          = "body_truncated"
-	ReasonBudgetExhausted        = "budget_exhausted"
-	ReasonPolicyCapExceeded      = "policy_cap_exceeded"
-	ReasonFactsUnavailable       = "facts_unavailable"
-	ReasonCompileError           = "compile_error"
-	ReasonUninitializedProgram   = "uninitialized_program"
-	ReasonInvalidCompiledProgram = "invalid_compiled_program"
-	ReasonUnsupportedDialect     = "unsupported_dialect"
+	ReasonBodyTruncated               = "body_truncated"
+	ReasonBudgetExhausted             = "budget_exhausted"
+	ReasonPolicyCapExceeded           = "policy_cap_exceeded"
+	ReasonFactsUnavailable            = "facts_unavailable"
+	ReasonCompileError                = "compile_error"
+	ReasonUninitializedProgram        = "uninitialized_program"
+	ReasonInvalidCompiledProgram      = "invalid_compiled_program"
+	ReasonUnsupportedDialect          = "unsupported_dialect"
+	ReasonChainDisabled               = "chain_disabled"
+	ReasonChainUnsupported            = "chain_unsupported"
+	ReasonSystemOneCapExceeded        = "system_one_cap_exceeded"
+	ReasonAdmittedInputKeyUnavailable = "admitted_input_key_unavailable"
+
+	// U3 verdict_mapping uncertain reasons (P4+P5 §1.2). These resolve through
+	// on_uncertain and are NOT on_failed_reasons keys.
+	ReasonMappingNotApplicable = "mapping_not_applicable"
+	ReasonMetricUnavailable    = "metric_unavailable"
+	ReasonBelowFloor           = "below_floor"
 )
 
 // Outbound message hook surfaces (consumer design §§5.2, 5.3).
@@ -119,12 +166,18 @@ const (
 	SurfaceMentionDelivery     = "mention_delivery"
 )
 
-// Env returns the load-bearing message_policy v1 CEL Environment declaration
-// (consumer design §5.4).
-func Env() celengine.Environment {
+// DefaultLimits returns the CEL ceiling Limits used by message_policy.
+func DefaultLimits() celengine.Limits {
+	return celengine.DefaultLimits()
+}
+
+// ChainEnv returns the message_policy_chain v2 CEL Environment declaration
+// (SP1 §1.2, Amendment A1 §5). Reserved legacy judgment_* names are excluded;
+// earlier judgment outputs are exposed under `chain` as map(string, dyn).
+func ChainEnv() celengine.Environment {
 	return celengine.Environment{
-		Name:    EnvironmentName,
-		Version: EnvironmentVersion,
+		Name:    ChainEnvironmentName,
+		Version: ChainEnvironmentVersion,
 		Variables: []celengine.Variable{
 			{Name: "surface", Type: celengine.String()},
 			{Name: "sender", Type: celengine.Map(celengine.String(), celengine.String())},
@@ -133,32 +186,27 @@ func Env() celengine.Environment {
 			{Name: "mentioned_agent_ids", Type: celengine.List(celengine.String())},
 			{Name: "mentioned_user_ids", Type: celengine.List(celengine.String())},
 			{Name: "conversation", Type: celengine.Map(celengine.String(), celengine.Dyn())},
-			{Name: "judgment_flags", Type: celengine.Map(celengine.String(), celengine.Bool())},
-			{Name: "judgment_labels", Type: celengine.Map(celengine.String(), celengine.String())},
-			{Name: "judgment_scores", Type: celengine.Map(celengine.String(), celengine.Double())},
+			{Name: "chain", Type: celengine.Map(celengine.String(), celengine.Dyn())},
 		},
 		Extensions: []celengine.Extension{celengine.ExtensionStrings},
 		Macros:     celengine.MacrosStandard,
 	}
 }
 
-// DefaultLimits returns the CEL ceiling Limits used by message_policy.
-func DefaultLimits() celengine.Limits {
-	return celengine.DefaultLimits()
+// NewChainCELEngine constructs the message_policy_chain v2 *celengine.Engine
+// with DefaultLimits and DefaultCacheConfig for registration on the Hub's
+// shared CELDialect.
+func NewChainCELEngine() (*celengine.Engine, error) {
+	return celengine.New(ChainEnv(), DefaultLimits(), celengine.DefaultCacheConfig())
 }
 
-// NewCELEngine constructs the message_policy *celengine.Engine with DefaultLimits
-// and DefaultCacheConfig for registration on the Hub's shared CELDialect.
-func NewCELEngine() (*celengine.Engine, error) {
-	return celengine.New(Env(), DefaultLimits(), celengine.DefaultCacheConfig())
-}
-
-// ViolationEnvironmentRef returns the ruleengine.EnvironmentRef for compiling
-// boolean violation_rule expressions against the message_policy environment.
-func ViolationEnvironmentRef() ruleengine.EnvironmentRef {
+// ChainStepEnvironmentRef returns the ruleengine.EnvironmentRef for compiling
+// boolean guard/violation step expressions against the message_policy_chain
+// v2 CEL environment.
+func ChainStepEnvironmentRef() ruleengine.EnvironmentRef {
 	return ruleengine.EnvironmentRef{
 		Consumer:     ConsumerName,
-		Name:         EnvironmentName,
+		Name:         ChainEnvironmentName,
 		MaxRuleBytes: MaxViolationRuleBytes,
 		ResultType:   celengine.Bool(),
 	}

@@ -46,6 +46,10 @@ type chatSendInput struct {
 	DetachWake     bool
 	OfferWake      bool
 	IdempotencyKey string
+	// ClientTimezone is an optional IANA time zone name auto-detected by the
+	// sending client (browser or CLI). Used as a fallback for sender_timezone
+	// only when the sender has no pinned profile time zone (ptone/scion#10366).
+	ClientTimezone string
 	// OnPersisted, when set, is called for an agent-routed send right
 	// after the row is stored and before dispatch. See
 	// chatSendOptions.OnPersisted.
@@ -750,7 +754,7 @@ func (s *Server) validateChatSendInputMode(ctx context.Context, user UserIdentit
 }
 
 // chatSendValidationEnvelope returns the message that a chat v2 send to
-// agents passes to messaging.ValidateLegacyMessage. The attachment files are
+// agents passes to messaging.ValidateStructured. The attachment files are
 // staged into msg.Attachments only after the message is stored
 // (stageChatAttachments), so an attachment-only send, whose body is empty
 // (ptone/scion#6146), is validated on a copy that names its attachment ids
@@ -768,7 +772,7 @@ func chatSendValidationEnvelope(msg *messages.StructuredMessage, refs []Attachme
 }
 
 // validationEnvelopeWithAttachmentIDs returns the message that an agent
-// message or outbound send passes to messaging.ValidateLegacyMessage.
+// message or outbound send passes to messaging.ValidateStructured.
 // Uploaded attachment IDs are resolved and authorized after envelope
 // validation and sender/routing checks, so an attachment-id-only send (empty
 // body, no inline attachment paths, ptone/scion#6154) is validated on a
@@ -962,7 +966,7 @@ func (s *Server) sendChatMessage(ctx context.Context, user UserIdentity, key str
 		// watermark update — see the comment there.
 		return s.sendAgentRouted(ctx, key, projectID, user, content, senderLabel, plan.Agents, plan.MentionNames, plan.MentionResults, attachmentRefs, now, in.ReplyToID, in.Metadata,
 			chatSendOptions{Interrupt: in.Interrupt, Wake: in.Wake, DetachWake: in.DetachWake, OfferWake: in.OfferWake,
-				IdempotencyKey: in.IdempotencyKey, OnPersisted: in.OnPersisted, BeforeWake: in.BeforeWake,
+				IdempotencyKey: in.IdempotencyKey, ClientTimezone: in.ClientTimezone, OnPersisted: in.OnPersisted, BeforeWake: in.BeforeWake,
 				HumanMentionNames: humanMentionNames, HumanMentionsResolved: true})
 	}
 

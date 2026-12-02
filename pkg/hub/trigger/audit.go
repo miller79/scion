@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/triggerrule"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -31,6 +32,7 @@ const (
 	AuditEventSignatureFailed = "trigger.webhook.signature_failed"
 	AuditFirePrefix           = "trigger.fire."
 	AuditFireTemplateRefused  = AuditFirePrefix + "template_refused"
+	AuditTriggerSimulate      = "trigger.simulate"
 
 	FailureAuditInterval   = time.Minute
 	maxFailureAuditEntries = 10000
@@ -49,12 +51,39 @@ type ReceiptAuditRecord struct {
 	RemoteIP     string
 }
 
+// Closed-set reason classes for webhook signature verification failures
+// (ptone/scion#9879). Every failure point maps onto one of these non-secret
+// constants so hub-side audit records and logs stay bounded and never carry
+// free-text errors, signatures, secrets, headers, or payload content.
+const (
+	SignatureFailureReasonPrecheck = source.SignatureFailureReasonPrecheck
+	SignatureFailureReasonReplay   = source.SignatureFailureReasonReplay
+	SignatureFailureReasonMismatch = source.SignatureFailureReasonMismatch
+)
+
+// NormalizeSignatureFailureReason returns reason if it is one of the closed
+// SignatureFailureReason* constants, "" if empty, or "unknown" for any
+// unrecognized non-empty value so free text can never enter audit logs.
+func NormalizeSignatureFailureReason(reason string) string {
+	switch reason {
+	case "":
+		return ""
+	case SignatureFailureReasonPrecheck,
+		SignatureFailureReasonReplay,
+		SignatureFailureReasonMismatch:
+		return reason
+	default:
+		return "unknown"
+	}
+}
+
 // SignatureFailureAuditRecord carries content-free metadata for a webhook
 // signature verification failure (§8.1).
 type SignatureFailureAuditRecord struct {
 	ProjectID  string
 	EndpointID string
 	RemoteIP   string
+	Reason     string // optional closed SignatureFailureReason* constant
 }
 
 // AuditSink records webhook receipt and signature-failure audit events.
@@ -167,6 +196,9 @@ func (s *SlogAuditSink) RecordSignatureFailure(ctx context.Context, rec Signatur
 		slog.String("project_id", rec.ProjectID),
 		slog.String("endpoint_id", rec.EndpointID),
 		slog.String("remote_ip", rec.RemoteIP),
+	}
+	if reason := NormalizeSignatureFailureReason(rec.Reason); reason != "" {
+		attrs = append(attrs, slog.String("reason", reason))
 	}
 	if suppressed > 0 {
 		attrs = append(attrs, slog.Int("suppressed_count", suppressed))
@@ -317,4 +349,45 @@ func (s *SlogAuditSink) RecordTemplateRefusal(ctx context.Context, rec TemplateR
 		attrs = append(attrs, slog.String(logging.AttrRequestID, reqID))
 	}
 	s.log.LogAttrs(ctx, slog.LevelWarn, AuditFireTemplateRefused, attrs...)
+}
+
+// SimulateAuditRecord carries content-free metadata for a trigger.simulate
+// dry-run evaluation (test-events-and-simulate-design §3.3). It records IDs
+// and counts only; event payloads, attributes, subjects, and rendered values
+// never reach audit logs.
+type SimulateAuditRecord struct {
+	ProjectID      string
+	SourceKind     string
+	SourceID       string
+	EventID        string
+	Synthetic      bool
+	CandidateCount int
+	MatchedCount   int
+}
+
+// SimulateAuditSink records content-free trigger.simulate audit events.
+type SimulateAuditSink interface {
+	RecordSimulate(ctx context.Context, rec SimulateAuditRecord)
+}
+
+// RecordSimulate emits one content-free trigger.simulate audit record carrying
+// IDs and counts only.
+func (s *SlogAuditSink) RecordSimulate(ctx context.Context, rec SimulateAuditRecord) {
+	if s == nil {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String("event_type", AuditTriggerSimulate),
+		slog.String("project_id", rec.ProjectID),
+		slog.String("source_kind", rec.SourceKind),
+		slog.String("source_id", rec.SourceID),
+		slog.String("event_id", rec.EventID),
+		slog.Bool("synthetic", rec.Synthetic),
+		slog.Int("candidates", rec.CandidateCount),
+		slog.Int("matched", rec.MatchedCount),
+	}
+	if reqID := logging.RequestIDFromContext(ctx); reqID != "" {
+		attrs = append(attrs, slog.String(logging.AttrRequestID, reqID))
+	}
+	s.log.LogAttrs(ctx, slog.LevelInfo, AuditTriggerSimulate, attrs...)
 }

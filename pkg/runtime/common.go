@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -148,6 +149,17 @@ const resumeFallbackNotice = "scion: no resumable session; starting fresh"
 // with an explained message instead of a shell syntax error.
 const emptyHarnessCmdNotice = "scion: harness command is empty (provide a task, harness args, or command_args)"
 
+// genericExecForm127Hint is printed to stderr when a single-argv exec-form task
+// containing spaces or shell metacharacters fails with exit code 127.
+const genericExecForm127Hint = `scion: generic harness runs tasks in exec form (no shell); for shell syntax opt in with command.base: ["sh", "-c"] or command_args: ["sh", "-c"]`
+
+// looksLikeShellCommand reports whether s contains whitespace or POSIX shell
+// metacharacters that indicate a shell-form command rather than a single
+// executable name.
+func looksLikeShellCommand(s string) bool {
+	return strings.ContainsAny(s, " \t\n&|;<>$`()*?'\"")
+}
+
 func emptyHarnessCmdLine() string {
 	return fmt.Sprintf("echo %s >&2; (exit 1)", shellQuote(emptyHarnessCmdNotice))
 }
@@ -177,7 +189,18 @@ func harnessCmdLine(cfg RunConfig, opts harnessCmdLineOptions) (cmdLine string, 
 				return resumeFallbackCmdLine(harnessArgs, freshArgs), true
 			}
 		}
-		return quotedOrEmptyCmdLine(harnessArgs, nil), true
+		line := quotedOrEmptyCmdLine(harnessArgs, nil)
+		// When a generic exec-form harness runs the raw task string as argv[0]
+		// and the task contains spaces or shell metacharacters, surface a hint
+		// on exit 127 without altering the command or its exit status.
+		if len(harnessArgs) == 1 && cfg.Task != "" && harnessArgs[0] == cfg.Task && looksLikeShellCommand(cfg.Task) {
+			line = fmt.Sprintf(
+				`%s; scion_rc=$?; if [ "$scion_rc" -eq 127 ]; then printf '%%s\n' %s >&2; fi; (exit "$scion_rc")`,
+				line,
+				shellQuote(genericExecForm127Hint),
+			)
+		}
+		return line, true
 	}
 	return "", false
 }
@@ -1184,7 +1207,7 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 
 	if len(fuseMounts) > 0 {
 		mountCmds := strings.Join(fuseMounts, " && ")
-		wrapped := fmt.Sprintf(`%s && exec sh -c "$SCION_START_CMD"`, mountCmds)
+		wrapped := fmt.Sprintf("%s && %s", mountCmds, state.FUSEStartCmdExecSuffix)
 		args = append(args, "sh", "-c", wrapped)
 	} else {
 		args = append(args, "sh", "-c", tmuxCmd)
@@ -1934,6 +1957,74 @@ func appendContainerResourceArgs(args []string, resources *api.ResourceSpec) ([]
 		args = append(args, "--cpus", util.FormatCPU(cores))
 	}
 	return args, nil
+}
+
+// appendContainerGoRuntimeEnvArgs appends -e GOMAXPROCS=<N> and -e
+// GOMEMLIMIT=<M>MiB derived from resources.Limits for Docker and Podman
+// containers, matching Kubernetes's appendGoRuntimeEnvFromLimits semantics.
+//
+// Each variable is added only when its limit is set and no -e/--env flag in
+// args or existingArgs already sets that name, so explicit agent/template env
+// (such as GOMEMLIMIT=off or a custom GOMAXPROCS) always wins.
+func appendContainerGoRuntimeEnvArgs(args []string, resources *api.ResourceSpec, existingArgs []string) []string {
+	if resources == nil {
+		return args
+	}
+	present := collectContainerEnvKeys(args, existingArgs)
+
+	if resources.Limits.CPU != "" {
+		if _, ok := present["GOMAXPROCS"]; !ok {
+			if cores, err := util.ParseCPU(resources.Limits.CPU); err == nil && cores > 0 {
+				procs := math.Ceil(cores)
+				if procs >= 1 && procs <= math.MaxInt32 {
+					args = append(args, "-e", fmt.Sprintf("GOMAXPROCS=%d", int64(procs)))
+				}
+			}
+		}
+	}
+
+	if resources.Limits.Memory != "" {
+		if _, ok := present["GOMEMLIMIT"]; !ok {
+			if bytes, err := util.ParseMemory(resources.Limits.Memory); err == nil && bytes > 0 {
+				mib := (bytes / 100 * goMemLimitPercent) / (1 << 20)
+				if mib > 0 {
+					args = append(args, "-e", fmt.Sprintf("GOMEMLIMIT=%dMiB", mib))
+				}
+			}
+		}
+	}
+
+	return args
+}
+
+// collectContainerEnvKeys returns the set of environment variable names
+// already specified via -e / --env flags across the provided arg slices.
+func collectContainerEnvKeys(argSlices ...[]string) map[string]struct{} {
+	present := make(map[string]struct{})
+	for _, slice := range argSlices {
+		for i := 0; i < len(slice); i++ {
+			a := slice[i]
+			switch {
+			case (a == "-e" || a == "--env") && i+1 < len(slice):
+				i++
+				key, _, _ := strings.Cut(slice[i], "=")
+				if key != "" {
+					present[key] = struct{}{}
+				}
+			case strings.HasPrefix(a, "--env="):
+				key, _, _ := strings.Cut(strings.TrimPrefix(a, "--env="), "=")
+				if key != "" {
+					present[key] = struct{}{}
+				}
+			case strings.HasPrefix(a, "-e="):
+				key, _, _ := strings.Cut(strings.TrimPrefix(a, "-e="), "=")
+				if key != "" {
+					present[key] = struct{}{}
+				}
+			}
+		}
+	}
+	return present
 }
 
 // runtimeLog returns the structured logger for the runtime subsystem.

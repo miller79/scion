@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 )
 
 // Hub import source policy.
@@ -60,6 +62,14 @@ var ErrImportSourceNotAllowed = errors.New(
 // letter or digit.
 var gcsBucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 
+// ImportSourcePolicyOptions configures optional Hub import source policy
+// behaviour (such as experiment-gated multi-provider SaaS hosts).
+type ImportSourcePolicyOptions struct {
+	// MultiProviderSCM, when true, default-allows built-in non-GitHub SaaS SCM
+	// web hosts (GitLab, Azure DevOps, Bitbucket) in addition to GitHub.
+	MultiProviderSCM bool
+}
+
 // importSource is a parsed, canonical import source.
 type importSource struct {
 	// canon is the form compared with allowlist entries: "https://host/path"
@@ -68,8 +78,28 @@ type importSource struct {
 	canon string
 	// fetch is the URI handed to FetchRemoteTemplate.
 	fetch string
-	// github is true for an https://github.com URL.
-	github bool
+	// host is the lowercased hostname for HTTPS sources.
+	host string
+}
+
+// DefaultAllowedSCMWebHost reports whether host is a built-in SaaS SCM web host
+// that CheckHubImportSourceWithOptions default-allows. With multiProvider false,
+// only GitHub's web host is matched; with multiProvider true, GitLab, Azure
+// DevOps (including single-label *.visualstudio.com web hosts, excluding SSH
+// hosts), and Bitbucket web hosts are matched as well.
+func DefaultAllowedSCMWebHost(host string, multiProvider bool) (scm.Provider, bool) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return "", false
+	}
+	entry, ok := scm.DefaultHostTable().LookupWebHost(h)
+	if !ok {
+		return "", false
+	}
+	if !multiProvider && entry.Provider != scm.GitHub {
+		return "", false
+	}
+	return entry.Provider, true
 }
 
 // CheckHubImportSource reports whether a hosted Hub may fetch raw, a template
@@ -79,12 +109,21 @@ type importSource struct {
 // source yields an error wrapping ErrImportSourceNotAllowed that never
 // repeats raw.
 func CheckHubImportSource(raw string, allowlist []string) (string, error) {
-	src, err := parseImportSource(raw)
+	return CheckHubImportSourceWithOptions(raw, allowlist, ImportSourcePolicyOptions{})
+}
+
+// CheckHubImportSourceWithOptions is CheckHubImportSource with optional policy
+// flags supplied by the Hub (such as MultiProviderSCM when the
+// scm.multi_provider experiment is enabled).
+func CheckHubImportSourceWithOptions(raw string, allowlist []string, opts ImportSourcePolicyOptions) (string, error) {
+	src, err := parseImportSourceWithOptions(raw, opts)
 	if err != nil {
 		return "", err
 	}
-	if src.github {
-		return src.fetch, nil
+	if src.host != "" {
+		if _, ok := DefaultAllowedSCMWebHost(src.host, opts.MultiProviderSCM); ok {
+			return src.fetch, nil
+		}
 	}
 	for _, entry := range allowlist {
 		if importPrefixMatches(src.canon, entry) {
@@ -137,6 +176,10 @@ func importPrefixMatches(canon, entry string) bool {
 // allowed to fetch. Any other form, and any form with an ambiguous path,
 // wraps ErrImportSourceNotAllowed.
 func parseImportSource(raw string) (*importSource, error) {
+	return parseImportSourceWithOptions(raw, ImportSourcePolicyOptions{})
+}
+
+func parseImportSourceWithOptions(raw string, opts ImportSourcePolicyOptions) (*importSource, error) {
 	if raw == "" || strings.ContainsFunc(raw, unicode.IsControl) {
 		return nil, ErrImportSourceNotAllowed
 	}
@@ -146,7 +189,7 @@ func parseImportSource(raw string) (*importSource, error) {
 	case len(raw) >= len("gs://") && strings.EqualFold(raw[:len("gs://")], "gs://"):
 		return parseGCSImportSource(raw, raw[:len("gs://")])
 	default:
-		return parseHTTPSImportSource(raw)
+		return parseHTTPSImportSource(raw, opts)
 	}
 }
 
@@ -178,10 +221,12 @@ func parseGCSImportSource(raw, prefix string) (*importSource, error) {
 	return &importSource{canon: canon, fetch: fetch}, nil
 }
 
-// parseHTTPSImportSource parses an https:// URL source. github is set for
-// https://github.com. Query strings and fragments are refused on all HTTPS
-// sources (including github.com) so only clean paths are accepted.
-func parseHTTPSImportSource(raw string) (*importSource, error) {
+// parseHTTPSImportSource parses an https:// URL source. Query strings and
+// fragments are refused on all HTTPS sources except under MultiProviderSCM for
+// Azure DevOps web URLs (where only the provider-required "path" and "version"
+// query keys are accepted) and GitLab web URLs carrying solely ?ref_type=heads
+// or ?ref_type=tags (in which case the query is canonicalized away).
+func parseHTTPSImportSource(raw string, opts ImportSourcePolicyOptions) (*importSource, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Opaque != "" || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
 		return nil, ErrImportSourceNotAllowed
@@ -198,14 +243,72 @@ func parseHTTPSImportSource(raw string) (*importSource, error) {
 	if lower := strings.ToLower(u.RawPath); strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
 		return nil, ErrImportSourceNotAllowed
 	}
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if u.ForceQuery || u.Fragment != "" {
 		return nil, ErrImportSourceNotAllowed
+	}
+	if u.RawQuery != "" {
+		switch {
+		case opts.MultiProviderSCM && isAllowedADOWebQuery(host, u.RawQuery):
+			// Keep Azure DevOps path/version query parameters intact.
+		case opts.MultiProviderSCM && isGitLabRefTypeQuery(host, u.RawQuery):
+			u.RawQuery = ""
+		default:
+			return nil, ErrImportSourceNotAllowed
+		}
 	}
 	u.Scheme = "https"
 	u.Host = host
-	isGitHub := host == "github.com" && u.Port() == ""
 	canon := "https://" + host + u.Path
-	return &importSource{canon: canon, fetch: u.String(), github: isGitHub}, nil
+	return &importSource{canon: canon, fetch: u.String(), host: host}, nil
+}
+
+// isAllowedADOWebQuery reports whether host is a built-in Azure DevOps web
+// host and rawQuery contains only single-valued "path" and/or "version" keys.
+func isAllowedADOWebQuery(host, rawQuery string) bool {
+	if rawQuery == "" || strings.Contains(rawQuery, ";") {
+		return false
+	}
+	provider, ok := DefaultAllowedSCMWebHost(host, true)
+	if !ok || provider != scm.AzureDevOps {
+		return false
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil || len(q) == 0 {
+		return false
+	}
+	for k, vals := range q {
+		if (k != "path" && k != "version") || len(vals) != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// isGitLabRefTypeQuery reports whether host is a GitLab web host and rawQuery
+// is strictly "ref_type=heads" or "ref_type=tags".
+func isGitLabRefTypeQuery(host, rawQuery string) bool {
+	if rawQuery != "ref_type=heads" && rawQuery != "ref_type=tags" {
+		return false
+	}
+	entry, ok := scm.DefaultHostTable().LookupWebHost(host)
+	return ok && entry.Provider == scm.GitLab
+}
+
+// StripGitLabRefTypeQuery removes a GitLab ?ref_type=heads or ?ref_type=tags
+// query parameter from an HTTPS GitLab web URL without re-encoding the path,
+// so stored and derived child source URLs preserve exact path bytes.
+// Non-GitLab URLs and URLs carrying any other query or a fragment are returned
+// unchanged.
+func StripGitLabRefTypeQuery(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.RawQuery == "" || u.Fragment != "" {
+		return raw
+	}
+	if !isGitLabRefTypeQuery(strings.ToLower(u.Hostname()), u.RawQuery) {
+		return raw
+	}
+	base, _, _ := strings.Cut(raw, "?")
+	return base
 }
 
 // cleanImportPath reports whether p (a path with no leading '/') has no "."

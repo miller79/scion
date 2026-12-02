@@ -67,8 +67,7 @@ var finalReadDeletes = []struct {
 	{"soft-deleted", func(t *testing.T, s store.Store, id string) {
 		a, err := s.GetAgent(context.Background(), id)
 		require.NoError(t, err)
-		a.DeletedAt = time.Now()
-		require.NoError(t, s.UpdateAgent(context.Background(), a))
+		markAgentSoftDeletedAt(t, context.Background(), s, a.ID, time.Now())
 	}, true},
 	{"delete-failed", func(t *testing.T, s store.Store, id string) {
 		claimForTest(t, s, id, store.DeletionStateFailed, time.Minute)
@@ -279,8 +278,8 @@ func TestManagedStart_SettleReloadError_Answers200(t *testing.T) {
 	for _, action := range []string{api.AgentActionStart, api.AgentActionRestart} {
 		t.Run(action, func(t *testing.T) {
 			srv, s, agent := newManagedStartServer(t)
-			p := &failReloadStore{Store: s}
-			srv.store = p
+			p := newFailReloadStore(s)
+			srv.store = p.asStore()
 
 			rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/"+action, nil)
 			require.True(t, p.failedReload.Load(), "the settle reload ran and failed")

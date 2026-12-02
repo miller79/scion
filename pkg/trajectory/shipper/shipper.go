@@ -22,11 +22,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/pathcanon"
 )
 
@@ -82,11 +85,19 @@ const (
 	OutcomeRejected ShipOutcome = "rejected"
 )
 
-// ShipResult is returned by Uploader.Ship.
+// ShipResult is returned by Uploader.Ship, Prober.Probe, and Committer.Commit.
 type ShipResult struct {
 	Outcome   ShipOutcome
 	SegmentID string
 	Message   string
+	// PrepareState, when populated by Prober.Probe, records the Hub's
+	// segments:prepare state ("committed" or "upload_required") so callers can
+	// distinguish an already-committed segment (lost ACK) from one that still
+	// requires an upload.
+	PrepareState string
+	// HTTPStatus, when non-zero, records the Hub HTTP status code that produced
+	// this outcome (for example 422 on Commit when the segment object is absent).
+	HTTPStatus int
 }
 
 // Uploader delivers a single prepared Segment to the Hub (prepare -> PUT -> commit).
@@ -102,6 +113,16 @@ type Uploader interface {
 // backoff window are rebaselined away instead of shipped retroactively.
 type Prober interface {
 	Probe(ctx context.Context, seg Segment) (ShipResult, error)
+}
+
+// Committer is an optional interface implemented by Uploaders that can commit a
+// prepared segment ID without re-uploading payload bytes. When an oversized
+// crash-left Pending segment's prepare answers upload_required, the shipper
+// tries Commit first so an object already uploaded before crash commits without
+// a 409 generation bump; only on 422 (object missing) does it discard Pending
+// and re-plan under MaxSegmentBytes.
+type Committer interface {
+	Commit(ctx context.Context, segmentID string) (ShipResult, error)
 }
 
 // Config configures a Shipper instance.
@@ -139,13 +160,45 @@ type Config struct {
 	// (default 64 MiB).
 	MaxRoundBytes int64
 
+	// MaxRunBytes caps temp disk use and export output size per run (default
+	// telemetrycontract.DefaultTrajectoryMaxRunRawBytes, 2 GiB).
+	MaxRunBytes int64
+
 	// LockTimeout bounds how long Baseline/RunRound/ResumeCatchup wait for the
 	// exclusive state.lock (default 10s).
 	LockTimeout time.Duration
 
+	// NoCreateStateDir prevents RunRound from creating .scion,
+	// .scion/trajectory-shipper, or state.lock (openPinnedStateDir create=false)
+	// and prevents inventing a baseline when state.json is missing or
+	// unbaselined (returning ErrNoState instead). Used by Runtime Broker
+	// harvests so a harvest never creates files/dirs in a home that lacks them.
+	NoCreateStateDir bool
+
+	// HarvestMode enables broker-harvest mode: RunRound skips directory
+	// discovery (never calls Discover/DiscoverContext) and ships only artifacts
+	// already tracked in state.json via pinned openArtifactNoFollow, skipping
+	// missing files cleanly. Tracked, non-gapped, non-in-progress snapshot
+	// artifacts are packaged as deterministic raw_copy_tar archives; export
+	// artifacts are skipped. Implies NoCreateStateDir.
+	HarvestMode bool
+
+	// SkipHarvestSnapshots, when true in HarvestMode, skips raw-copy snapshot
+	// harvesting (for example when container quiescence could not be confirmed).
+	SkipHarvestSnapshots bool
+
 	// Uploader ships prepared segments. Required for RunRound and ResumeCatchup;
 	// may be nil if only Baseline or ResetForRun is called.
 	Uploader Uploader
+
+	// SnapshotProducer optionally overrides the SQLite VACUUM INTO producer.
+	// Required when running as root (euid == 0), because root refuses to parse
+	// agent-writable SQLite databases in-process.
+	SnapshotProducer SnapshotProducer
+
+	// ExportRunner optionally overrides the export command runner. Required
+	// when running as root (euid == 0) so export commands drop to the agent UID.
+	ExportRunner ExportRunner
 
 	// Now returns the current time. Defaults to time.Now.
 	Now func() time.Time
@@ -155,9 +208,18 @@ type Config struct {
 // uploads them through an Uploader, and maintains durable watermarks under an
 // exclusive inter-process lock.
 type Shipper struct {
+	mu   sync.RWMutex
 	cfg  Config
 	spec HarnessSpec
 	now  func() time.Time
+}
+
+func (s *Shipper) noCreate() bool {
+	return s.cfg.NoCreateStateDir || s.cfg.HarvestMode
+}
+
+func (s *Shipper) saveState(st *State) error {
+	return saveStateOpts(s.cfg.HomeDir, st, !s.noCreate())
 }
 
 // New constructs a validated Shipper.
@@ -190,6 +252,9 @@ func New(cfg Config) (*Shipper, error) {
 	if cfg.MaxRoundBytes <= 0 {
 		cfg.MaxRoundBytes = DefaultMaxRoundBytes
 	}
+	if cfg.MaxRunBytes <= 0 {
+		cfg.MaxRunBytes = telemetrycontract.DefaultTrajectoryMaxRunRawBytes
+	}
 	if cfg.MaxSegmentBytes > cfg.MaxRoundBytes {
 		cfg.MaxSegmentBytes = cfg.MaxRoundBytes
 	}
@@ -206,6 +271,22 @@ func New(cfg Config) (*Shipper, error) {
 		spec: spec,
 		now:  nowFn,
 	}, nil
+}
+
+// SetOriginHubID updates the fallback OriginHubID used when state.json does
+// not already record one. Existing persisted origin_hub_id values are never
+// overwritten. Safe for concurrent use.
+func (s *Shipper) SetOriginHubID(id string) {
+	s.mu.Lock()
+	s.cfg.OriginHubID = id
+	s.mu.Unlock()
+}
+
+func (s *Shipper) originHubID() string {
+	s.mu.RLock()
+	id := s.cfg.OriginHubID
+	s.mu.RUnlock()
+	return id
 }
 
 // BaselineResult summarizes a Baseline call.
@@ -332,7 +413,7 @@ func (s *Shipper) rebaselineLocked(ctx context.Context, st *State, reason string
 		st.Harness = s.spec.Name
 	}
 	if st.OriginHubID == "" {
-		st.OriginHubID = s.cfg.OriginHubID
+		st.OriginHubID = s.originHubID()
 	}
 	if st.Artifacts == nil {
 		st.Artifacts = make(map[string]*ArtifactState)
@@ -365,6 +446,63 @@ func (s *Shipper) rebaselineLocked(ctx context.Context, st *State, reason string
 		if fidErr != nil {
 			_ = f.Close()
 			markRebaselineSkipped(st, art, existing, fidErr, now, &skipped)
+			continue
+		}
+
+		if art.Kind == ArtifactKindSnapshot || art.Kind == ArtifactKindExport {
+			fp := sourceStatFingerprint{
+				Size:    fi.Size(),
+				MtimeNS: fi.ModTime().UnixNano(),
+			}
+			_ = f.Close()
+			if art.Kind == ArtifactKindSnapshot {
+				walSize, walMtime, hasWAL, werr := statSiblingWALNoFollow(resolvedHome, art.NativeRelativePath)
+				if werr != nil {
+					markRebaselineSkipped(st, art, existing, werr, now, &skipped)
+					continue
+				}
+				fp.WALSize = walSize
+				fp.WALMtimeNS = walMtime
+				fp.HasWAL = hasWAL
+			}
+			entry := existing
+			originHubID := st.OriginHubID
+			if entry == nil {
+				entry = &ArtifactState{
+					NativeRelativePath: art.NativeRelativePath,
+					ArtifactKind:       art.Kind,
+					OriginHubID:        originHubID,
+				}
+				st.Artifacts[art.NativeRelativePath] = entry
+				startGenerationLocked(entry, 0, "", 0, "", false)
+			} else {
+				if entry.OriginHubID != "" {
+					originHubID = entry.OriginHubID
+				}
+				if entry.SnapshotInProgress != nil {
+					_ = removeTmpFileNoFollow(resolvedHome, entry.SnapshotInProgress.TempName)
+					entry.SnapshotInProgress = nil
+				}
+				if !generationIsProvablyEmpty(entry) {
+					startGenerationLocked(entry, 0, "", 0, GenReasonRebaseline, true)
+				}
+			}
+			entry.NativeRelativePath = art.NativeRelativePath
+			entry.ArtifactKind = art.Kind
+			entry.Inode = fid.Ino
+			entry.Device = fid.Dev
+			entry.FileID = fid.String()
+			setBaselineOnceLocked(entry, true, 0, "", 0)
+			fp.applyToEntry(entry)
+			entry.NeedsBaseline = false
+			entry.OriginHubID = originHubID
+			entry.ConsecutiveFailures = 0
+			entry.LastError = ""
+			entry.Rejected = false
+			entry.RejectedReason = ""
+			entry.RejectedRunID = ""
+			entry.UpdatedAt = &now
+			rebased++
 			continue
 		}
 
@@ -668,6 +806,10 @@ func (s *Shipper) ResetForRun(ctx context.Context, runID string) error {
 			entry.RejectedRunID = ""
 			changed = true
 		}
+		if entry.SnapshotTooLarge && (runID == "" || entry.SnapshotTooLargeRunID != runID) {
+			clearSnapshotTooLarge(entry)
+			changed = true
+		}
 	}
 	if !changed {
 		return nil
@@ -711,7 +853,7 @@ func (s *Shipper) initBaselineLocked(existing *State) (*State, []RefusedPath, []
 		st.Harness = s.spec.Name
 	}
 	if st.OriginHubID == "" {
-		st.OriginHubID = s.cfg.OriginHubID
+		st.OriginHubID = s.originHubID()
 	}
 	st.Baselined = true
 	st.BaselinedAt = &now
@@ -763,6 +905,40 @@ func (s *Shipper) baselineArtifact(resolvedHome string, art DiscoveredArtifact, 
 		return nil, err
 	}
 
+	if art.Kind == ArtifactKindSnapshot || art.Kind == ArtifactKindExport {
+		entry := &ArtifactState{
+			NativeRelativePath: art.NativeRelativePath,
+			ArtifactKind:       art.Kind,
+			Inode:              fid.Ino,
+			Device:             fid.Dev,
+			FileID:             fid.String(),
+			OriginHubID:        originHubID,
+			UpdatedAt:          &now,
+		}
+		if !s.cfg.BackfillExisting {
+			fp := sourceStatFingerprint{
+				Size:    fi.Size(),
+				MtimeNS: fi.ModTime().UnixNano(),
+			}
+			if art.Kind == ArtifactKindSnapshot {
+				walSize, walMtime, hasWAL, werr := statSiblingWALNoFollow(resolvedHome, art.NativeRelativePath)
+				if werr != nil {
+					return nil, werr
+				}
+				fp.WALSize = walSize
+				fp.WALMtimeNS = walMtime
+				fp.HasWAL = hasWAL
+			}
+			fp.applyToEntry(entry)
+			gapAt := now
+			entry.SnapshotGap = SnapshotGapPreBaselineContent
+			entry.SnapshotGapRecordedAt = &gapAt
+		}
+		startGenerationLocked(entry, 0, "", 0, "", false)
+		setBaselineOnceLocked(entry, true, 0, "", 0)
+		return entry, nil
+	}
+
 	var offset int64
 	var guardHash string
 	var guardLen int
@@ -809,6 +985,7 @@ type RoundResult struct {
 	SegmentsShipped     int
 	BytesShipped        int64
 	GenerationBumps     int
+	GapArtifacts        int
 	CaptureUnavailable  bool
 	PolicyRefused       bool
 	PolicyRefusedReason string
@@ -842,7 +1019,7 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 		return nil, err
 	}
 
-	lock, err := acquireStateLock(ctx, s.cfg.HomeDir, s.cfg.LockTimeout)
+	lock, err := acquireStateLockOpts(ctx, s.cfg.HomeDir, s.cfg.LockTimeout, !s.noCreate())
 	if err != nil {
 		return nil, err
 	}
@@ -858,6 +1035,9 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 		return nil, err
 	}
 	if !exists || !st.Baselined {
+		if s.noCreate() {
+			return nil, ErrNoState
+		}
 		var refused []RefusedPath
 		st, refused, _, err = s.initBaselineLocked(st)
 		if err != nil {
@@ -866,8 +1046,10 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 		res.RefusedPaths = refused
 	}
 
-	if st.OriginHubID == "" && s.cfg.OriginHubID != "" {
-		st.OriginHubID = s.cfg.OriginHubID
+	originHubDirty := false
+	if originID := s.originHubID(); st.OriginHubID == "" && originID != "" {
+		st.OriginHubID = originID
+		originHubDirty = true
 	}
 
 	// Run-cap truncation applies only to the capped run. When a new run_id
@@ -875,7 +1057,7 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 	if st.Truncated {
 		if s.cfg.RunID != "" && st.TruncatedRunID != "" && st.TruncatedRunID != s.cfg.RunID {
 			clearRunTruncation(st)
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return nil, err
 			}
 		} else {
@@ -889,9 +1071,92 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 		return nil, fmt.Errorf("resolve home directory %s: %w", s.cfg.HomeDir, err)
 	}
 
-	disc, err := Discover(resolvedHome, s.spec)
-	if err != nil {
-		return nil, err
+	var disc *DiscoveryResult
+	if s.cfg.HarvestMode {
+		disc = &DiscoveryResult{}
+		for rel, entry := range st.Artifacts {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if entry == nil || entry.NeedsBaseline || entry.SnapshotGap != "" {
+				continue
+			}
+			if entry.ArtifactKind == ArtifactKindExport {
+				continue
+			}
+			if entry.ArtifactKind == ArtifactKindSnapshot && (entry.SnapshotInProgress != nil || s.cfg.SkipHarvestSnapshots) {
+				continue
+			}
+			kind, verr := ValidateNativeRelativePath(rel, s.spec)
+			if verr != nil {
+				disc.Refused = append(disc.Refused, RefusedPath{
+					NativeRelativePath: rel,
+					Reason:             verr.Error(),
+				})
+				continue
+			}
+			// Broker harvest mode ships tracked jsonl_append artifacts and
+			// tracked, non-gapped, non-in-progress snapshot artifacts (via
+			// raw_copy_tar); export artifacts are never executed or shipped.
+			if kind == ArtifactKindExport {
+				continue
+			}
+			if kind == ArtifactKindSnapshot && (entry.SnapshotInProgress != nil || s.cfg.SkipHarvestSnapshots) {
+				continue
+			}
+			disc.Artifacts = append(disc.Artifacts, DiscoveredArtifact{
+				NativeRelativePath: rel,
+				Kind:               kind,
+				SessionID:          extractSessionID(s.spec.Name, rel),
+			})
+		}
+		sort.Slice(disc.Artifacts, func(i, j int) bool {
+			return disc.Artifacts[i].NativeRelativePath < disc.Artifacts[j].NativeRelativePath
+		})
+		sort.Slice(disc.Refused, func(i, j int) bool {
+			return disc.Refused[i].NativeRelativePath < disc.Refused[j].NativeRelativePath
+		})
+	} else {
+		disc, err = DiscoverContext(ctx, resolvedHome, s.spec)
+		if err != nil {
+			return nil, err
+		}
+		// If an opt-in discovery cap stopped the walk early, merge any already-tracked
+		// artifacts so capture never stops for tracked files in large homes.
+		if disc.LimitReached && len(st.Artifacts) > 0 {
+			seen := make(map[string]struct{}, len(disc.Artifacts))
+			for _, a := range disc.Artifacts {
+				seen[a.NativeRelativePath] = struct{}{}
+			}
+			for rel, entry := range st.Artifacts {
+				if entry == nil || entry.NeedsBaseline {
+					continue
+				}
+				if _, ok := seen[rel]; ok {
+					continue
+				}
+				matchedRule, verr := matchArtifactRule(rel, s.spec)
+				if verr != nil {
+					continue
+				}
+				seen[rel] = struct{}{}
+				var exportCmd []string
+				if len(matchedRule.ExportCommand) > 0 {
+					exportCmd = make([]string, len(matchedRule.ExportCommand))
+					copy(exportCmd, matchedRule.ExportCommand)
+				}
+				disc.Artifacts = append(disc.Artifacts, DiscoveredArtifact{
+					NativeRelativePath:  rel,
+					Kind:                matchedRule.Kind,
+					SessionID:           extractSessionID(s.spec.Name, rel),
+					SnapshotMinInterval: matchedRule.SnapshotMinInterval,
+					ExportCommand:       exportCmd,
+				})
+			}
+			sort.Slice(disc.Artifacts, func(i, j int) bool {
+				return disc.Artifacts[i].NativeRelativePath < disc.Artifacts[j].NativeRelativePath
+			})
+		}
 	}
 	res.RefusedPaths = disc.Refused
 	res.ArtifactsScanned = len(disc.Artifacts)
@@ -905,12 +1170,30 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 
 	n := len(disc.Artifacts)
 	completedFullScan := true
-	stateDirty := false
+	stateDirty := originHubDirty
 	if n > 0 {
+		ordered := disc.Artifacts
+		isFinalRound := opts.Final || opts.Reason == ReasonSessionEnd || opts.Reason == ReasonPreStop
+		if isFinalRound {
+			// In final / session_end / pre_stop rounds, ship jsonl_append
+			// artifacts before snapshot/export artifacts so a slow VACUUM INTO
+			// cannot starve final JSONL tail shipping under a short stop budget.
+			ordered = make([]DiscoveredArtifact, 0, n)
+			for _, a := range disc.Artifacts {
+				if a.Kind != ArtifactKindSnapshot && a.Kind != ArtifactKindExport {
+					ordered = append(ordered, a)
+				}
+			}
+			for _, a := range disc.Artifacts {
+				if a.Kind == ArtifactKindSnapshot || a.Kind == ArtifactKindExport {
+					ordered = append(ordered, a)
+				}
+			}
+		}
 		start := 0
-		if st.NextStartPath != "" {
+		if !isFinalRound && st.NextStartPath != "" {
 			idx := sort.Search(n, func(i int) bool {
-				return disc.Artifacts[i].NativeRelativePath >= st.NextStartPath
+				return ordered[i].NativeRelativePath >= st.NextStartPath
 			})
 			if idx < n {
 				start = idx
@@ -921,10 +1204,10 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 		for i := 0; i < n; i++ {
 			idx := (start + i) % n
 			lastIdx = idx
-			art := disc.Artifacts[idx]
+			art := ordered[idx]
 			if err := ctx.Err(); err != nil {
-				st.NextStartPath = disc.Artifacts[(lastIdx+1)%n].NativeRelativePath
-				_ = SaveState(s.cfg.HomeDir, st)
+				st.NextStartPath = ordered[(lastIdx+1)%n].NativeRelativePath
+				_ = s.saveState(st)
 				return res, err
 			}
 			if remainingBudget <= 0 {
@@ -938,10 +1221,21 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 
 			budgetBefore := res.BudgetExhausted
 			remainingBefore := remainingBudget
-			stopRound, err := s.shipArtifactLocked(ctx, resolvedHome, st, art, effectiveMaxSeg, opts.Final, &remainingBudget, res)
+			var stopRound bool
+			if art.Kind == ArtifactKindSnapshot || art.Kind == ArtifactKindExport {
+				if s.cfg.HarvestMode {
+					if art.Kind == ArtifactKindSnapshot {
+						stopRound, err = s.shipHarvestSnapshotLocked(ctx, resolvedHome, st, art, effectiveMaxSeg, roundMaxBytes, &remainingBudget, res)
+					}
+				} else {
+					stopRound, err = s.shipSnapshotArtifactLocked(ctx, resolvedHome, st, art, effectiveMaxSeg, opts, &remainingBudget, res)
+				}
+			} else {
+				stopRound, err = s.shipArtifactLocked(ctx, resolvedHome, st, art, effectiveMaxSeg, opts.Final, &remainingBudget, res)
+			}
 			if err != nil {
-				st.NextStartPath = disc.Artifacts[(lastIdx+1)%n].NativeRelativePath
-				_ = SaveState(s.cfg.HomeDir, st)
+				st.NextStartPath = ordered[(lastIdx+1)%n].NativeRelativePath
+				_ = s.saveState(st)
 				return res, err
 			}
 			if !budgetBefore && res.BudgetExhausted && remainingBudget == remainingBefore && firstBudgetSkipIdx == -1 {
@@ -949,7 +1243,7 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 			}
 			if stopRound {
 				completedFullScan = false
-				nextPath := disc.Artifacts[(lastIdx+1)%n].NativeRelativePath
+				nextPath := ordered[(lastIdx+1)%n].NativeRelativePath
 				if st.NextStartPath != nextPath {
 					st.NextStartPath = nextPath
 					stateDirty = true
@@ -974,7 +1268,7 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 			if firstBudgetSkipIdx >= 0 {
 				nextIdx = firstBudgetSkipIdx
 			}
-			nextPath := disc.Artifacts[nextIdx].NativeRelativePath
+			nextPath := ordered[nextIdx].NativeRelativePath
 			if st.NextStartPath != nextPath {
 				st.NextStartPath = nextPath
 				stateDirty = true
@@ -985,15 +1279,56 @@ func (s *Shipper) RunRound(ctx context.Context, opts RoundOptions) (*RoundResult
 	// Prune deferred baseline prefixes that are no longer refused once the
 	// round has scanned every discovered artifact cleanly, so genuinely new
 	// files created later in recovered directories start at offset 0.
-	if completedFullScan && !res.BudgetExhausted && len(st.DeferredBaselinePrefixes) > 0 {
-		pruned := pruneResolvedDeferredPrefixes(st.DeferredBaselinePrefixes, disc.Refused)
-		if len(pruned) != len(st.DeferredBaselinePrefixes) {
-			st.DeferredBaselinePrefixes = pruned
-			stateDirty = true
+	// Skipped in HarvestMode because broker harvest does not run discovery or
+	// touch snapshot temp files.
+	if completedFullScan && !res.BudgetExhausted && !s.cfg.HarvestMode {
+		if len(st.DeferredBaselinePrefixes) > 0 {
+			pruned := pruneResolvedDeferredPrefixes(st.DeferredBaselinePrefixes, disc.Refused)
+			if len(pruned) != len(st.DeferredBaselinePrefixes) {
+				st.DeferredBaselinePrefixes = pruned
+				stateDirty = true
+			}
 		}
+
+		// Release any in-progress snapshot temp file whose source was deleted
+		// mid-generation (confirmed absent and not under a refused discovery
+		// path), and clean up any orphaned temp files. State entries themselves
+		// are never pruned so baseline/gap metadata is preserved.
+		discoveredSet := make(map[string]struct{}, len(disc.Artifacts))
+		for _, art := range disc.Artifacts {
+			discoveredSet[art.NativeRelativePath] = struct{}{}
+		}
+		activeTmp := make(map[string]struct{})
+		now := s.now().UTC()
+		for path, entry := range st.Artifacts {
+			if entry == nil {
+				delete(st.Artifacts, path)
+				stateDirty = true
+				continue
+			}
+			if entry.SnapshotInProgress == nil {
+				continue
+			}
+			_, present := discoveredSet[path]
+			if !present && !isRefusedPath(path, disc.Refused) {
+				_ = removeTmpFileNoFollow(resolvedHome, entry.SnapshotInProgress.TempName)
+				entry.SnapshotInProgress = nil
+				entry.SnapshotAttemptedAt = nil
+				entry.Pending = nil
+				startGenerationLocked(entry, 0, "", 0, GenReasonSnapshotAbandoned, true)
+				res.GenerationBumps++
+				entry.UpdatedAt = &now
+				stateDirty = true
+				continue
+			}
+			if entry.SnapshotInProgress.TempName != "" {
+				activeTmp[entry.SnapshotInProgress.TempName] = struct{}{}
+			}
+		}
+		cleanupOrphanTmpFiles(resolvedHome, activeTmp)
 	}
 	if stateDirty {
-		if err := SaveState(s.cfg.HomeDir, st); err != nil {
+		if err := s.saveState(st); err != nil {
 			return res, err
 		}
 	}
@@ -1032,13 +1367,17 @@ func (s *Shipper) shipArtifactLocked(
 		}
 		st.Artifacts[art.NativeRelativePath] = entry
 		tracked = true
-		if err := SaveState(s.cfg.HomeDir, st); err != nil {
+		if err := s.saveState(st); err != nil {
 			return true, err
 		}
 	}
 
 	f, fi, err := openArtifactNoFollow(resolvedHome, art.NativeRelativePath)
 	if err != nil {
+		if s.cfg.HarvestMode && errors.Is(err, os.ErrNotExist) {
+			// Tracked artifact was removed or rotated before harvest; skip cleanly.
+			return false, nil
+		}
 		res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("open artifact: %w", err)
 		return false, nil
 	}
@@ -1085,7 +1424,7 @@ func (s *Shipper) shipArtifactLocked(
 		entry.RejectedReason = ""
 		entry.RejectedRunID = ""
 		entry.UpdatedAt = &now
-		if err := SaveState(s.cfg.HomeDir, st); err != nil {
+		if err := s.saveState(st); err != nil {
 			return true, err
 		}
 	}
@@ -1128,7 +1467,7 @@ func (s *Shipper) shipArtifactLocked(
 		entry.SkipToNextNewline = skipToNextNL
 		entry.LastError = ""
 		entry.UpdatedAt = &now
-		if err := SaveState(s.cfg.HomeDir, st); err != nil {
+		if err := s.saveState(st); err != nil {
 			return true, err
 		}
 	}
@@ -1196,7 +1535,7 @@ func (s *Shipper) shipArtifactLocked(
 		entry.RebaselineGuardLen = gl
 		entry.SkipToNextNewline = false
 		entry.UpdatedAt = &now
-		if err := SaveState(s.cfg.HomeDir, st); err != nil {
+		if err := s.saveState(st); err != nil {
 			return true, err
 		}
 	}
@@ -1222,6 +1561,183 @@ func (s *Shipper) shipArtifactLocked(
 					return true, err
 				}
 				continue
+			} else if entry.Pending.ByteEnd-entry.RawCommittedOffset > s.cfg.MaxSegmentBytes {
+				// Persisted pending range exceeds this shipper's configured
+				// MaxSegmentBytes (e.g. an in-container shipper with a 16 MiB cap
+				// crashed mid-ship and a broker harvest is replaying under
+				// BrokerProxiedUploadMaxRawBytes). Note: compare against
+				// s.cfg.MaxSegmentBytes rather than effectiveMaxSeg so a tight
+				// per-round opts.MaxBytes budget still defers with BudgetExhausted.
+				// Before discarding Pending, probe segments:prepare with the exact
+				// original pending identity so an already-committed segment (lost ACK)
+				// advances the watermark without re-uploading or bumping generation.
+				pendingLen := entry.Pending.ByteEnd - entry.RawCommittedOffset
+				prober, canProbe := s.cfg.Uploader.(Prober)
+				if !canProbe || pendingLen > DefaultMaxSegmentBytes {
+					entry.Pending = nil
+				} else {
+					buf := make([]byte, pendingLen)
+					n, rerr := f.ReadAt(buf, entry.RawCommittedOffset)
+					if rerr != nil && !errors.Is(rerr, io.EOF) {
+						res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("read pending segment: %w", rerr)
+						return false, nil
+					}
+					if int64(n) != pendingLen {
+						if err := s.bumpGenerationLocked(f, st, entry, fid, fileSize, GenReasonTruncated, "", false, res); err != nil {
+							return true, err
+						}
+						continue
+					}
+					sum := sha256.Sum256(buf)
+					if hex.EncodeToString(sum[:]) != entry.Pending.RawSHA256 {
+						if err := s.bumpGenerationLocked(f, st, entry, fid, fileSize, GenReasonGuardMismatch, "", false, res); err != nil {
+							return true, err
+						}
+						continue
+					}
+					originHubID := entry.OriginHubID
+					if originHubID == "" {
+						originHubID = st.OriginHubID
+					}
+					pendingSeg, berr := BuildSegment(SegmentMeta{
+						Harness:            s.spec.Name,
+						NativeRelativePath: art.NativeRelativePath,
+						ArtifactKind:       art.Kind,
+						Generation:         entry.Generation,
+						ByteStart:          entry.RawCommittedOffset,
+						IncompleteTail:     entry.Pending.IncompleteTail,
+						SessionID:          art.SessionID,
+						OriginHubID:        originHubID,
+					}, buf)
+					if berr != nil {
+						res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("build pending segment: %w", berr)
+						return false, nil
+					}
+					probeRes, probeErr := prober.Probe(ctx, pendingSeg)
+					commitPending := func() (bool, error) {
+						nextGuardHash, nextGuardLen, gerr := computePostCommitGuard(f, entry.RawCommittedOffset, buf)
+						if gerr != nil {
+							res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("compute post-commit guard: %w", gerr)
+							return false, nil
+						}
+						now := s.now().UTC()
+						if cerr := commitSegmentLocked(entry, pendingSeg.ByteStart, entry.Pending.ByteEnd, nextGuardHash, nextGuardLen, now); cerr != nil {
+							return true, cerr
+						}
+						s.recordRunBytesShipped(st, pendingSeg.RawSize)
+						if serr := s.saveState(st); serr != nil {
+							return true, serr
+						}
+						res.SegmentsShipped++
+						res.BytesShipped += pendingSeg.RawSize
+						*remainingBudget -= pendingSeg.RawSize
+						return false, nil
+					}
+					switch {
+					case probeRes.Outcome == OutcomeCommitted && probeErr == nil && probeRes.PrepareState == "committed":
+						stop, fatal := commitPending()
+						if fatal != nil || stop || res.ArtifactErrors[art.NativeRelativePath] != nil {
+							return stop, fatal
+						}
+						continue
+					case probeRes.Outcome == OutcomeCommitted && probeErr == nil:
+						// Hub answered upload_required. If the in-container shipper already
+						// uploaded the object before crashing, committing the existing
+						// pending segment_id advances the watermark without a 409 generation
+						// bump; only on 422 (object missing) discard Pending and re-plan.
+						if committer, canCommit := s.cfg.Uploader.(Committer); canCommit && probeRes.SegmentID != "" {
+							commitRes, commitErr := committer.Commit(ctx, probeRes.SegmentID)
+							switch {
+							case commitRes.Outcome == OutcomeCommitted && commitErr == nil:
+								stop, fatal := commitPending()
+								if fatal != nil || stop || res.ArtifactErrors[art.NativeRelativePath] != nil {
+									return stop, fatal
+								}
+								continue
+							case commitRes.HTTPStatus == http.StatusUnprocessableEntity:
+								// Object missing in storage: discard oversized Pending and re-plan.
+								entry.Pending = nil
+							case commitRes.Outcome == OutcomeConflict:
+								msg := commitRes.Message
+								if msg == "" && commitErr != nil {
+									msg = commitErr.Error()
+								}
+								if msg == "" {
+									msg = GenReasonConflict
+								}
+								if berr := s.bumpGenerationLocked(f, st, entry, fid, fileSize, GenReasonConflict, msg, true, res); berr != nil {
+									return true, berr
+								}
+								res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w: %s", ErrUploader, ErrSegmentConflict, msg)
+								return false, nil
+							default:
+								// Transient commit error (5xx / network): keep Pending intact for retry.
+								if commitErr != nil {
+									res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w", ErrUploader, commitErr)
+								}
+								return false, nil
+							}
+						} else {
+							entry.Pending = nil
+						}
+					case probeRes.Outcome == OutcomeRejected:
+						// Hub rejected the oversized prepare; discard Pending and re-plan under MaxSegmentBytes.
+						entry.Pending = nil
+					case probeRes.Outcome == OutcomeCaptureUnavailable:
+						res.CaptureUnavailable = true
+						return true, nil
+					case probeRes.Outcome == OutcomePolicyRefused:
+						msg := probeRes.Message
+						if msg == "" && probeErr != nil {
+							msg = probeErr.Error()
+						}
+						if msg == "" {
+							msg = "capture_policy_refused"
+						}
+						res.PolicyRefused = true
+						res.PolicyRefusedReason = msg
+						return true, nil
+					case probeRes.Outcome == OutcomeRunCapExceeded:
+						msg := probeRes.Message
+						if msg == "" && probeErr != nil {
+							msg = probeErr.Error()
+						}
+						if msg == "" {
+							msg = "run_cap_exceeded"
+						}
+						now := s.now().UTC()
+						st.Truncated = true
+						st.TruncatedRunID = s.cfg.RunID
+						st.TruncatedReason = msg
+						entry.Truncated = true
+						entry.TruncatedRunID = s.cfg.RunID
+						entry.UpdatedAt = &now
+						if serr := s.saveState(st); serr != nil {
+							return true, serr
+						}
+						res.Truncated = true
+						return true, nil
+					case probeRes.Outcome == OutcomeConflict:
+						msg := probeRes.Message
+						if msg == "" && probeErr != nil {
+							msg = probeErr.Error()
+						}
+						if msg == "" {
+							msg = GenReasonConflict
+						}
+						if berr := s.bumpGenerationLocked(f, st, entry, fid, fileSize, GenReasonConflict, msg, true, res); berr != nil {
+							return true, berr
+						}
+						res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w: %s", ErrUploader, ErrSegmentConflict, msg)
+						return false, nil
+					default:
+						// Transient probe failure (5xx / network): keep Pending intact for retry.
+						if probeErr != nil {
+							res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w", ErrUploader, probeErr)
+						}
+						return false, nil
+					}
+				}
 			} else {
 				pendingLen := entry.Pending.ByteEnd - entry.RawCommittedOffset
 				if pendingLen > *remainingBudget {
@@ -1377,7 +1893,7 @@ func (s *Shipper) shipArtifactLocked(
 				IncompleteTail: seg.IncompleteTail,
 			}
 			entry.UpdatedAt = &now
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
 		}
@@ -1396,10 +1912,10 @@ func (s *Shipper) shipArtifactLocked(
 				entry.ConsecutiveFailures++
 				entry.LastError = shipErr.Error()
 				entry.UpdatedAt = &now
-				if err := SaveState(s.cfg.HomeDir, st); err != nil {
+				if err := s.saveState(st); err != nil {
 					return true, err
 				}
-				res.ArtifactErrors[art.NativeRelativePath] = shipErr
+				res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w", ErrUploader, shipErr)
 				if *remainingBudget <= 0 {
 					res.BudgetExhausted = true
 				}
@@ -1408,7 +1924,8 @@ func (s *Shipper) shipArtifactLocked(
 			if err := commitSegmentLocked(entry, seg.ByteStart, byteEnd, nextGuardHash, nextGuardLen, now); err != nil {
 				return true, err
 			}
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			s.recordRunBytesShipped(st, seg.RawSize)
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
 			res.SegmentsShipped++
@@ -1425,7 +1942,11 @@ func (s *Shipper) shipArtifactLocked(
 			if err := s.bumpGenerationLocked(f, st, entry, fid, fileSize, GenReasonConflict, msg, true, res); err != nil {
 				return true, err
 			}
-			res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("segment conflict: %s", msg)
+			if shipErr != nil {
+				res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w: %w", ErrUploader, ErrSegmentConflict, shipErr)
+			} else {
+				res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w: %s", ErrUploader, ErrSegmentConflict, msg)
+			}
 			if *remainingBudget <= 0 {
 				res.BudgetExhausted = true
 			}
@@ -1446,10 +1967,14 @@ func (s *Shipper) shipArtifactLocked(
 			entry.ConsecutiveFailures++
 			entry.LastError = msg
 			entry.UpdatedAt = &now
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
-			res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("segment rejected: %s", msg)
+			if shipErr != nil {
+				res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: segment rejected: %w", ErrUploader, shipErr)
+			} else {
+				res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: segment rejected: %s", ErrUploader, msg)
+			}
 			return false, nil
 
 		case OutcomeCaptureUnavailable:
@@ -1457,7 +1982,7 @@ func (s *Shipper) shipArtifactLocked(
 			// refusal (and apply backoff) even if persisting state fails.
 			res.CaptureUnavailable = true
 			st.RefusedPendingRebaseline = true
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
 			return true, nil
@@ -1473,7 +1998,7 @@ func (s *Shipper) shipArtifactLocked(
 			res.PolicyRefused = true
 			res.PolicyRefusedReason = msg
 			st.RefusedPendingRebaseline = true
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
 			return true, nil
@@ -1492,7 +2017,7 @@ func (s *Shipper) shipArtifactLocked(
 			entry.Truncated = true
 			entry.TruncatedRunID = s.cfg.RunID
 			entry.UpdatedAt = &now
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
 			res.Truncated = true
@@ -1512,10 +2037,10 @@ func (s *Shipper) shipArtifactLocked(
 			entry.ConsecutiveFailures++
 			entry.LastError = errObj.Error()
 			entry.UpdatedAt = &now
-			if err := SaveState(s.cfg.HomeDir, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return true, err
 			}
-			res.ArtifactErrors[art.NativeRelativePath] = errObj
+			res.ArtifactErrors[art.NativeRelativePath] = fmt.Errorf("%w: %w", ErrUploader, errObj)
 			if *remainingBudget <= 0 {
 				res.BudgetExhausted = true
 			}
@@ -1608,7 +2133,7 @@ func (s *Shipper) bumpGenerationLocked(
 		entry.LastError = errMsg
 	}
 	entry.UpdatedAt = &now
-	if err := SaveState(s.cfg.HomeDir, st); err != nil {
+	if err := s.saveState(st); err != nil {
 		return err
 	}
 	res.GenerationBumps++

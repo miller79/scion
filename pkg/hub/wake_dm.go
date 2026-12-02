@@ -64,6 +64,11 @@ const (
 type WakeResult struct {
 	// Outcome is the wake result state.
 	Outcome WakeOutcome
+	// StillInitializing is true when waitForAgentReady timed out with
+	// errStillInitializing (the agent is running/initializing, not yet ready
+	// to accept input). Callers hold the message with hold_kind=ready instead
+	// of dispatching into broker memory (ptone/scion#10319).
+	StillInitializing bool
 }
 
 // wakeReadyTimeout bounds a wake's wait for the resumed agent's first
@@ -248,18 +253,19 @@ func (s *Server) wakeAgentForDMAuthorized(ctx context.Context, agent *store.Agen
 		// (SyncDispatchBound) and, when the caller has a deadline, by that
 		// deadline too (KeepCallerDeadline; the earlier wins). The caller's
 		// deadline also shortens the readiness wait below. This path is
-		// shared by the user and agent direct messages and the live and
-		// scheduled chat wakes; only the chat wakes carry a deadline today
-		// (their resume budget).
+		// shared by the user and agent direct messages (whose callers pass a
+		// detached context bounded by dmWakeWriteBudget, or a tighter caller
+		// deadline, ptone/scion#9757) and the live and scheduled chat wakes
+		// (whose callers carry their resume budget deadline).
 		//
 		// A wake request that already ended (cancelled, or its time budget
 		// ran out) during the admission checks or the start gate gets no
-		// resume. On the direct-message and scheduled-chat paths the
-		// message is persisted on the caller's context after the wake, so
-		// nobody would receive it; the live chat wake persists on a
-		// detached context (DetachWake) but answers the sender with an
-		// error once its wake budget is spent. Either way the resume would
-		// serve nobody. Nothing is claimed, dispatched or written.
+		// resume. Direct-message callers also pre-check ctx.Err() before
+		// detaching from client cancellation, and scheduled-chat wakes
+		// persist on the caller's context after the wake; the live chat wake
+		// persists on a detached context (DetachWake) but answers the sender
+		// with an error once its wake budget is spent. Either way the resume
+		// would serve nobody. Nothing is claimed, dispatched or written.
 		if err := ctx.Err(); err != nil {
 			s.messageLog.Info("wake: skipped, the wake request ended or its time budget ran out before the resume",
 				"agent_id", agent.ID, "error", err)
@@ -268,6 +274,7 @@ func (s *Server) wakeAgentForDMAuthorized(ctx context.Context, agent *store.Agen
 		launchCtx, cancelLaunch := detachLaunchKeepDeadline(ctx)
 		defer cancelLaunch()
 		callerDeadline, hasCallerDeadline := launchCtx.Deadline()
+		var stillInitializing bool
 		err := s.startAgentCore(launchCtx, agent, StartOpts{Kind: store.StartClaimWake, Resume: true, KeepCallerDeadline: true, SyncDispatchBound: true, AfterStart: func(ctx context.Context, st startedState) error {
 			// deleteWon reports whether a delete won after the resume
 			// landed (the dispatch has already removed the landed run,
@@ -339,7 +346,10 @@ func (s *Server) wakeAgentForDMAuthorized(ctx context.Context, agent *store.Agen
 				}
 			}
 			readyActivity, readyErr = s.waitForAgentReady(ctx, agent.ID, wait)
-			if readyErr != nil {
+			if errors.Is(readyErr, errStillInitializing) {
+				stillInitializing = true
+				readyErr = nil
+			} else if readyErr != nil {
 				// A delete that wins during the wait usually ends it with
 				// an unexpected phase (its claim writes stopping) or a
 				// gone row. That is the delete's answer, not a runtime
@@ -376,6 +386,9 @@ func (s *Server) wakeAgentForDMAuthorized(ctx context.Context, agent *store.Agen
 			return nil
 		}})
 		if err != nil {
+			if dmErr := tokenBudgetAdmissionDMError(err); dmErr != nil {
+				return nil, dmErr
+			}
 			if dmErr := brokerPolicyDMError(launchCtx, err); dmErr != nil {
 				return nil, dmErr
 			}
@@ -526,7 +539,7 @@ func (s *Server) wakeAgentForDMAuthorized(ctx context.Context, agent *store.Agen
 		// launch context: a sender that left must not suppress it.
 		s.publishAgentStatusFresh(launchCtx, agent)
 
-		return &WakeResult{Outcome: WakeResumed}, nil
+		return &WakeResult{Outcome: WakeResumed, StillInitializing: stillInitializing}, nil
 
 	case state.PhaseRunning:
 		// Already running — no-op. Do not restart.

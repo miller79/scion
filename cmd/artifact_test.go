@@ -193,10 +193,10 @@ func TestAgentModeArtifactVerbs(t *testing.T) {
 	root.AddCommand(cloneCommandShape(real))
 	applyModeRestrictions(root, resolveMode())
 	names := collectCommandNames(root)
-	// list, view, comments and review-requests are agent-allowed read-only
+	// list, view, comments, request-review and review-requests are agent-allowed
 	// verbs (ptone/scion#4572, ptone/scion#4579, ptone/scion#7115,
-	// ptone/scion#9307); share, grants and delete are not.
-	assert.Equal(t, []string{"artifact", "artifact.comments", "artifact.get", "artifact.list", "artifact.publish", "artifact.review-requests", "artifact.versions", "artifact.view"}, names)
+	// ptone/scion#9307, ptone/scion#5548); share, grants and delete are not.
+	assert.Equal(t, []string{"artifact", "artifact.comments", "artifact.get", "artifact.list", "artifact.publish", "artifact.request-review", "artifact.review-requests", "artifact.versions", "artifact.view"}, names)
 	assert.False(t, strings.Contains(strings.Join(names, ","), "share"))
 	assert.False(t, strings.Contains(strings.Join(names, ","), "grants"))
 }
@@ -253,6 +253,30 @@ func TestArtifactErrorHints(t *testing.T) {
 	assert.ErrorContains(t, err, "scion reset-auth")
 	assert.NotContains(t, err.Error(), "Recreate the agent", "recreating from the same parent gives the same scopes")
 	assert.NotContains(t, err.Error(), "may not publish artifacts in this project", "missing_scope has its own hint")
+
+	// Route-level 404 from the hub's artifactsGuard (hub.artifacts experiment off
+	// or artifacts settings disabled) answers "route not found", distinct from a
+	// missing-artifact 404 ("not found"). Both read and publish must lead with
+	// the experiment/disabled hint rather than listing missing-artifact causes
+	// or scopes first (ptone/scion#4902).
+	routeOff := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"route not found"}}`)
+	}))
+	t.Cleanup(routeOff.Close)
+	cOff, err := hubclient.New(routeOff.URL)
+	require.NoError(t, err)
+
+	err = getArtifact(context.Background(), cOff.Artifacts(), &stdout, &stderr, testArtifactID, "", false)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "\nThe hub.artifacts experiment is off or artifacts are disabled")
+	assert.NotContains(t, err.Error(), "project:artifact:read", "route-level 404 must not send readers chasing scopes")
+	assert.NotContains(t, err.Error(), "does not exist", "route-level 404 must not claim the artifact is missing")
+
+	err = publishArtifact(context.Background(), cOff.Artifacts(), &stdout, &stdout, "", file, "", "")
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "\nThe hub.artifacts experiment is off or artifacts are disabled")
 }
 
 // TestMissingScopeHint: the missing_scope hint names every scope the hub

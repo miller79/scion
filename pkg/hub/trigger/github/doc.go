@@ -25,13 +25,25 @@
 //   - pull_request (opened, synchronize, reopened, closed, ready_for_review,
 //     converted_to_draft, edited, labeled, unlabeled, assigned, unassigned,
 //     review_requested, review_request_removed, plus any unlisted action with
-//     common and pull-request object attributes)
+//     common and pull-request object attributes; non-printable Unicode runes
+//     and backslashes in attrs["base_ref"] and attrs["head_ref"] are escaped
+//     injectively as \u{xxxx} / \\ with protected attrs["base_ref_escaped"]
+//     and attrs["head_ref_escaped"] = "true" on all PR-carrying families and
+//     during PR comment enrichment; escaping can grow head_ref/base_ref, and
+//     refs whose escaped form causes protected attributes to exceed the 8 KiB
+//     ceiling fail with ErrAttributesCeilingExceeded and skip with
+//     attributes_ceiling)
 //   - issues (opened, edited, closed, reopened, labeled, unlabeled, assigned,
 //     unassigned, plus any unlisted action)
 //   - issue_comment (created, edited, deleted, plus any unlisted action)
 //   - pull_request_review (submitted, edited, dismissed, plus any unlisted action)
 //   - pull_request_review_comment (created, edited, deleted, plus any unlisted action)
-//   - push (no action; produces github.push with subject github:<owner>/<repo>@<ref>)
+//   - push (no action; produces github.push with subject
+//     github:<owner>/<repo>@<ref>, or a hashed printable subject when the ref
+//     exceeds MaxSubjectBytes or contains non-printable Unicode runes;
+//     non-printable Unicode runes and backslashes in attrs["ref"] are escaped
+//     injectively as \u{xxxx} / \\ with protected attrs["ref_escaped"] = "true",
+//     never collapsed, while whitespace and ASCII controls are rejected)
 //
 // Event families outside this table (including ping, installation,
 // installation_repositories, and check_run) return Result{Handled: false} with
@@ -62,15 +74,19 @@
 // # Replay Freshness and Deferred PR Comment Enrichment
 //
 // When Options.ReceivedAt is non-zero and more than StaleThreshold (24h) after
-// the object's OccurredAt timestamp, Normalize sets attributes["stale"] = "true"
-// so the dispatcher can refuse agent-creating or GitHub-commenting actions on
-// replayed old deliveries (§4.4).
+// the object's OccurredAt timestamp, or when the payload carries no occurred_at
+// timestamp at all (fail closed, even when Result.OccurredAt falls back to
+// Options.ReceivedAt), Normalize sets attributes["stale"] = "true" so the
+// dispatcher can refuse agent-creating or GitHub-commenting actions on replayed
+// or unverified-freshness deliveries (§4.4). Passive message triggers still
+// receive stale deliveries.
 //
 // issue_comment deliveries on pull requests carry issue.pull_request (setting
 // is_pull_request = "true" and pull_request_url) without head/base branch facts.
 // Drainer-side enrichment (§5.5, wired in G2 after G1 lands) later populates:
 // base_ref, base_sha, head_ref, head_sha, head_repo, is_fork, draft, merged,
-// state, enriched ("true" or "failed"), lists["labels"],
+// state, enriched ("true" or "failed"), conditional base_ref_escaped and
+// head_ref_escaped ("true" when escaped), lists["labels"],
 // lists["requested_reviewers"], and lists["enriched"]. Normalize leaves those
 // PR-only keys unset on issue_comment events.
 package github

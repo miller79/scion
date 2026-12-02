@@ -167,6 +167,14 @@ type UsageIngestRequest struct {
 	// re-emits canonical OTel counters for batches with this flag set so older
 	// sciontool versions or pre-switch residual batches are never double-counted.
 	DirectOTelSuppressed bool `json:"direct_otel_suppressed,omitempty"`
+
+	// RelocatedUndelivered is the persisted count of pre-move usage events
+	// currently parked in the agent outbox for other hubs (never sent here).
+	RelocatedUndelivered int64 `json:"relocated_undelivered,omitempty"`
+
+	// RelocatedHubCount is the number of distinct prior hubs that currently
+	// have parked undelivered events in the agent outbox.
+	RelocatedHubCount int64 `json:"relocated_hub_count,omitempty"`
 }
 
 // UsageIngestRejection describes a single event rejected during ingest
@@ -187,6 +195,20 @@ type UsageEnforcement struct {
 	Message string `json:"message,omitempty"`
 }
 
+// UsageBudgetNotice carries the highest-severity active warn/exhausted
+// raw-token budget state applicable to the ingesting agent (Tokenomics P3.2 B1).
+// Omitted when all applicable budgets are ok/overridden or when
+// tokenomics.token_budgets is disabled.
+type UsageBudgetNotice struct {
+	State       string `json:"state"`
+	Limit       string `json:"limit"`
+	ScopeKind   string `json:"scopeKind"`
+	Consumed    int64  `json:"consumed"`
+	Max         int64  `json:"max"`
+	WindowEnd   string `json:"windowEnd"`
+	TokenAction string `json:"tokenAction"`
+}
+
 // UsageIngestResponse is returned by POST /api/v1/agents/{id}/usage/events
 // and POST /api/v1/brokers/{bid}/agents/{id}/usage/events.
 type UsageIngestResponse struct {
@@ -200,6 +222,9 @@ type UsageIngestResponse struct {
 	// older Hubs or replicas without an active sink, instructing sciontool to
 	// un-suppress direct container export.
 	SuppressDirectOTel bool `json:"suppress_direct_otel,omitempty"`
+	// BudgetNotice carries an additive warn/exhausted token budget notice for
+	// the running agent when tokenomics.token_budgets is enabled.
+	BudgetNotice *UsageBudgetNotice `json:"budget_notice,omitempty"`
 }
 
 // UsageCapabilitiesResponse is returned by

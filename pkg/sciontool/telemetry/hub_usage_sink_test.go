@@ -885,25 +885,83 @@ func TestPipeline_HubOnlyRevocation404DetachesNativeProducer(t *testing.T) {
 	}
 }
 
+// testHubUsageIngestLedger models Hub (hub_id, event_id) deduplication
+// (matching UsageLedgerStore.IngestUsageBatch's ON CONFLICT (hub_id, event_id)
+// DO NOTHING contract) while recording raw wire deliveries and signaling when
+// the shutdown final_state="final" drain completes.
+type testHubUsageIngestLedger struct {
+	mu            sync.Mutex
+	requests      []telemetrycontract.UsageIngestRequest
+	wireEvents    []telemetrycontract.UsageEvent
+	dedupedByID   map[string]telemetrycontract.UsageEvent
+	dedupedOrder  []string
+	duplicates    int
+	sawFinal      bool
+	finalOnce     sync.Once
+	finalReceived chan struct{}
+}
+
+func newTestHubUsageIngestLedger() *testHubUsageIngestLedger {
+	return &testHubUsageIngestLedger{
+		dedupedByID:   make(map[string]telemetrycontract.UsageEvent),
+		finalReceived: make(chan struct{}),
+	}
+}
+
+func (l *testHubUsageIngestLedger) ingest(req telemetrycontract.UsageIngestRequest) (accepted, duplicates int) {
+	l.mu.Lock()
+	l.requests = append(l.requests, req)
+	for _, ev := range req.Events {
+		l.wireEvents = append(l.wireEvents, ev)
+		if _, exists := l.dedupedByID[ev.EventID]; exists {
+			duplicates++
+			l.duplicates++
+			continue
+		}
+		l.dedupedByID[ev.EventID] = ev
+		l.dedupedOrder = append(l.dedupedOrder, ev.EventID)
+		accepted++
+	}
+	isFinal := req.FinalState == telemetrycontract.MeterFinalStateFinal
+	if isFinal {
+		l.sawFinal = true
+	}
+	l.mu.Unlock()
+	if isFinal {
+		l.finalOnce.Do(func() { close(l.finalReceived) })
+	}
+	return accepted, duplicates
+}
+
+func (l *testHubUsageIngestLedger) snapshot() (wire []telemetrycontract.UsageEvent, deduped []telemetrycontract.UsageEvent, duplicates int, sawFinal bool, reqs []telemetrycontract.UsageIngestRequest) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	wire = append([]telemetrycontract.UsageEvent(nil), l.wireEvents...)
+	deduped = make([]telemetrycontract.UsageEvent, 0, len(l.dedupedOrder))
+	for _, id := range l.dedupedOrder {
+		deduped = append(deduped, l.dedupedByID[id])
+	}
+	reqs = append([]telemetrycontract.UsageIngestRequest(nil), l.requests...)
+	return wire, deduped, l.duplicates, l.sawFinal, reqs
+}
+
 func TestPipeline_HubSinkEnablesOutboxWithoutGCPExporter(t *testing.T) {
 	t.Setenv("SCION_AGENT_ID", "agent-1")
 	t.Setenv("SCION_HARNESS", "claude")
 	t.Setenv("SCION_USAGE_SOURCE", "native")
 
-	var mu sync.Mutex
-	var gotRequests []telemetrycontract.UsageIngestRequest
+	ledger := newTestHubUsageIngestLedger()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req telemetrycontract.UsageIngestRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		mu.Lock()
-		gotRequests = append(gotRequests, req)
-		mu.Unlock()
+		accepted, duplicates := ledger.ingest(req)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(telemetrycontract.UsageIngestResponse{
-			Accepted: len(req.Events),
+			Accepted:   accepted,
+			Duplicates: duplicates,
 		})
 	}))
 	defer srv.Close()
@@ -929,6 +987,7 @@ func TestPipeline_HubSinkEnablesOutboxWithoutGCPExporter(t *testing.T) {
 	if err := p.Start(ctx); err != nil {
 		t.Fatalf("Pipeline.Start: %v", err)
 	}
+	hubOutbox := p.analytics.drainer.HubOutbox()
 	if _, ok, reason := p.AnalyticsDiagnostics(); !ok || reason != "" {
 		t.Fatalf("AnalyticsDiagnostics() = ok:%v reason:%q, want ok:true reason:\"\" without GCP exporter", ok, reason)
 	}
@@ -972,21 +1031,150 @@ func TestPipeline_HubSinkEnablesOutboxWithoutGCPExporter(t *testing.T) {
 		t.Fatalf("Pipeline.Stop: %v", err)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	totalEvents := 0
-	sawFinal := false
-	for _, r := range gotRequests {
-		totalEvents += len(r.Events)
-		if r.FinalState == telemetrycontract.MeterFinalStateFinal {
-			sawFinal = true
+	// Wait for the shutdown drain-complete signal and ensure all HTTP handlers
+	// (including any canceled in-flight periodic POST) have finished before
+	// inspecting the ledger.
+	select {
+	case <-ledger.finalReceived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for shutdown final_state=final drain signal")
+	}
+	srv.Close()
+
+	wireEvents, dedupedEvents, _, sawFinal, gotRequests := ledger.snapshot()
+	if len(wireEvents) < 1 {
+		t.Fatalf("wireEvents drained to Hub = %d, want >= 1", len(wireEvents))
+	}
+	for i, ev := range wireEvents {
+		if ev.EventID == "" {
+			t.Errorf("wireEvents[%d].EventID is empty; idempotent shutdown replay requires a non-empty event_id", i)
 		}
 	}
-	if totalEvents != 1 {
-		t.Errorf("totalEvents drained to Hub = %d, want 1", totalEvents)
+	if len(dedupedEvents) != 1 {
+		t.Fatalf("unique events drained to Hub = %d (from %d wire deliveries), want 1", len(dedupedEvents), len(wireEvents))
+	}
+	if dedupedEvents[0].SourceEventID != "cmp1:nogcp-1" || dedupedEvents[0].Input == nil || *dedupedEvents[0].Input != 100 {
+		t.Errorf("unexpected deduped event: source_event_id=%q input=%v", dedupedEvents[0].SourceEventID, dedupedEvents[0].Input)
 	}
 	if !sawFinal {
 		t.Errorf("expected shutdown final_state=%q in requests: %+v", telemetrycontract.MeterFinalStateFinal, gotRequests)
+	}
+	if hubOutbox.Stats().PendingBytes != 0 {
+		t.Errorf("Hub outbox PendingBytes after shutdown drain = %d, want 0", hubOutbox.Stats().PendingBytes)
+	}
+}
+
+func TestPipeline_HubSinkWithoutGCPExporter_DeduplicatesShutdownReplay(t *testing.T) {
+	t.Setenv("SCION_AGENT_ID", "agent-1")
+	t.Setenv("SCION_HARNESS", "claude")
+	t.Setenv("SCION_USAGE_SOURCE", "native")
+
+	ledger := newTestHubUsageIngestLedger()
+	firstEventArrived := make(chan struct{})
+	var firstOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req telemetrycontract.UsageIngestRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		accepted, duplicates := ledger.ingest(req)
+		if len(req.Events) > 0 {
+			firstOnce.Do(func() {
+				close(firstEventArrived)
+				// Hold the initial periodic POST until Pipeline.Stop cancels
+				// the client request context, deterministically reproducing the
+				// at-least-once shutdown replay with the same immutable event_id.
+				<-r.Context().Done()
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(telemetrycontract.UsageIngestResponse{
+			Accepted:   accepted,
+			Duplicates: duplicates,
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		Enabled:      true,
+		CloudEnabled: false,
+		GRPCPort:     0,
+		HTTPPort:     0,
+	}
+	p := NewWithConfig(cfg)
+	agentHome := t.TempDir()
+	p.SetAnalyticsOutbox(agentHome, 0, 0)
+	p.SetHubUsageSink(HubUsageSinkConfig{
+		Post:              httptestPostFunc(srv.URL, "agent-1", "tok-1"),
+		RunID:             "run-nogcp-replay",
+		HubID:             "hub-1",
+		DrainInterval:     20 * time.Millisecond,
+		HeartbeatInterval: time.Hour,
+	})
+
+	ctx := context.Background()
+	if err := p.Start(ctx); err != nil {
+		t.Fatalf("Pipeline.Start: %v", err)
+	}
+	hubOutbox := p.analytics.drainer.HubOutbox()
+
+	if _, err := p.analytics.native.Record(UsageObservation{
+		SourceKind:      "claude.api_request",
+		Identity:        telemetrycontract.SourceIdentityComposite,
+		SourceEventID:   "cmp1:nogcp-replay-1",
+		Status:          telemetrycontract.StatusSuccess,
+		Calls:           1,
+		Input:           int64Ptr(100),
+		InputDerivation: telemetrycontract.InputDerivationReported,
+		TokenStatus:     telemetrycontract.TokenStatusPartial,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	select {
+	case <-firstEventArrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial periodic usage event POST")
+	}
+
+	stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := p.Stop(stopCtx); err != nil {
+		t.Fatalf("Pipeline.Stop: %v", err)
+	}
+
+	select {
+	case <-ledger.finalReceived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for shutdown final_state=final drain signal")
+	}
+	srv.Close()
+
+	wireEvents, dedupedEvents, duplicates, sawFinal, gotRequests := ledger.snapshot()
+	if len(wireEvents) != 2 {
+		t.Fatalf("wireEvents drained to Hub = %d, want 2 (canceled in-flight POST + final flush replay)", len(wireEvents))
+	}
+	if wireEvents[0].EventID == "" {
+		t.Fatal("first wire delivery had empty EventID")
+	}
+	if wireEvents[0].EventID != wireEvents[1].EventID {
+		t.Fatalf("replay EventID = %q, want %q (must reuse immutable event_id for Hub deduplication)", wireEvents[1].EventID, wireEvents[0].EventID)
+	}
+	if duplicates != 1 {
+		t.Errorf("duplicates = %d, want 1", duplicates)
+	}
+	if len(dedupedEvents) != 1 {
+		t.Fatalf("unique events drained to Hub = %d, want 1", len(dedupedEvents))
+	}
+	if dedupedEvents[0].SourceEventID != "cmp1:nogcp-replay-1" || dedupedEvents[0].Input == nil || *dedupedEvents[0].Input != 100 {
+		t.Errorf("unexpected deduped event: source_event_id=%q input=%v", dedupedEvents[0].SourceEventID, dedupedEvents[0].Input)
+	}
+	if !sawFinal {
+		t.Errorf("expected shutdown final_state=%q in requests: %+v", telemetrycontract.MeterFinalStateFinal, gotRequests)
+	}
+	if hubOutbox.Stats().PendingBytes != 0 {
+		t.Errorf("Hub outbox PendingBytes after shutdown drain = %d, want 0", hubOutbox.Stats().PendingBytes)
 	}
 }
 
@@ -1779,10 +1967,19 @@ func TestDualAnalyticsDrainer_HubRejectionsNeverStarveGCPOrPolluteCounters(t *te
 				RunID: "run-reject",
 			})
 			d := NewDualAnalyticsDrainer(gcpOutbox, gcp.send, sink, trustedHub("hub-1"))
+			clock := time.Date(2026, 11, 25, 20, 0, 0, 0, time.UTC)
+			d.now = func() time.Time { return clock }
 
 			for i := 1; i <= 200; i++ {
 				if out, err := dual.Record(makeObs(i)); err != nil || out != AppendWritten {
 					t.Fatalf("Record(%d) = (%v, %v), want (AppendWritten, nil)", i, out, err)
+				}
+				// Whole-batch 400/422 responses also fail the initial empty
+				// heartbeat and set hubRetryAfter; advance the synthetic clock
+				// past any Hub backoff so each tick drains hubOutbox instead of
+				// racing wall-clock time against analyticsBackoffMin.
+				if bo := d.HubBackoff(); bo > 0 {
+					clock = clock.Add(bo + time.Second)
 				}
 				d.RunOnce(context.Background())
 			}
@@ -1826,6 +2023,9 @@ func TestDualAnalyticsDrainer_HubRejectionsNeverStarveGCPOrPolluteCounters(t *te
 			}
 			if hubStats.Overflow == 0 || hubStats.PersistedOverflow == 0 {
 				t.Errorf("hub Overflow = %d (persisted %d), want > 0 once Hub dead_letter.jsonl hits 16 KiB cap", hubStats.Overflow, hubStats.PersistedOverflow)
+			}
+			if hubStats.PendingBytes != 0 {
+				t.Errorf("hub PendingBytes = %d, want 0", hubStats.PendingBytes)
 			}
 			if hubStats.DeadLetters+hubStats.Overflow != 200 {
 				t.Errorf("hub DeadLetters(%d) + Overflow(%d) = %d, want 200", hubStats.DeadLetters, hubStats.Overflow, hubStats.DeadLetters+hubStats.Overflow)
@@ -2887,4 +3087,59 @@ func TestDrainQuarantineOrder_RenamesBeforeCursor(t *testing.T) {
 			return err
 		})
 	})
+}
+
+func TestHubUsageSink_BudgetNoticeDeduped(t *testing.T) {
+	o, err := OpenAnalyticsOutbox(filepath.Join(t.TempDir(), "outbox"))
+	if err != nil {
+		t.Fatalf("OpenAnalyticsOutbox: %v", err)
+	}
+	notice := &telemetrycontract.UsageBudgetNotice{
+		State:       "warn",
+		Limit:       "llm_tokens_per_project_day",
+		ScopeKind:   "project",
+		Consumed:    600,
+		Max:         1000,
+		WindowEnd:   "2026-11-28T00:00:00Z",
+		TokenAction: "pause_new",
+	}
+	sink := NewHubUsageSink(o, HubUsageSinkConfig{
+		RunID: "run-bn-1",
+		Post: func(context.Context, telemetrycontract.UsageIngestRequest) (*telemetrycontract.UsageIngestResponse, error) {
+			return &telemetrycontract.UsageIngestResponse{
+				Accepted:     0,
+				BudgetNotice: notice,
+			}, nil
+		},
+	})
+	if err := sink.SendHeartbeat(context.Background(), ""); err != nil {
+		t.Fatalf("SendHeartbeat(1): %v", err)
+	}
+	first := sink.lastBudgetNotice.Load()
+	if first == nil || *first == "" {
+		t.Fatalf("expected lastBudgetNotice to be recorded after first notice")
+	}
+	// Repeating the exact same notice keeps the same dedupe key.
+	if err := sink.SendHeartbeat(context.Background(), ""); err != nil {
+		t.Fatalf("SendHeartbeat(2): %v", err)
+	}
+	if got := sink.lastBudgetNotice.Load(); got != first {
+		t.Fatalf("expected identical notice to reuse dedupe key pointer")
+	}
+	// Escalating to exhausted updates the dedupe key.
+	notice = &telemetrycontract.UsageBudgetNotice{
+		State:       "exhausted",
+		Limit:       "llm_tokens_per_project_day",
+		ScopeKind:   "project",
+		Consumed:    1100,
+		Max:         1000,
+		WindowEnd:   "2026-11-28T00:00:00Z",
+		TokenAction: "pause_new",
+	}
+	if err := sink.SendHeartbeat(context.Background(), ""); err != nil {
+		t.Fatalf("SendHeartbeat(3): %v", err)
+	}
+	if got := sink.lastBudgetNotice.Load(); got == nil || *got == *first {
+		t.Fatalf("expected escalated notice to update dedupe key")
+	}
 }

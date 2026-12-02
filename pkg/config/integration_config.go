@@ -56,6 +56,10 @@ const (
 	// GitHub App
 	SecretGitHubAppPrivateKey    = "GITHUB_APP_PRIVATE_KEY"
 	SecretGitHubAppWebhookSecret = "GITHUB_APP_WEBHOOK_SECRET"
+
+	// Jira Cloud
+	SecretJiraWebhookSecret         = "JIRA_WEBHOOK_SECRET"
+	SecretJiraWebhookSecretPrevious = "JIRA_WEBHOOK_SECRET_PREVIOUS"
 )
 
 // IntegrationConfigProvider defines the interface for reading and writing
@@ -121,7 +125,7 @@ func (p *YAMLConfigProvider) Load(_ context.Context) (map[string]string, error) 
 	}
 
 	var raw map[string]interface{}
-	if err := yamlv3.Unmarshal(data, &raw); err != nil {
+	if err := unmarshalSettingsYAML(data, &raw); err != nil {
 		return nil, fmt.Errorf("parse config file %s: %w", p.path, err)
 	}
 
@@ -407,7 +411,7 @@ func AddSelfManagedPluginWithBrokerType(entry SelfManagedPluginEntry) error {
 		}
 		raw = make(map[string]interface{})
 	} else {
-		if err := yamlv3.Unmarshal(data, &raw); err != nil {
+		if err := unmarshalSettingsYAML(data, &raw); err != nil {
 			return fmt.Errorf("parse settings file: %w", err)
 		}
 		if raw == nil {
@@ -510,7 +514,7 @@ func AddPluginToSettings(pluginName, configFilePath string) error {
 		}
 		raw = make(map[string]interface{})
 	} else {
-		if err := yamlv3.Unmarshal(data, &raw); err != nil {
+		if err := unmarshalSettingsYAML(data, &raw); err != nil {
 			return fmt.Errorf("parse settings file: %w", err)
 		}
 		if raw == nil {
@@ -575,7 +579,7 @@ func AddPluginToMessageBrokerTypes(pluginName string) error {
 		}
 		raw = make(map[string]interface{})
 	} else {
-		if err := yamlv3.Unmarshal(data, &raw); err != nil {
+		if err := unmarshalSettingsYAML(data, &raw); err != nil {
 			return fmt.Errorf("parse settings file: %w", err)
 		}
 		if raw == nil {

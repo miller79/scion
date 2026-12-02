@@ -36,6 +36,11 @@ export const GITHUB_ADMIN_SECTIONS: readonly GitHubAdminSection[] = [
     load: () => import('../admin/admin-github-installations.js'),
   },
   {
+    id: 'readiness',
+    tag: 'scion-admin-github-readiness',
+    load: () => import('../admin/admin-github-readiness.js'),
+  },
+  {
     id: 'associations',
     tag: 'scion-admin-github-associations',
     load: () => import('../admin/admin-github-associations.js'),
@@ -44,5 +49,10 @@ export const GITHUB_ADMIN_SECTIONS: readonly GitHubAdminSection[] = [
     id: 'routing',
     tag: 'scion-admin-github-routing',
     load: () => import('../admin/admin-github-routing.js'),
+  },
+  {
+    id: 'extra-repos-policy',
+    tag: 'scion-admin-github-extra-repos-policy',
+    load: () => import('../admin/admin-github-extra-repos-policy.js'),
   },
 ];

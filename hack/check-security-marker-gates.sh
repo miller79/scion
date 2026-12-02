@@ -87,11 +87,11 @@
 #   resolveOutboundRouting delegation in handlers_agent_messaging.go:
 #     REQUIRED: handleAgentOutboundMessage must call resolveOutboundRouting x1
 #               (#1497 — routing delegation; guards parseDMKeyIDs,
-#               ValidateLegacyMessage, and ValidateAttributed which now live
+#               ValidateStructured, and ValidateAttributed which now live
 #               in the helper)
 #
 #   DEF-50 validation choke-points (relocated to resolveOutboundRouting):
-#     REQUIRED: ValidateLegacyMessage x1 in resolveOutboundRouting
+#     REQUIRED: ValidateStructured x1 in resolveOutboundRouting
 #               (unconditional within the helper, after S1-S2 resolution)
 #     REQUIRED: ValidateAttributed x1 in resolveOutboundRouting
 #               (conditional: derive-conversation path only)
@@ -113,7 +113,7 @@
 #
 # The actual checking is done by a Go program (hack/checksecuritymarkergates)
 # that uses go/ast for exact identifier matching and function scoping. This
-# shell script compiles that program into a temp binary and exec's it.
+# shell script compiles that program into a temp binary and runs it.
 #
 # Why not `go run`? Because `go run` collapses all non-zero exit codes into 1,
 # destroying the exit-1/exit-2 distinction that the CI step depends on.
@@ -131,4 +131,4 @@ if ! go build -o "$tmpbin" ./hack/checksecuritymarkergates 2>&1; then
   exit 2
 fi
 
-exec "$tmpbin"
+"$tmpbin"

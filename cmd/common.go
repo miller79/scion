@@ -1814,7 +1814,9 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 		launching = true
 	}
 	message := fmt.Sprintf("Agent '%s' %s via Hub.", agentName, displayStatus)
-	if launching {
+	if resp.AlreadyRunning {
+		message = fmt.Sprintf("Agent '%s' is already running.", agentName)
+	} else if launching {
 		message = fmt.Sprintf("Agent '%s' accepted by Hub and launching.", agentName)
 	}
 
@@ -1828,6 +1830,9 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 			Message:  message,
 			Warnings: resp.Warnings,
 			Details:  map[string]interface{}{},
+		}
+		if resp.AlreadyRunning {
+			result.Details["alreadyRunning"] = true
 		}
 		if finalAgent != nil {
 			result.Details["slug"] = finalAgent.Slug
@@ -1877,6 +1882,11 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 	}
 	for _, w := range textWarnings {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	}
+	if finalAgent != nil && finalAgent.TrajectoryCapture != nil {
+		printTrajectoryCaptureNotice(finalAgent.TrajectoryCapture)
+	} else if resp.TrajectoryCapture != nil {
+		printTrajectoryCaptureNotice(resp.TrajectoryCapture)
 	}
 	printPendingSecretHint(context.Background(), os.Stderr, hubCtx.Client)
 	if startWaitReady {

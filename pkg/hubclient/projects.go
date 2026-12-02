@@ -116,6 +116,59 @@ type ProjectService interface {
 	// UpdateGitHubTriggerSettings updates the project's GitHub trigger source
 	// settings (PUT /api/v1/projects/{id}/trigger-sources/github).
 	UpdateGitHubTriggerSettings(ctx context.Context, projectID string, req *UpdateProjectGitHubTriggerSettingsRequest) (*ProjectGitHubTriggerSettings, error)
+
+	// GetGitHub retrieves the project's GitHub App integration read model
+	// (GET /api/v1/projects/{id}/github).
+	GetGitHub(ctx context.Context, projectID string) (*ProjectGitHub, error)
+
+	// BindGitHubInstallation binds a GitHub App installation to a project
+	// (PUT /api/v1/projects/{id}/github-installation).
+	BindGitHubInstallation(ctx context.Context, projectID string, installationID int64) (*BindGitHubInstallationResponse, error)
+
+	// UnbindGitHubInstallation removes the GitHub App installation association
+	// from a project (DELETE /api/v1/projects/{id}/github-installation).
+	UnbindGitHubInstallation(ctx context.Context, projectID string) error
+
+	// SetGitHubPermissions replaces the project's custom GitHub App token
+	// permissions (PUT /api/v1/projects/{id}/github-permissions).
+	SetGitHubPermissions(ctx context.Context, projectID string, perms GitHubTokenPermissions) (*GitHubTokenPermissions, error)
+
+	// ResetGitHubPermissions resets the project's GitHub App token permissions
+	// back to defaults (DELETE /api/v1/projects/{id}/github-permissions).
+	ResetGitHubPermissions(ctx context.Context, projectID string) error
+
+	// SetGitHubExtraRepos replaces the project's extra read-only repositories
+	// list with compare-and-set version checking
+	// (PUT /api/v1/projects/{id}/github-extra-repos).
+	SetGitHubExtraRepos(ctx context.Context, projectID string, repos []string, expectedVersion string) (*ProjectGitHubExtraRepos, error)
+
+	// ClearGitHubExtraRepos removes all extra read-only repositories from a
+	// project (DELETE /api/v1/projects/{id}/github-extra-repos).
+	ClearGitHubExtraRepos(ctx context.Context, projectID string, expectedVersion string) (*ProjectGitHubExtraRepos, error)
+
+	// GetGitSSHKey retrieves the public metadata of the project's dedicated Git SSH key
+	// (GET /api/v1/projects/{id}/git/ssh-key).
+	GetGitSSHKey(ctx context.Context, projectID string) (*ProjectGitSSHKey, error)
+
+	// PutGitSSHKey generates or uploads the project's dedicated Git SSH key using
+	// optimistic concurrency (PUT /api/v1/projects/{id}/git/ssh-key).
+	PutGitSSHKey(ctx context.Context, projectID string, req *PutProjectGitSSHKeyRequest) (*ProjectGitSSHKey, error)
+
+	// DeleteGitSSHKey removes the project's dedicated Git SSH key
+	// (DELETE /api/v1/projects/{id}/git/ssh-key).
+	DeleteGitSSHKey(ctx context.Context, projectID string) error
+
+	// GetGitSSHKnownHosts retrieves the project's pinned known_hosts entries
+	// (GET /api/v1/projects/{id}/git/ssh-known-hosts).
+	GetGitSSHKnownHosts(ctx context.Context, projectID string) (*ProjectGitSSHKnownHosts, error)
+
+	// PutGitSSHKnownHosts updates the project's pinned known_hosts entries using
+	// optimistic concurrency (PUT /api/v1/projects/{id}/git/ssh-known-hosts).
+	PutGitSSHKnownHosts(ctx context.Context, projectID string, req *PutProjectGitSSHKnownHostsRequest) (*ProjectGitSSHKnownHosts, error)
+
+	// ScanGitSSHKnownHosts scans a remote SSH host for its host keys without persisting them
+	// (POST /api/v1/projects/{id}/git/ssh-known-hosts/scan).
+	ScanGitSSHKnownHosts(ctx context.Context, projectID string, req *ScanProjectGitSSHKnownHostsRequest) (*ScanProjectGitSSHKnownHostsResponse, error)
 }
 
 // projectService is the implementation of ProjectService.
@@ -555,9 +608,11 @@ func (s *projectService) getBody(ctx context.Context, path string) (json.RawMess
 }
 
 // ProjectSettingsSaveResult is the Hub's answer to a project settings save:
-// the settings as stored, and advisory warnings about the saved values.
+// the settings as stored, the updated settings revision, and advisory warnings
+// about the saved values.
 type ProjectSettingsSaveResult struct {
 	ProjectSettings
+	Revision int64    `json:"revision"`
 	Warnings []string `json:"warnings,omitempty"`
 }
 

@@ -195,6 +195,10 @@ func TestNewSubstrateServeServer_PrivilegeDropPreconditionRejectsBootstrap(t *te
 	t.Setenv("SCION_HOST_GID", "")
 	testutil.ScrubHubEnv(t)
 
+	origFixup := bootstrapRootfsFixup
+	t.Cleanup(func() { bootstrapRootfsFixup = origFixup })
+	bootstrapRootfsFixup = func(string) {}
+
 	var initCalled bool
 	stubRunInit := func(argv []string, opts InitRunOptions) int {
 		initCalled = true
@@ -1327,6 +1331,14 @@ var scionMetadataAndSecretEnvVars = []string{
 	// Hub fetch, but it is a secret-handling input RunInit reads on this
 	// path.
 	"SCION_STAGED_SECRETS",
+	// Harness-predicate and usage-ingest variables that alter RunInit's
+	// shell-isolation, pane-tail, and usage-reporting behavior.
+	"SCION_HARNESS",
+	"SCION_HARNESS_READY",
+	"SCION_HARNESS_DELIVERY_DISABLED",
+	"SCION_LAUNCH_ID",
+	"SCION_USAGE_HUB_INGEST",
+	"SCION_USAGE_SOURCE",
 }
 
 // setupRunInitAsRootlessScion configures the environment a single RunInit
@@ -1389,6 +1401,12 @@ var setupRunInitAsRootlessScionEnvVarsUnderTest = []string{
 	"SCION_METADATA_INTERCEPTION_SOURCE",
 	"SCION_SECRET_KEYS",
 	"SCION_STAGED_SECRETS",
+	"SCION_HARNESS",
+	"SCION_HARNESS_READY",
+	"SCION_HARNESS_DELIVERY_DISABLED",
+	"SCION_LAUNCH_ID",
+	"SCION_USAGE_HUB_INGEST",
+	"SCION_USAGE_SOURCE",
 }
 
 // TestSetupRunInitAsRootlessScion_DisablesMetadataServerAndTelemetry pins
@@ -1445,9 +1463,10 @@ func TestRunInit_ThreadsRequirePrivilegeDropToEveryGatedCallSite(t *testing.T) {
 
 			var gotSetupHostUser *bool
 			origSetupHostUser := runSetupHostUser
+			stubUID, stubGID := nonRootTestUIDGID()
 			runSetupHostUser = func(rpd bool) (int, int, bool) {
 				gotSetupHostUser = &rpd
-				return os.Getuid(), os.Getgid(), false
+				return stubUID, stubGID, false
 			}
 			t.Cleanup(func() { runSetupHostUser = origSetupHostUser })
 
@@ -1549,7 +1568,7 @@ func TestRunInit_PinsLifecycleManagerAndTokenOwnerCheckCallSites(t *testing.T) {
 			// without CAP_CHOWN) when the target uid already owns the path —
 			// an arbitrary uid would fail loudly there for reasons unrelated
 			// to what this test checks.
-			stubUID, stubGID := os.Getuid(), os.Getgid()
+			stubUID, stubGID := nonRootTestUIDGID()
 			origSetupHostUser := runSetupHostUser
 			runSetupHostUser = func(rpd bool) (int, int, bool) {
 				return stubUID, stubGID, false

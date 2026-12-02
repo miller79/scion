@@ -15,13 +15,16 @@
 package hubclient
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
@@ -35,6 +38,10 @@ var (
 	// ErrInvalidCursor is returned by ConversationService.Watch when the Hub
 	// responds with 400 Bad Request (invalid_cursor).
 	ErrInvalidCursor = errors.New("hubclient: invalid cursor")
+	// ErrWatchStreamUnsupported is returned by ConversationService.WatchStream
+	// when the Hub responds with a non-SSE content type (e.g. application/json
+	// because SSE mode is disabled), signaling callers to fall back to Watch.
+	ErrWatchStreamUnsupported = errors.New("hubclient: watch SSE stream not supported")
 )
 
 // ConversationService provides operations on conversations.
@@ -69,8 +76,26 @@ type ConversationService interface {
 	// Leave removes the caller from a conversation.
 	Leave(ctx context.Context, conversationID string) error
 
+	// Delete soft-deletes a conversation (DELETE /api/v1/conversations/{id}).
+	Delete(ctx context.Context, conversationID string) error
+
+	// Archive archives a conversation (POST /api/v1/conversations/{id}/archive).
+	Archive(ctx context.Context, conversationID string) (*ConversationDetail, error)
+
+	// Unarchive unarchives a conversation (POST /api/v1/conversations/{id}/unarchive).
+	Unarchive(ctx context.Context, conversationID string) (*ConversationDetail, error)
+
+	// Bulk previews (default dryRun=true) or executes bulk archive/delete of
+	// inactive conversations (POST /api/v1/conversations/bulk).
+	Bulk(ctx context.Context, req BulkLifecycleRequest) (*BulkLifecycleResponse, error)
+
 	// Watch performs one long-poll request against GET /api/v1/conversations/{id}/watch.
 	Watch(ctx context.Context, conversationID string, opts WatchOptions) (*WatchResult, error)
+
+	// WatchStream opens an SSE stream against GET /api/v1/conversations/{id}/watch
+	// with Accept: text/event-stream. Returns ErrWatchStreamUnsupported if the
+	// Hub answers with a non-SSE content type.
+	WatchStream(ctx context.Context, conversationID string, opts WatchOptions) (*WatchStream, error)
 }
 
 // conversationService is the implementation of ConversationService.
@@ -96,7 +121,10 @@ type ListConversationsOptions struct {
 	// AgentID narrows the list to conversations that both the caller and
 	// this agent actively participate in.
 	AgentID string
-	Limit   int
+	// Archived controls whether archived conversations are excluded ("exclude",
+	// default), included ("include"), or exclusively returned ("only").
+	Archived string
+	Limit    int
 }
 
 // ConversationMessagesOptions configures message listing within a conversation.
@@ -124,10 +152,11 @@ type ConversationDetail struct {
 	store.Conversation
 	Participants []ConversationParticipantDetail `json:"participants,omitempty"`
 	// DMPeer is the other party of a direct conversation, relative to the
-	// caller. Set by the hub on list responses only.
+	// caller. Set by the hub on both list and single-conversation GET responses.
 	DMPeer *ConversationPeer `json:"dmPeer,omitempty"`
 	// ThreadName is the linked webchat topic name of a native group
-	// conversation without a display name. Set on list responses only.
+	// conversation without a display name. Set on both list and
+	// single-conversation GET responses.
 	ThreadName string `json:"threadName,omitempty"`
 }
 
@@ -162,6 +191,42 @@ type ConversationListResult struct {
 	Total         int                  `json:"total"`
 	Truncated     bool                 `json:"truncated"`
 	Cursor        string               `json:"cursor,omitempty"`
+}
+
+// BulkLifecycleRequest is the request body for POST /api/v1/conversations/bulk.
+type BulkLifecycleRequest struct {
+	Action          string     `json:"action"`
+	InactiveDays    *int       `json:"inactiveDays,omitempty"`
+	InactiveBefore  *time.Time `json:"inactiveBefore,omitempty"`
+	Kinds           []string   `json:"kinds,omitempty"`
+	PeerKind        string     `json:"peerKind,omitempty"`
+	ProjectID       string     `json:"projectId,omitempty"`
+	IncludeArchived *bool      `json:"includeArchived,omitempty"`
+	DryRun          *bool      `json:"dryRun,omitempty"`
+	Limit           *int       `json:"limit,omitempty"`
+}
+
+// BulkLifecycleResponse is the response from POST /api/v1/conversations/bulk.
+type BulkLifecycleResponse struct {
+	DryRun         bool                `json:"dryRun"`
+	Action         string              `json:"action"`
+	InactiveBefore time.Time           `json:"inactiveBefore"`
+	Items          []BulkLifecycleItem `json:"items"`
+	Truncated      bool                `json:"truncated"`
+}
+
+// BulkLifecycleItem describes a single candidate conversation in a bulk lifecycle response.
+type BulkLifecycleItem struct {
+	ConversationID string            `json:"conversationId"`
+	Kind           string            `json:"kind"`
+	Key            string            `json:"key"`
+	Peer           *ConversationPeer `json:"peer"`
+	ProjectID      *string           `json:"projectId"`
+	DisplayName    string            `json:"displayName"`
+	LastActivityAt time.Time         `json:"lastActivityAt"`
+	ArchivedAt     *time.Time        `json:"archivedAt"`
+	Status         string            `json:"status"`
+	Reason         *string           `json:"reason"`
 }
 
 // WatchOptions configures a single long-poll call to ConversationService.Watch.
@@ -218,6 +283,9 @@ func (s *conversationService) List(ctx context.Context, opts *ListConversationsO
 		}
 		if opts.AgentID != "" {
 			query.Set("agent_id", opts.AgentID)
+		}
+		if opts.Archived != "" {
+			query.Set("archived", opts.Archived)
 		}
 		if opts.Limit > 0 {
 			query.Set("limit", strconv.Itoa(opts.Limit))
@@ -390,10 +458,73 @@ func (s *conversationService) Leave(ctx context.Context, conversationID string) 
 	return apiclient.CheckResponse(resp)
 }
 
+// Delete soft-deletes a conversation.
+func (s *conversationService) Delete(ctx context.Context, conversationID string) error {
+	resp, err := s.c.delete(ctx, "/api/v1/conversations/"+url.PathEscape(conversationID), nil)
+	if err != nil {
+		return err
+	}
+	return apiclient.CheckResponse(resp)
+}
+
+type archiveConversationResponse struct {
+	Conversation *ConversationDetail `json:"conversation"`
+}
+
+// Archive archives a conversation.
+func (s *conversationService) Archive(ctx context.Context, conversationID string) (*ConversationDetail, error) {
+	resp, err := s.c.post(ctx, "/api/v1/conversations/"+url.PathEscape(conversationID)+"/archive", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	envelope, err := apiclient.DecodeRequired[archiveConversationResponse](resp)
+	if err != nil {
+		return nil, err
+	}
+	return envelope.Conversation, nil
+}
+
+// Unarchive unarchives a conversation.
+func (s *conversationService) Unarchive(ctx context.Context, conversationID string) (*ConversationDetail, error) {
+	resp, err := s.c.post(ctx, "/api/v1/conversations/"+url.PathEscape(conversationID)+"/unarchive", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	envelope, err := apiclient.DecodeRequired[archiveConversationResponse](resp)
+	if err != nil {
+		return nil, err
+	}
+	return envelope.Conversation, nil
+}
+
 const (
 	defaultWatchWaitFallback = 30 * time.Second
 	watchClientTimeoutGrace  = 15 * time.Second
+	bulkExecuteClientTimeout = 5 * time.Minute
 )
+
+// Bulk previews or executes bulk archive/delete of inactive conversations.
+// Execute requests (dryRun=false) extend the per-request HTTP timeout to
+// bulkExecuteClientTimeout so a full 500-item page does not hit the default
+// client timeout.
+func (s *conversationService) Bulk(ctx context.Context, req BulkLifecycleRequest) (*BulkLifecycleResponse, error) {
+	reqCtx := ctx
+	if req.DryRun != nil && !*req.DryRun {
+		reqCtx = apiclient.WithRequestTimeout(ctx, bulkExecuteClientTimeout)
+	}
+	resp, err := s.c.post(reqCtx, "/api/v1/conversations/bulk", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	result, err := apiclient.DecodeRequired[BulkLifecycleResponse](resp)
+	if err != nil {
+		return nil, err
+	}
+	if result.Items == nil {
+		result.Items = []BulkLifecycleItem{}
+	}
+	return result, nil
+}
 
 // Watch performs one long-poll request against GET /api/v1/conversations/{id}/watch.
 // It extends the per-request HTTP timeout via apiclient.WithRequestTimeout to
@@ -449,4 +580,193 @@ func (s *conversationService) Watch(ctx context.Context, conversationID string, 
 	}
 	result.RetryAfter = time.Duration(result.RetryAfterMs) * time.Millisecond
 	return result, nil
+}
+
+const (
+	watchStreamTimeout      = 15 * time.Minute
+	watchStreamMaxFrameSize = 4 * 1024 * 1024
+)
+
+// WatchStreamEvent represents a single parsed SSE event from WatchStream.
+type WatchStreamEvent struct {
+	// Kind is one of "active", "message", "heartbeat", or "error".
+	Kind      string
+	Cursor    string
+	Truncated bool
+	Event     *WatchEvent
+	ErrorMsg  string
+}
+
+// WatchStream reads Server-Sent Events from GET /api/v1/conversations/{id}/watch.
+type WatchStream struct {
+	resp    *http.Response
+	scanner *bufio.Scanner
+}
+
+// Close closes the underlying HTTP response body.
+func (ws *WatchStream) Close() error {
+	if ws == nil || ws.resp == nil || ws.resp.Body == nil {
+		return nil
+	}
+	return ws.resp.Body.Close()
+}
+
+// Next reads the next SSE event frame from the stream. Returns io.EOF when
+// the server closes the stream cleanly.
+func (ws *WatchStream) Next() (*WatchStreamEvent, error) {
+	if ws == nil || ws.scanner == nil {
+		return nil, io.EOF
+	}
+	var (
+		eventType string
+		eventID   string
+		dataLines []string
+	)
+	for ws.scanner.Scan() {
+		line := ws.scanner.Text()
+		if line == "" {
+			if eventType == "" && len(dataLines) == 0 {
+				continue
+			}
+			return parseWatchSSEFrame(eventType, eventID, strings.Join(dataLines, "\n"))
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, val, _ := strings.Cut(line, ":")
+		val = strings.TrimPrefix(val, " ")
+		switch field {
+		case "event":
+			eventType = val
+		case "id":
+			eventID = val
+		case "data":
+			dataLines = append(dataLines, val)
+		}
+	}
+	if err := ws.scanner.Err(); err != nil {
+		return nil, err
+	}
+	if eventType != "" || len(dataLines) > 0 {
+		return parseWatchSSEFrame(eventType, eventID, strings.Join(dataLines, "\n"))
+	}
+	return nil, io.EOF
+}
+
+func parseWatchSSEFrame(eventType, eventID, data string) (*WatchStreamEvent, error) {
+	if eventType == "" {
+		eventType = "message"
+	}
+	frame := &WatchStreamEvent{
+		Kind:   eventType,
+		Cursor: eventID,
+	}
+	switch eventType {
+	case "active":
+		var payload struct {
+			Cursor    string `json:"cursor"`
+			Truncated bool   `json:"truncated"`
+		}
+		if data != "" {
+			if err := json.Unmarshal([]byte(data), &payload); err != nil {
+				return nil, fmt.Errorf("hubclient: decode watch SSE active frame: %w", err)
+			}
+			if payload.Cursor != "" {
+				frame.Cursor = payload.Cursor
+			}
+			frame.Truncated = payload.Truncated
+		}
+	case "heartbeat":
+		var payload struct {
+			Cursor string `json:"cursor"`
+		}
+		if data != "" {
+			if err := json.Unmarshal([]byte(data), &payload); err != nil {
+				return nil, fmt.Errorf("hubclient: decode watch SSE heartbeat frame: %w", err)
+			}
+			if payload.Cursor != "" {
+				frame.Cursor = payload.Cursor
+			}
+		}
+	case "message":
+		var ev WatchEvent
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return nil, fmt.Errorf("hubclient: decode watch SSE message frame: %w", err)
+		}
+		if ev.Cursor != "" {
+			frame.Cursor = ev.Cursor
+		}
+		frame.Event = &ev
+	case "error":
+		var payload struct {
+			Message string `json:"message"`
+		}
+		if data != "" && json.Unmarshal([]byte(data), &payload) == nil && payload.Message != "" {
+			frame.ErrorMsg = payload.Message
+		} else {
+			frame.ErrorMsg = data
+		}
+	}
+	return frame, nil
+}
+
+// WatchStream opens an SSE stream against GET /api/v1/conversations/{id}/watch.
+func (s *conversationService) WatchStream(ctx context.Context, conversationID string, opts WatchOptions) (*WatchStream, error) {
+	query := url.Values{}
+	if opts.Cursor != "" {
+		query.Set("cursor", opts.Cursor)
+	}
+	if opts.AfterMessage != "" {
+		query.Set("after_message", opts.AfterMessage)
+	}
+	if opts.Start != "" {
+		query.Set("start", opts.Start)
+	}
+	if opts.Filter != "" {
+		query.Set("filter", opts.Filter)
+	}
+	if opts.Limit > 0 {
+		query.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Wait > 0 {
+		query.Set("wait", opts.Wait.String())
+	}
+
+	headers := make(http.Header)
+	headers.Set("Accept", "text/event-stream")
+	if opts.Cursor != "" {
+		headers.Set("Last-Event-ID", opts.Cursor)
+	}
+
+	reqCtx := apiclient.WithRequestTimeout(ctx, watchStreamTimeout)
+	resp, err := s.c.getWithQuery(reqCtx, "/api/v1/conversations/"+url.PathEscape(conversationID)+"/watch", query, headers)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		err := apiclient.CheckResponse(resp)
+		var apiErr *apiclient.APIError
+		if errors.As(err, &apiErr) {
+			if apiErr.StatusCode == http.StatusGone {
+				return nil, fmt.Errorf("%w: %w", ErrCursorExpired, err)
+			}
+			if apiErr.StatusCode == http.StatusBadRequest && apiErr.Code == "invalid_cursor" {
+				return nil, fmt.Errorf("%w: %w", ErrInvalidCursor, err)
+			}
+		}
+		return nil, err
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.HasPrefix(ct, "text/event-stream") {
+		_ = resp.Body.Close()
+		return nil, ErrWatchStreamUnsupported
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), watchStreamMaxFrameSize)
+	return &WatchStream{
+		resp:    resp,
+		scanner: scanner,
+	}, nil
 }

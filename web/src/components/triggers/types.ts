@@ -96,6 +96,20 @@ export interface TriggerMatchSpec {
   rulesBroken?: boolean;
 }
 
+/**
+ * Closed trigger action-type identifiers matching `pkg/store/trigger_store.go`
+ * (`TriggerActionMessage`, `TriggerActionDispatchAgent`, `TriggerActionExec`,
+ * `TriggerActionGitHubComment`).
+ */
+export const TRIGGER_ACTION_TYPES = Object.freeze({
+  MESSAGE: 'message',
+  DISPATCH_AGENT: 'dispatch_agent',
+  EXEC: 'exec',
+  GITHUB_COMMENT: 'github.comment',
+} as const);
+
+export type TriggerActionType = (typeof TRIGGER_ACTION_TYPES)[keyof typeof TRIGGER_ACTION_TYPES];
+
 export interface TriggerActionSpec {
   type: string;
   agentId?: string;
@@ -114,7 +128,10 @@ export interface TriggerActionSpec {
   branch?: string;
   labels?: Record<string, string>;
   ephemeral?: boolean;
+  githubToken?: string;
   agentRole?: string;
+  agentRoleSource?: string;
+  effectiveAgentRole?: string;
   reuseMessage?: string;
   untrustedVars?: string[];
   noAuth?: boolean;
@@ -308,22 +325,183 @@ export interface TriggerRenderResponse {
   notes?: string[];
 }
 
-export interface TriggerDialectOption {
-  value: string;
-  label: string;
+export interface SimulateTriggersRequest {
+  eventId: string;
+  triggerIds?: string[];
+  includeValues?: boolean;
+}
+
+export interface SimulateEventSummary {
+  id?: string;
+  type: string;
+  subject?: string;
+  attributes?: Record<string, string>;
+  source: TriggerSourceSpec;
+  synthetic: boolean;
+  receivedAt?: string;
+}
+
+export interface CandidateTriggerRef {
+  id: string;
+  name: string;
+  revision: number;
+  status: string;
+}
+
+export interface CandidateTypesResult {
+  match: boolean;
+}
+
+export interface CandidateRuleElement {
+  i: number;
+  dialect: string;
+  class: string;
+  reason?: string;
+  duration_ms: number;
+  provenance?: string;
+}
+
+export interface CandidateSubjectTrace {
+  value?: string;
+  mode?: string;
+  preview?: string;
+  agent_id?: string;
+}
+
+export interface CandidateActionTrace {
+  index: number;
+  type: string;
+  validate: string;
+  authority?: string;
+  note?: string;
+}
+
+export interface CandidateLimitsTrace {
+  rate?: string;
+  concurrency?: string;
+}
+
+export interface CandidateTrace {
+  trigger: CandidateTriggerRef;
+  types: CandidateTypesResult;
+  elements?: CandidateRuleElement[];
+  unexecuted?: number[];
+  matched_through: string;
+  decided_dialect?: string;
+  outcome: string;
+  reason?: string;
+  subject?: CandidateSubjectTrace;
+  actions?: CandidateActionTrace[];
+  limits?: CandidateLimitsTrace;
+}
+
+export interface SimulateTriggersResponse {
+  event: SimulateEventSummary;
+  candidates: CandidateTrace[];
+  notes?: string[];
+  budgetUsedMs: number;
+}
+
+export type TriggerDialectReason = 'not_granted' | 'experiment_off' | 'no_usable_instance';
+
+export interface TriggerDialectCapability {
+  dialect: string;
+  admitted: boolean;
+  reason?: TriggerDialectReason;
 }
 
 /**
- * Dialects admitted for the `trigger` consumer in Stage 2.
- * Additional dialects (e.g., system_one) are added only when granted.
+ * Fallback admitted-dialect capability list used when GET .../triggers/dialects
+ * has not yet loaded or fails. Never used to rewrite or drop existing rows.
  */
-export const ADMITTED_TRIGGER_DIALECTS: readonly TriggerDialectOption[] = [
-  { value: 'cel', label: 'CEL' },
+export const FALLBACK_TRIGGER_DIALECTS: readonly TriggerDialectCapability[] = [
+  { dialect: 'cel', admitted: true },
 ];
+
+const KNOWN_TRIGGER_DIALECT_REASONS = new Set<string>([
+  'not_granted',
+  'experiment_off',
+  'no_usable_instance',
+]);
+
+const TRIGGER_DIALECT_REASON_LABELS: Record<TriggerDialectReason, string> = {
+  not_granted: 'not granted for this project',
+  experiment_off: 'experiment off',
+  no_usable_instance: 'no usable instance',
+};
+
+const TRIGGER_DIALECT_LABELS: Record<string, string> = {
+  cel: 'CEL',
+  system_one: 'System One',
+};
+
+/**
+ * Formats a human-readable label for a trigger match-rule dialect from a closed map.
+ * Returns undefined for unknown dialects so raw dialect names are never offered as option text.
+ */
+export function lookupTriggerDialectLabel(dialect: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(TRIGGER_DIALECT_LABELS, dialect)
+    ? TRIGGER_DIALECT_LABELS[dialect]
+    : undefined;
+}
+
+/**
+ * Formats a human-readable label for a trigger match-rule dialect.
+ */
+export function formatTriggerDialectLabel(dialect: string): string {
+  return lookupTriggerDialectLabel(dialect) ?? dialect;
+}
+
+/**
+ * Formats a closed trigger dialect non-admission reason token into
+ * human-readable copy. Unknown or absent tokens return undefined so raw
+ * strings are never rendered in the UI.
+ */
+export function formatTriggerDialectReason(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  return Object.prototype.hasOwnProperty.call(TRIGGER_DIALECT_REASON_LABELS, reason)
+    ? TRIGGER_DIALECT_REASON_LABELS[reason as TriggerDialectReason]
+    : undefined;
+}
+
+/**
+ * Validates and normalizes the JSON response from GET .../triggers/dialects.
+ * Returns null if the payload is not a valid capability array so callers can
+ * safely fall back to FALLBACK_TRIGGER_DIALECTS.
+ */
+export function parseTriggerDialectCapabilities(raw: unknown): TriggerDialectCapability[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: TriggerDialectCapability[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') return null;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj['dialect'] !== 'string' || !obj['dialect']) return null;
+    if (typeof obj['admitted'] !== 'boolean') return null;
+    const entry: TriggerDialectCapability = {
+      dialect: obj['dialect'],
+      admitted: obj['admitted'],
+    };
+    if (typeof obj['reason'] === 'string' && KNOWN_TRIGGER_DIALECT_REASONS.has(obj['reason'])) {
+      entry.reason = obj['reason'] as TriggerDialectReason;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * Returns true if any match rule has a non-empty dialect other than `'cel'`.
+ * Form-authoring panes only represent CEL rules (mixed-rule-arrays §11.3).
+ */
+export function hasNonCelTriggerRules(rules: readonly TriggerMatchRuleSpec[] | undefined): boolean {
+  if (!rules || rules.length === 0) return false;
+  return rules.some((r) => Boolean(r.dialect) && r.dialect !== 'cel');
+}
 
 export interface TriggerRuleRowError {
   category?: string;
   message: string;
+  path?: string;
   line?: number;
   column?: number;
   dialect?: string;
@@ -380,6 +558,7 @@ export function parseTriggerRuleRowErrors(body: unknown): Record<number, Trigger
             : 'Invalid match rule';
       const rowErr: TriggerRuleRowError = { message };
       if (typeof entry['category'] === 'string') rowErr.category = entry['category'];
+      if (typeof entry['path'] === 'string') rowErr.path = entry['path'];
       if (typeof entry['line'] === 'number') rowErr.line = entry['line'];
       if (typeof entry['column'] === 'number') rowErr.column = entry['column'];
       if (typeof entry['dialect'] === 'string') rowErr.dialect = entry['dialect'];
@@ -389,6 +568,7 @@ export function parseTriggerRuleRowErrors(body: unknown): Record<number, Trigger
   } else if (typeof details['message'] === 'string') {
     const rowErr: TriggerRuleRowError = { message: details['message'] };
     if (typeof details['category'] === 'string') rowErr.category = details['category'];
+    if (typeof details['path'] === 'string') rowErr.path = details['path'];
     if (typeof details['line'] === 'number') rowErr.line = details['line'];
     if (typeof details['column'] === 'number') rowErr.column = details['column'];
     out[0] = rowErr;
@@ -411,6 +591,19 @@ export function formatRedactedExecSummary(action: TriggerActionSpec): string {
     return `exec (${argc} arg${argc === 1 ? '' : 's'}, sha256:${sha}…, redacted)`;
   }
   return `exec (${argc} arg${argc === 1 ? '' : 's'}, redacted)`;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Splits a free-text agent reference into `{ agentId, agentName }`:
+ * UUID-shaped values map to `agentId` (resolved via GetAgent); any other
+ * non-empty string maps to `agentName` (resolved by slug/name on the Hub).
+ */
+export function splitAgentRef(raw: string): { agentId: string; agentName: string } {
+  const val = raw.trim();
+  if (!val) return { agentId: '', agentName: '' };
+  return UUID_RE.test(val) ? { agentId: val, agentName: '' } : { agentId: '', agentName: val };
 }
 
 /**

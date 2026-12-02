@@ -23,6 +23,12 @@ import (
 // delimiters when delivering structured messages to agents.
 const DeliveryIntro = "You are receiving a message from the orchestration system (read the scion-messaging skill before replying):"
 
+// FirstDeliveryPreamble is prepended before DeliveryIntro on the first
+// structured message ever delivered to an agent record, stating that the
+// scion-messaging skill is required for operating in this environment and
+// must be read before replying.
+const FirstDeliveryPreamble = "IMPORTANT: This is your first message in this Scion environment. The scion-messaging skill is required for operating here and must be read before replying."
+
 const (
 	beginDelimiter = "---BEGIN SCION MESSAGE---"
 	endDelimiter   = "---END SCION MESSAGE---"
@@ -45,16 +51,25 @@ const (
 	// MetadataSenderDisplay is the visitor's display label, as in
 	// "alice@corp.example (visitor via idp.example)".
 	MetadataSenderDisplay = "sender_display"
+	// MetadataSenderWorkload is the workload class ("service" or "agent") on
+	// a message whose sender is a linked federated workload account
+	// (ptone/scion#10377). Absent on person visitors and local users.
+	MetadataSenderWorkload = "sender_workload"
 )
 
-// MetadataSenderTimezone is the IANA time zone name from a human sender's
-// user profile, as stored, so the recipient agent can read times the
-// sender mentions in the sender's own zone. Only the hub sets it: the hub
-// strips any client-supplied value (messaging.StripReservedMetadata) and
-// sets it on a message from a human user whose profile has a time zone.
-// It is absent when the profile has none and when the sender is not a
-// human user.
-const MetadataSenderTimezone = "sender_timezone"
+// MetadataSenderTimezone is the IANA time zone name for a human sender, so
+// the recipient agent can read times the sender mentions in the sender's own
+// zone. Only the hub sets it: the hub strips any client-supplied value
+// (messaging.StripReservedMetadata) and sets it from the sender's pinned user
+// profile time zone, or — when no zone is pinned — from a validated IANA zone
+// supplied by the sending client (in which case MetadataSenderTimezoneSource
+// is set to SenderTimezoneSourceAuto). It is absent when neither is available
+// and when the sender is not a human user.
+const (
+	MetadataSenderTimezone       = "sender_timezone"
+	MetadataSenderTimezoneSource = "sender_timezone_source"
+	SenderTimezoneSourceAuto     = "auto"
+)
 
 // Decision response metadata (design choices v4, 4.4): the hub sets these on
 // the decision-response message it delivers to the asking agent and strips
@@ -65,6 +80,7 @@ const (
 	MetadataChoiceID           = "choice_id"
 	MetadataDecisionProvenance = "decision_provenance"
 	MetadataDecisionOtherText  = "decision_other_text"
+	MetadataDecisionComment    = "decision_comment"
 	// MetadataDecisionBatch and MetadataDecisionAnswers are set instead of the
 	// five keys above on the response of a set submit (design choices v5,
 	// 5.1): the batch id and a compact key@version=choiceId list (or JSON
@@ -97,18 +113,21 @@ var deliveryMetadataAllowlist = map[string]bool{
 	"body_chars":     true,
 	"body_sha256":    true,
 	// ptone/scion#4603: hub-set only (see MetadataSenderVisitor).
-	MetadataSenderVisitor: true,
-	MetadataSenderEmail:   true,
-	MetadataSenderIssuer:  true,
-	MetadataSenderDisplay: true,
+	MetadataSenderVisitor:  true,
+	MetadataSenderEmail:    true,
+	MetadataSenderIssuer:   true,
+	MetadataSenderDisplay:  true,
+	MetadataSenderWorkload: true,
 	// Hub-set only (see MetadataSenderTimezone).
-	MetadataSenderTimezone: true,
+	MetadataSenderTimezone:       true,
+	MetadataSenderTimezoneSource: true,
 	// Hub-set only (see MetadataDecisionKey).
 	MetadataDecisionKey:           true,
 	MetadataDecisionVersion:       true,
 	MetadataChoiceID:              true,
 	MetadataDecisionProvenance:    true,
 	MetadataDecisionOtherText:     true,
+	MetadataDecisionComment:       true,
 	MetadataDecisionBatch:         true,
 	MetadataDecisionAnswers:       true,
 	MetadataDecisionDismissReason: true,
@@ -126,7 +145,6 @@ type deliveryMessage struct {
 	Broadcasted bool              `json:"broadcasted,omitempty"`
 	Attachments []string          `json:"attachments,omitempty"`
 	Channel     string            `json:"channel,omitempty"`
-	ThreadID    string            `json:"thread_id,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
 }
 
@@ -149,7 +167,6 @@ func FormatForDelivery(msg *StructuredMessage) string {
 		Broadcasted: msg.Broadcasted,
 		Attachments: msg.Attachments,
 		Channel:     msg.Channel,
-		ThreadID:    msg.ThreadID,
 		Metadata:    filterMetadataForDelivery(msg.Metadata, allowTriggerCategory),
 	}
 

@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -417,6 +418,64 @@ func TestRunAttribution_EnsureImmutableAndFillOnceDigests(t *testing.T) {
 	assert.ErrorIs(t, cs.FillRunAttributionDigests(ctx, "nonexistent", store.RunAttributionDigestUpdate{
 		HarnessConfigDigest: &hcd,
 	}), store.ErrNotFound)
+}
+
+func TestRunAttribution_SetHarnessBuildIfUnset(t *testing.T) {
+	ctx := context.Background()
+	cs := NewCompositeStore(enttest.NewClient(t))
+	t.Cleanup(func() { _ = cs.Close() })
+
+	projectID := createTestProject(t, cs, "attr-hb")
+	agentID := api.NewUUID()
+	runID := "run-hb-1"
+
+	created, err := cs.EnsureRunAttribution(ctx, &store.RunAttribution{
+		RunID:     runID,
+		HubID:     "hub-hb",
+		ProjectID: projectID,
+		AgentID:   agentID,
+		Harness:   "claude",
+	})
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// Empty harnessBuild is a no-op.
+	require.NoError(t, cs.SetRunAttributionHarnessBuildIfUnset(ctx, runID, ""))
+	got, err := cs.GetRunAttribution(ctx, runID)
+	require.NoError(t, err)
+	assert.Nil(t, got.HarnessBuild)
+
+	// First writer wins under concurrent updates with two different versions.
+	versions := []string{"2.1.280", "2.1.281"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, len(versions))
+	for i, v := range versions {
+		wg.Add(1)
+		go func(idx int, ver string) {
+			defer wg.Done()
+			<-start
+			errs[idx] = cs.SetRunAttributionHarnessBuildIfUnset(ctx, runID, ver)
+		}(i, v)
+	}
+	close(start)
+	wg.Wait()
+	for i, e := range errs {
+		require.NoError(t, e, "concurrent write %d failed", i)
+	}
+
+	got, err = cs.GetRunAttribution(ctx, runID)
+	require.NoError(t, err)
+	require.NotNil(t, got.HarnessBuild)
+	winner := *got.HarnessBuild
+	assert.Contains(t, versions, winner)
+
+	// Subsequent write with a third version does not overwrite the winner.
+	require.NoError(t, cs.SetRunAttributionHarnessBuildIfUnset(ctx, runID, "2.2.0"))
+	got, err = cs.GetRunAttribution(ctx, runID)
+	require.NoError(t, err)
+	require.NotNil(t, got.HarnessBuild)
+	assert.Equal(t, winner, *got.HarnessBuild)
 }
 
 func TestRunAttribution_AtomicOnMintSwapAdoptRevertAndLaunch(t *testing.T) {
@@ -1085,8 +1144,7 @@ func TestBackfillActiveRunAttributions_Idempotent(t *testing.T) {
 	now := time.Now().UTC()
 	loaded4, err := cs.GetAgent(ctx, ag4.ID)
 	require.NoError(t, err)
-	loaded4.DeletedAt = now
-	require.NoError(t, cs.UpdateAgent(ctx, loaded4))
+	softDeleteAgentAt(t, ctx, cs, loaded4.ID, now)
 
 	// Agent 5: active, already has an attribution row (must remain untouched).
 	ag5 := makeAgent(projectID, "bf-5")
@@ -1229,4 +1287,74 @@ func TestMeterHealth_UpsertMonotonic(t *testing.T) {
 	assert.Equal(t, store.MeterHealthFinalStateFinal, rows[0].FinalState)
 	assert.Equal(t, int64(15), rows[0].LastContiguousSeq)
 	assert.Empty(t, rows[0].MissingRanges)
+}
+
+func TestMeterHealth_RelocatedCountersRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	client := enttest.NewClient(t)
+	cs := NewCompositeStore(client)
+	t.Cleanup(func() { _ = cs.Close() })
+
+	projectID := createTestProject(t, cs, "mh-reloc")
+	agentID := uuid.NewString()
+	runID := "run-" + uuid.NewString()
+	t1 := time.Now().UTC().Truncate(time.Microsecond)
+	t2 := t1.Add(time.Minute)
+
+	_, err := cs.EnsureRunAttribution(ctx, &store.RunAttribution{
+		RunID:         runID,
+		Generation:    1,
+		HubID:         "hub-B",
+		ProjectID:     projectID,
+		AgentID:       agentID,
+		AgentSlug:     "worker-reloc",
+		BrokerID:      "broker-1",
+		Harness:       "claude",
+		HarnessConfig: "claude",
+		Template:      "default",
+		CreatedAt:     t1,
+	})
+	require.NoError(t, err)
+
+	// Create branch: persists relocated_undelivered and relocated_hub_count.
+	_, err = cs.IngestUsageBatch(ctx, &store.UsageIngestBatchInput{
+		AgentID: agentID,
+		MeterHealth: &store.UsageMeterHealthUpdate{
+			AgentID:              agentID,
+			RunID:                runID,
+			ProducerEpoch:        "ep-reloc",
+			LastReceiptAt:        t1,
+			ProducerSeq:          1,
+			RelocatedUndelivered: 5,
+			RelocatedHubCount:    2,
+		},
+	})
+	require.NoError(t, err)
+
+	rows, err := cs.ListMeterHealthByAgent(ctx, agentID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(5), rows[0].RelocatedUndelivered)
+	assert.Equal(t, int64(2), rows[0].RelocatedHubCount)
+
+	// Update branch: decrements/clears gauges when parked events drain on relink.
+	_, err = cs.IngestUsageBatch(ctx, &store.UsageIngestBatchInput{
+		AgentID: agentID,
+		MeterHealth: &store.UsageMeterHealthUpdate{
+			AgentID:              agentID,
+			RunID:                runID,
+			ProducerEpoch:        "ep-reloc",
+			LastReceiptAt:        t2,
+			ProducerSeq:          2,
+			RelocatedUndelivered: 1,
+			RelocatedHubCount:    1,
+		},
+	})
+	require.NoError(t, err)
+
+	rows, err = cs.ListMeterHealthByAgent(ctx, agentID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(1), rows[0].RelocatedUndelivered)
+	assert.Equal(t, int64(1), rows[0].RelocatedHubCount)
 }

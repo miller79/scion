@@ -24,6 +24,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/require"
 )
@@ -57,8 +58,7 @@ var landingDeletes = []struct {
 	{"soft-deleted", func(t *testing.T, s store.Store, id string) {
 		a, err := s.GetAgent(context.Background(), id)
 		require.NoError(t, err)
-		a.DeletedAt = time.Now()
-		require.NoError(t, s.UpdateAgent(context.Background(), a))
+		markAgentSoftDeletedAt(t, context.Background(), s, a.ID, time.Now())
 	}, true},
 	{"delete-claimed", func(t *testing.T, s store.Store, id string) {
 		claimForTest(t, s, id, store.DeletionStateDeleting, time.Minute)
@@ -98,9 +98,25 @@ func newLandingFixture(t *testing.T, name string) (*runIDFixture, *landingClient
 
 // failingGetStore fails GetAgent, as a database outage would, once armed.
 type failingGetStore struct {
-	store.Store
+	hook *hubstorefakes.HookStore
 	fail bool
 }
+
+func newFailingGetStore(inner store.Store, fail bool) *failingGetStore {
+	s := &failingGetStore{fail: fail}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetAgent: func(ctx context.Context, id string) (*store.Agent, error) {
+			if s.fail {
+				return nil, errors.New("database is unavailable")
+			}
+			return inner.GetAgent(ctx, id)
+		},
+	}
+	return s
+}
+
+func (s *failingGetStore) asStore() store.Store { return s.hook }
 
 func (c *landingClient) answer(slug, runID string) *RemoteAgentResponse {
 	if c.onLand != nil {
@@ -136,11 +152,4 @@ func (c *landingClient) RestartAgent(_ context.Context, _, _, agentID, _ string,
 func (c *landingClient) DeleteAgent(_ context.Context, _, _, _, _ string, opts DeleteAgentOptions) error {
 	c.deleteRuns = append(c.deleteRuns, opts.RunID)
 	return c.deleteErr
-}
-
-func (s *failingGetStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
-	if s.fail {
-		return nil, errors.New("database is unavailable")
-	}
-	return s.Store.GetAgent(ctx, id)
 }

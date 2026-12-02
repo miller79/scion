@@ -624,6 +624,20 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 	// Explicit ResponseCredential routes that do not admit agent tokens at all
 	// (every entry is behaviorally probed below with an active agent token).
 	nonAgentCallableCredentialRoutes := map[string]nonAgentCredentialRoute{
+		"GET /api/v1/agents/{id}/trajectory/segments/{segmentId}/download": {
+			reason: "user-only audit-logged trajectory download; refuses agent tokens",
+			method: http.MethodGet,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/agents/" + f.agentA.ID + "/trajectory/segments/seg-1/download"
+			},
+		},
+		"GET /api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download": {
+			reason: "user-only audit-logged trajectory ATIF download; refuses agent tokens",
+			method: http.MethodGet,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/agents/" + f.agentA.ID + "/trajectory/runs/run-1/sessions/sess-1/download"
+			},
+		},
 		"POST /api/v1/agents/{id}/workspace/sync-from": {
 			reason: "user/broker-only workspace sync; refuses agent tokens",
 			method: http.MethodPost,
@@ -672,6 +686,14 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 			body: func(f *standingCoverageFixture) any {
 				return map[string]any{"brokerId": f.brokerID, "joinToken": "invalid-token"}
 			},
+		},
+		"POST /api/v1/brokers/{id}/agents/{agentId}/trajectory/segments:prepare": {
+			reason: "broker-HMAC trajectory harvest prepare; refuses agent tokens",
+			method: http.MethodPost,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/brokers/" + f.brokerID + "/agents/" + f.agentA.ID + "/trajectory/segments:prepare"
+			},
+			body: func(*standingCoverageFixture) any { return map[string]any{} },
 		},
 		"GET /api/v1/runtime-brokers/{id}/env": {
 			reason: "broker/user material read; refuses agent tokens",
@@ -1429,8 +1451,7 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 		// active; only the handler's agentStandingForbidden check refuses it.
 		a, err := f.s.GetAgent(ctx, f.agentA.ID)
 		require.NoError(t, err)
-		a.DeletedAt = time.Now().UTC()
-		require.NoError(t, f.s.UpdateAgent(ctx, a))
+		markAgentSoftDeletedAt(t, ctx, f.s, a.ID, time.Now().UTC())
 		require.False(t, f.held(f.agentA.ID))
 		requireStandingReason(t, f.srv.agentStanding(ctx, f.agentA.ID), standingReasonAgentDeleted)
 

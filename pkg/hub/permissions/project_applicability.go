@@ -60,9 +60,12 @@ var ProjectTargetApplicability = map[string]bool{
 	"project.set_messaging_policy": true, "project.clone": false, "project.list": false,
 	"project.manage_message_policies": true, "project.read_message_policies": true,
 	"project.manage_system_one_instances": true,
+	"system_one.evaluate":                 true,
 	"project.manage_visitors":             true, "project.manage_pre_start_hooks": true,
 	// project.chat_post targets an existing project's chat threads.
 	"project.chat_post": true,
+	// project.trajectory.read targets an existing project's raw trajectory segments.
+	"project.trajectory.read": true,
 
 	// skill.* — create/read/update/delete/list can target a project-scoped
 	// skill; *_global and register are explicitly hub-catalog actions.
@@ -153,6 +156,7 @@ var ProjectTargetApplicability = map[string]bool{
 	"hub.federation.read": false, "hub.federation.update": false,
 	"hub.teams_manifest.read": false, "hub.teams_manifest.update": false,
 	"hub.validate.execute": false, "hub.github_app.read": false, "hub.github_app.update": false,
+	"hub.jira.read": false, "hub.jira.update": false,
 	"hub.metrics.read": false, "hub.audit.read": false,
 	"hub.env_vars.read": false,
 
@@ -255,9 +259,12 @@ var PermissionAllowedBoundaries = map[string][]BoundaryKind{
 	"project.manage": {BoundaryKindProject, BoundaryKindHub}, "project.clone": {BoundaryKindProject, BoundaryKindHub}, "project.set_messaging_policy": {BoundaryKindProject, BoundaryKindHub},
 	"project.manage_message_policies": {BoundaryKindProject, BoundaryKindHub}, "project.read_message_policies": {BoundaryKindProject, BoundaryKindHub},
 	"project.manage_system_one_instances": {BoundaryKindProject, BoundaryKindHub},
+	"system_one.evaluate":                 {BoundaryKindProject, BoundaryKindHub},
 	// project.chat_post's selector targets an existing project, like
 	// project.set_messaging_policy.
 	"project.chat_post": {BoundaryKindProject, BoundaryKindHub},
+	// project.trajectory.read targets an existing project's trajectories.
+	"project.trajectory.read": {BoundaryKindProject, BoundaryKindHub},
 	// project.list's selector lists projects on either boundary; a project
 	// token lists only its boundary project.
 	"project.list": {BoundaryKindProject, BoundaryKindHub},
@@ -355,6 +362,7 @@ var PermissionAllowedBoundaries = map[string][]BoundaryKind{
 	"hub.integrations.read": {BoundaryKindHub}, "hub.integrations.update": {BoundaryKindHub},
 	"hub.teams_manifest.read": {BoundaryKindHub}, "hub.diagnostics.read": {BoundaryKindHub},
 	"hub.github_app.read": {BoundaryKindHub}, "hub.github_app.update": {BoundaryKindHub},
+	"hub.jira.read":  {BoundaryKindHub},
 	"hub.audit.read": {BoundaryKindHub},
 
 	// quota.* administer hub-wide limits, entitlements and usage, so their
@@ -454,8 +462,11 @@ var SupportedTargetClasses = map[string][]TargetClassKind{
 	"project.manage": {TargetClassKindProjectScoped}, "project.clone": {TargetClassKindHubResource}, "project.set_messaging_policy": {TargetClassKindProjectScoped},
 	"project.manage_message_policies": {TargetClassKindProjectScoped}, "project.read_message_policies": {TargetClassKindProjectScoped},
 	"project.manage_system_one_instances": {TargetClassKindProjectScoped},
+	"system_one.evaluate":                 {TargetClassKindProjectScoped},
 	// project.chat_post targets an existing project's chat threads.
 	"project.chat_post": {TargetClassKindProjectScoped},
+	// project.trajectory.read targets an existing project's trajectories.
+	"project.trajectory.read": {TargetClassKindProjectScoped},
 	// project.list is a hub-level collection action (false in
 	// ProjectTargetApplicability), so hub-boundary mint needs a system grant.
 	"project.list": {TargetClassKindHubResource},
@@ -591,6 +602,7 @@ var SupportedTargetClasses = map[string][]TargetClassKind{
 	"hub.integrations.read": {TargetClassKindHubResource}, "hub.integrations.update": {TargetClassKindHubResource},
 	"hub.teams_manifest.read": {TargetClassKindHubResource}, "hub.diagnostics.read": {TargetClassKindHubResource},
 	"hub.github_app.read": {TargetClassKindHubResource}, "hub.github_app.update": {TargetClassKindHubResource},
+	"hub.jira.read":  {TargetClassKindHubResource},
 	"hub.audit.read": {TargetClassKindHubResource},
 
 	// quota.* target the hub-wide quota records.

@@ -104,6 +104,27 @@ func (_u *TrajectorySegmentUpdate) AddCompressedSize(v int64) *TrajectorySegment
 	return _u
 }
 
+// SetChargedBytes sets the "charged_bytes" field.
+func (_u *TrajectorySegmentUpdate) SetChargedBytes(v int64) *TrajectorySegmentUpdate {
+	_u.mutation.ResetChargedBytes()
+	_u.mutation.SetChargedBytes(v)
+	return _u
+}
+
+// SetNillableChargedBytes sets the "charged_bytes" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdate) SetNillableChargedBytes(v *int64) *TrajectorySegmentUpdate {
+	if v != nil {
+		_u.SetChargedBytes(*v)
+	}
+	return _u
+}
+
+// AddChargedBytes adds value to the "charged_bytes" field.
+func (_u *TrajectorySegmentUpdate) AddChargedBytes(v int64) *TrajectorySegmentUpdate {
+	_u.mutation.AddChargedBytes(v)
+	return _u
+}
+
 // SetCompressedSha256 sets the "compressed_sha256" field.
 func (_u *TrajectorySegmentUpdate) SetCompressedSha256(v string) *TrajectorySegmentUpdate {
 	_u.mutation.SetCompressedSha256(v)
@@ -149,6 +170,87 @@ func (_u *TrajectorySegmentUpdate) SetNillableSessionID(v *string) *TrajectorySe
 // ClearSessionID clears the value of the "session_id" field.
 func (_u *TrajectorySegmentUpdate) ClearSessionID() *TrajectorySegmentUpdate {
 	_u.mutation.ClearSessionID()
+	return _u
+}
+
+// SetArtifactSize sets the "artifact_size" field.
+func (_u *TrajectorySegmentUpdate) SetArtifactSize(v int64) *TrajectorySegmentUpdate {
+	_u.mutation.ResetArtifactSize()
+	_u.mutation.SetArtifactSize(v)
+	return _u
+}
+
+// SetNillableArtifactSize sets the "artifact_size" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdate) SetNillableArtifactSize(v *int64) *TrajectorySegmentUpdate {
+	if v != nil {
+		_u.SetArtifactSize(*v)
+	}
+	return _u
+}
+
+// AddArtifactSize adds value to the "artifact_size" field.
+func (_u *TrajectorySegmentUpdate) AddArtifactSize(v int64) *TrajectorySegmentUpdate {
+	_u.mutation.AddArtifactSize(v)
+	return _u
+}
+
+// ClearArtifactSize clears the value of the "artifact_size" field.
+func (_u *TrajectorySegmentUpdate) ClearArtifactSize() *TrajectorySegmentUpdate {
+	_u.mutation.ClearArtifactSize()
+	return _u
+}
+
+// SetArtifactSha256 sets the "artifact_sha256" field.
+func (_u *TrajectorySegmentUpdate) SetArtifactSha256(v string) *TrajectorySegmentUpdate {
+	_u.mutation.SetArtifactSha256(v)
+	return _u
+}
+
+// SetNillableArtifactSha256 sets the "artifact_sha256" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdate) SetNillableArtifactSha256(v *string) *TrajectorySegmentUpdate {
+	if v != nil {
+		_u.SetArtifactSha256(*v)
+	}
+	return _u
+}
+
+// ClearArtifactSha256 clears the value of the "artifact_sha256" field.
+func (_u *TrajectorySegmentUpdate) ClearArtifactSha256() *TrajectorySegmentUpdate {
+	_u.mutation.ClearArtifactSha256()
+	return _u
+}
+
+// SetSnapshotMethod sets the "snapshot_method" field.
+func (_u *TrajectorySegmentUpdate) SetSnapshotMethod(v string) *TrajectorySegmentUpdate {
+	_u.mutation.SetSnapshotMethod(v)
+	return _u
+}
+
+// SetNillableSnapshotMethod sets the "snapshot_method" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdate) SetNillableSnapshotMethod(v *string) *TrajectorySegmentUpdate {
+	if v != nil {
+		_u.SetSnapshotMethod(*v)
+	}
+	return _u
+}
+
+// ClearSnapshotMethod clears the value of the "snapshot_method" field.
+func (_u *TrajectorySegmentUpdate) ClearSnapshotMethod() *TrajectorySegmentUpdate {
+	_u.mutation.ClearSnapshotMethod()
+	return _u
+}
+
+// SetUploadSource sets the "upload_source" field.
+func (_u *TrajectorySegmentUpdate) SetUploadSource(v string) *TrajectorySegmentUpdate {
+	_u.mutation.SetUploadSource(v)
+	return _u
+}
+
+// SetNillableUploadSource sets the "upload_source" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdate) SetNillableUploadSource(v *string) *TrajectorySegmentUpdate {
+	if v != nil {
+		_u.SetUploadSource(*v)
+	}
 	return _u
 }
 
@@ -283,9 +385,19 @@ func (_u *TrajectorySegmentUpdate) check() error {
 			return &ValidationError{Name: "compressed_size", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.compressed_size": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.ChargedBytes(); ok {
+		if err := trajectorysegment.ChargedBytesValidator(v); err != nil {
+			return &ValidationError{Name: "charged_bytes", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.charged_bytes": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.CompressedSha256(); ok {
 		if err := trajectorysegment.CompressedSha256Validator(v); err != nil {
 			return &ValidationError{Name: "compressed_sha256", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.compressed_sha256": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.UploadSource(); ok {
+		if err := trajectorysegment.UploadSourceValidator(v); err != nil {
+			return &ValidationError{Name: "upload_source", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.upload_source": %w`, err)}
 		}
 	}
 	if v, ok := _u.mutation.Status(); ok {
@@ -334,6 +446,12 @@ func (_u *TrajectorySegmentUpdate) sqlSave(ctx context.Context) (_node int, err 
 	if value, ok := _u.mutation.AddedCompressedSize(); ok {
 		_spec.AddField(trajectorysegment.FieldCompressedSize, field.TypeInt64, value)
 	}
+	if value, ok := _u.mutation.ChargedBytes(); ok {
+		_spec.SetField(trajectorysegment.FieldChargedBytes, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedChargedBytes(); ok {
+		_spec.AddField(trajectorysegment.FieldChargedBytes, field.TypeInt64, value)
+	}
 	if value, ok := _u.mutation.CompressedSha256(); ok {
 		_spec.SetField(trajectorysegment.FieldCompressedSha256, field.TypeString, value)
 	}
@@ -345,6 +463,30 @@ func (_u *TrajectorySegmentUpdate) sqlSave(ctx context.Context) (_node int, err 
 	}
 	if _u.mutation.SessionIDCleared() {
 		_spec.ClearField(trajectorysegment.FieldSessionID, field.TypeString)
+	}
+	if value, ok := _u.mutation.ArtifactSize(); ok {
+		_spec.SetField(trajectorysegment.FieldArtifactSize, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedArtifactSize(); ok {
+		_spec.AddField(trajectorysegment.FieldArtifactSize, field.TypeInt64, value)
+	}
+	if _u.mutation.ArtifactSizeCleared() {
+		_spec.ClearField(trajectorysegment.FieldArtifactSize, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.ArtifactSha256(); ok {
+		_spec.SetField(trajectorysegment.FieldArtifactSha256, field.TypeString, value)
+	}
+	if _u.mutation.ArtifactSha256Cleared() {
+		_spec.ClearField(trajectorysegment.FieldArtifactSha256, field.TypeString)
+	}
+	if value, ok := _u.mutation.SnapshotMethod(); ok {
+		_spec.SetField(trajectorysegment.FieldSnapshotMethod, field.TypeString, value)
+	}
+	if _u.mutation.SnapshotMethodCleared() {
+		_spec.ClearField(trajectorysegment.FieldSnapshotMethod, field.TypeString)
+	}
+	if value, ok := _u.mutation.UploadSource(); ok {
+		_spec.SetField(trajectorysegment.FieldUploadSource, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.ManifestPath(); ok {
 		_spec.SetField(trajectorysegment.FieldManifestPath, field.TypeString, value)
@@ -463,6 +605,27 @@ func (_u *TrajectorySegmentUpdateOne) AddCompressedSize(v int64) *TrajectorySegm
 	return _u
 }
 
+// SetChargedBytes sets the "charged_bytes" field.
+func (_u *TrajectorySegmentUpdateOne) SetChargedBytes(v int64) *TrajectorySegmentUpdateOne {
+	_u.mutation.ResetChargedBytes()
+	_u.mutation.SetChargedBytes(v)
+	return _u
+}
+
+// SetNillableChargedBytes sets the "charged_bytes" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdateOne) SetNillableChargedBytes(v *int64) *TrajectorySegmentUpdateOne {
+	if v != nil {
+		_u.SetChargedBytes(*v)
+	}
+	return _u
+}
+
+// AddChargedBytes adds value to the "charged_bytes" field.
+func (_u *TrajectorySegmentUpdateOne) AddChargedBytes(v int64) *TrajectorySegmentUpdateOne {
+	_u.mutation.AddChargedBytes(v)
+	return _u
+}
+
 // SetCompressedSha256 sets the "compressed_sha256" field.
 func (_u *TrajectorySegmentUpdateOne) SetCompressedSha256(v string) *TrajectorySegmentUpdateOne {
 	_u.mutation.SetCompressedSha256(v)
@@ -508,6 +671,87 @@ func (_u *TrajectorySegmentUpdateOne) SetNillableSessionID(v *string) *Trajector
 // ClearSessionID clears the value of the "session_id" field.
 func (_u *TrajectorySegmentUpdateOne) ClearSessionID() *TrajectorySegmentUpdateOne {
 	_u.mutation.ClearSessionID()
+	return _u
+}
+
+// SetArtifactSize sets the "artifact_size" field.
+func (_u *TrajectorySegmentUpdateOne) SetArtifactSize(v int64) *TrajectorySegmentUpdateOne {
+	_u.mutation.ResetArtifactSize()
+	_u.mutation.SetArtifactSize(v)
+	return _u
+}
+
+// SetNillableArtifactSize sets the "artifact_size" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdateOne) SetNillableArtifactSize(v *int64) *TrajectorySegmentUpdateOne {
+	if v != nil {
+		_u.SetArtifactSize(*v)
+	}
+	return _u
+}
+
+// AddArtifactSize adds value to the "artifact_size" field.
+func (_u *TrajectorySegmentUpdateOne) AddArtifactSize(v int64) *TrajectorySegmentUpdateOne {
+	_u.mutation.AddArtifactSize(v)
+	return _u
+}
+
+// ClearArtifactSize clears the value of the "artifact_size" field.
+func (_u *TrajectorySegmentUpdateOne) ClearArtifactSize() *TrajectorySegmentUpdateOne {
+	_u.mutation.ClearArtifactSize()
+	return _u
+}
+
+// SetArtifactSha256 sets the "artifact_sha256" field.
+func (_u *TrajectorySegmentUpdateOne) SetArtifactSha256(v string) *TrajectorySegmentUpdateOne {
+	_u.mutation.SetArtifactSha256(v)
+	return _u
+}
+
+// SetNillableArtifactSha256 sets the "artifact_sha256" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdateOne) SetNillableArtifactSha256(v *string) *TrajectorySegmentUpdateOne {
+	if v != nil {
+		_u.SetArtifactSha256(*v)
+	}
+	return _u
+}
+
+// ClearArtifactSha256 clears the value of the "artifact_sha256" field.
+func (_u *TrajectorySegmentUpdateOne) ClearArtifactSha256() *TrajectorySegmentUpdateOne {
+	_u.mutation.ClearArtifactSha256()
+	return _u
+}
+
+// SetSnapshotMethod sets the "snapshot_method" field.
+func (_u *TrajectorySegmentUpdateOne) SetSnapshotMethod(v string) *TrajectorySegmentUpdateOne {
+	_u.mutation.SetSnapshotMethod(v)
+	return _u
+}
+
+// SetNillableSnapshotMethod sets the "snapshot_method" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdateOne) SetNillableSnapshotMethod(v *string) *TrajectorySegmentUpdateOne {
+	if v != nil {
+		_u.SetSnapshotMethod(*v)
+	}
+	return _u
+}
+
+// ClearSnapshotMethod clears the value of the "snapshot_method" field.
+func (_u *TrajectorySegmentUpdateOne) ClearSnapshotMethod() *TrajectorySegmentUpdateOne {
+	_u.mutation.ClearSnapshotMethod()
+	return _u
+}
+
+// SetUploadSource sets the "upload_source" field.
+func (_u *TrajectorySegmentUpdateOne) SetUploadSource(v string) *TrajectorySegmentUpdateOne {
+	_u.mutation.SetUploadSource(v)
+	return _u
+}
+
+// SetNillableUploadSource sets the "upload_source" field if the given value is not nil.
+func (_u *TrajectorySegmentUpdateOne) SetNillableUploadSource(v *string) *TrajectorySegmentUpdateOne {
+	if v != nil {
+		_u.SetUploadSource(*v)
+	}
 	return _u
 }
 
@@ -655,9 +899,19 @@ func (_u *TrajectorySegmentUpdateOne) check() error {
 			return &ValidationError{Name: "compressed_size", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.compressed_size": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.ChargedBytes(); ok {
+		if err := trajectorysegment.ChargedBytesValidator(v); err != nil {
+			return &ValidationError{Name: "charged_bytes", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.charged_bytes": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.CompressedSha256(); ok {
 		if err := trajectorysegment.CompressedSha256Validator(v); err != nil {
 			return &ValidationError{Name: "compressed_sha256", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.compressed_sha256": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.UploadSource(); ok {
+		if err := trajectorysegment.UploadSourceValidator(v); err != nil {
+			return &ValidationError{Name: "upload_source", err: fmt.Errorf(`ent: validator failed for field "TrajectorySegment.upload_source": %w`, err)}
 		}
 	}
 	if v, ok := _u.mutation.Status(); ok {
@@ -723,6 +977,12 @@ func (_u *TrajectorySegmentUpdateOne) sqlSave(ctx context.Context) (_node *Traje
 	if value, ok := _u.mutation.AddedCompressedSize(); ok {
 		_spec.AddField(trajectorysegment.FieldCompressedSize, field.TypeInt64, value)
 	}
+	if value, ok := _u.mutation.ChargedBytes(); ok {
+		_spec.SetField(trajectorysegment.FieldChargedBytes, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedChargedBytes(); ok {
+		_spec.AddField(trajectorysegment.FieldChargedBytes, field.TypeInt64, value)
+	}
 	if value, ok := _u.mutation.CompressedSha256(); ok {
 		_spec.SetField(trajectorysegment.FieldCompressedSha256, field.TypeString, value)
 	}
@@ -734,6 +994,30 @@ func (_u *TrajectorySegmentUpdateOne) sqlSave(ctx context.Context) (_node *Traje
 	}
 	if _u.mutation.SessionIDCleared() {
 		_spec.ClearField(trajectorysegment.FieldSessionID, field.TypeString)
+	}
+	if value, ok := _u.mutation.ArtifactSize(); ok {
+		_spec.SetField(trajectorysegment.FieldArtifactSize, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedArtifactSize(); ok {
+		_spec.AddField(trajectorysegment.FieldArtifactSize, field.TypeInt64, value)
+	}
+	if _u.mutation.ArtifactSizeCleared() {
+		_spec.ClearField(trajectorysegment.FieldArtifactSize, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.ArtifactSha256(); ok {
+		_spec.SetField(trajectorysegment.FieldArtifactSha256, field.TypeString, value)
+	}
+	if _u.mutation.ArtifactSha256Cleared() {
+		_spec.ClearField(trajectorysegment.FieldArtifactSha256, field.TypeString)
+	}
+	if value, ok := _u.mutation.SnapshotMethod(); ok {
+		_spec.SetField(trajectorysegment.FieldSnapshotMethod, field.TypeString, value)
+	}
+	if _u.mutation.SnapshotMethodCleared() {
+		_spec.ClearField(trajectorysegment.FieldSnapshotMethod, field.TypeString)
+	}
+	if value, ok := _u.mutation.UploadSource(); ok {
+		_spec.SetField(trajectorysegment.FieldUploadSource, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.ManifestPath(); ok {
 		_spec.SetField(trajectorysegment.FieldManifestPath, field.TypeString, value)

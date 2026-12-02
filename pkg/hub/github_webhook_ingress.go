@@ -16,15 +16,13 @@ package hub
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"log/slog"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -32,13 +30,13 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/durablequeue"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
-	githubtrigger "github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/github"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 )
 
-// GitHub App content-event ingress rate-limit, header, status, and audit
-// constants (Stage 3 design §4.1–§4.4).
+// GitHub App content-event ingress rate-limit, header, and audit constants
+// (Stage 3 design §4.1–§4.4).
 const (
 	GitHubWebhookVerifiedRatePerSecond = 100.0
 	GitHubWebhookVerifiedBurst         = 500
@@ -46,60 +44,23 @@ const (
 	GitHubAuditEventRejected              = "trigger.github.rejected"
 	GitHubAuditRejectReasonTargetMismatch = "target_mismatch"
 
-	GitHubWebhookStatusQueued              = "queued"
-	GitHubWebhookStatusDuplicate           = "duplicate"
-	GitHubWebhookStatusSkipped             = "skipped"
-	GitHubWebhookStatusIgnored             = "ignored"
-	GitHubWebhookStatusUnknownInstallation = "unknown_installation"
-	GitHubWebhookStatusNoProject           = "no_project"
-	GitHubWebhookStatusError               = "error"
-
-	GitHubWebhookSkipReasonQueueFull         = "queue_full"
-	GitHubWebhookSkipReasonAttributesCeiling = "attributes_ceiling"
-	GitHubWebhookSkipReasonInvalidEvent      = "invalid_event"
-
-	GitHubWebhookRoutingRoutedToPrimary = "routed_to_primary"
-	GitHubWebhookRoutingStalePrimary    = "stale_primary"
+	sourceEventSkipReasonQueueFull    = "queue_full"
+	sourceEventSkipReasonInvalidEvent = "invalid_event"
 
 	githubTargetMismatchAuditInterval = time.Minute
 	githubStalePrimaryWarnInterval    = time.Hour
 	githubUnknownIdentityWarnInterval = time.Hour
 	maxGitHubStalePrimaryWarnEntries  = 4096
 	githubCandidateProjectsPageSize   = 200
-	maxGitHubStoredUserAgentBytes     = 512
-	maxGitHubStoredHeaderBytes        = 256
+	maxSourceStoredUserAgentBytes     = 512
+	maxSourceStoredHeaderBytes        = 256
 )
 
 var (
-	errGitHubDuplicateDelivery       = errors.New("duplicate github webhook delivery")
-	errGitHubProjectQueueFull        = errors.New("github trigger event queue full for project")
-	errGitHubMissingPendingCounterTx = errors.New("transaction store does not implement DurableQueuePendingCounter")
+	errSourceDuplicateDelivery       = errors.New("duplicate source webhook delivery")
+	errSourceProjectQueueFull        = errors.New("source trigger event queue full for project")
+	errSourceMissingPendingCounterTx = errors.New("transaction store does not implement DurableQueuePendingCounter")
 )
-
-// GitHubWebhookProjectEvent reports the per-project outcome of an accepted
-// GitHub content webhook delivery (§4.1 step 10).
-type GitHubWebhookProjectEvent struct {
-	ProjectID string `json:"project_id"`
-	EventID   string `json:"event_id"`
-	Status    string `json:"status"`
-}
-
-// GitHubWebhookSkippedProject reports a candidate project whose event was not
-// persisted during fan-out (§4.1 steps 8–10).
-type GitHubWebhookSkippedProject struct {
-	ProjectID string `json:"project_id"`
-	Reason    string `json:"reason"`
-}
-
-// GitHubWebhookAcceptedResponse is the HTTP 202 response payload returned for
-// verified GitHub App content-event deliveries (§4.1 steps 5–10).
-type GitHubWebhookAcceptedResponse struct {
-	Status          string                        `json:"status"`
-	Reason          string                        `json:"reason,omitempty"`
-	Delivery        string                        `json:"delivery,omitempty"`
-	Events          []GitHubWebhookProjectEvent   `json:"events,omitempty"`
-	SkippedProjects []GitHubWebhookSkippedProject `json:"skipped_projects,omitempty"`
-}
 
 type githubStalePrimaryKey struct {
 	installationID int64
@@ -117,8 +78,8 @@ type githubReceiptAuditRecord struct {
 	Routing            string
 	BypassedProjectIDs []string
 	ProjectIDs         []string
-	Events             []GitHubWebhookProjectEvent
-	SkippedProjects    []GitHubWebhookSkippedProject
+	Events             []source.AcceptedEvent
+	SkippedProjects    []source.SkippedTarget
 }
 
 // githubWebhookIngressState holds the per-Server verified token bucket,
@@ -137,18 +98,15 @@ type githubWebhookIngressState struct {
 	lastTargetMismatchAudit    time.Time
 	suppressedTargetMismatches int
 
+	lastSigFailureAudit   time.Time
+	suppressedSigFailures int
+
 	stalePrimaryWarns       map[githubStalePrimaryKey]time.Time
 	lastUnknownIdentityWarn time.Time
 
 	nowFn       func() time.Time
 	auditLogger *slog.Logger
 	warnLogger  *slog.Logger
-
-	// In-process outcome counters read by unit tests; placeholders for the G7
-	// Prometheus counter scion_trigger_github_deliveries_total{result} (§15 G7).
-	selfIgnoredCount    atomic.Int64
-	targetMismatchCount atomic.Int64
-	rateLimitedCount    atomic.Int64
 }
 
 func (st *githubWebhookIngressState) now() time.Time {
@@ -210,8 +168,6 @@ func (st *githubWebhookIngressState) allowVerified(now time.Time) bool {
 }
 
 func (st *githubWebhookIngressState) recordTargetMismatchAudit(ctx context.Context, now time.Time) {
-	st.targetMismatchCount.Add(1)
-
 	st.mu.Lock()
 	if !st.lastTargetMismatchAudit.IsZero() && now.Sub(st.lastTargetMismatchAudit) < githubTargetMismatchAuditInterval {
 		st.suppressedTargetMismatches++
@@ -238,6 +194,41 @@ func (st *githubWebhookIngressState) recordTargetMismatchAudit(ctx context.Conte
 		attrs = append(attrs, slog.String(logging.AttrRequestID, reqID))
 	}
 	l.LogAttrs(ctx, slog.LevelWarn, GitHubAuditEventRejected, attrs...)
+}
+
+func (st *githubWebhookIngressState) recordSignatureFailureAudit(ctx context.Context, now time.Time, reason string) {
+	reason = trigger.NormalizeSignatureFailureReason(reason)
+	if reason == "" {
+		reason = trigger.SignatureFailureReasonMismatch
+	}
+
+	st.mu.Lock()
+	if !st.lastSigFailureAudit.IsZero() && now.Sub(st.lastSigFailureAudit) < githubTargetMismatchAuditInterval {
+		st.suppressedSigFailures++
+		st.mu.Unlock()
+		return
+	}
+	suppressed := st.suppressedSigFailures
+	st.suppressedSigFailures = 0
+	st.lastSigFailureAudit = now
+	l := st.auditLogger
+	st.mu.Unlock()
+
+	if l == nil {
+		l = logging.Subsystem("hub.audit")
+	}
+	attrs := []slog.Attr{
+		slog.String("event_type", trigger.AuditEventSignatureFailed),
+		slog.String("source_kind", store.TriggerSourceKindGitHub),
+		slog.String("reason", reason),
+	}
+	if suppressed > 0 {
+		attrs = append(attrs, slog.Int("suppressed_count", suppressed))
+	}
+	if reqID := logging.RequestIDFromContext(ctx); reqID != "" {
+		attrs = append(attrs, slog.String(logging.AttrRequestID, reqID))
+	}
+	l.LogAttrs(ctx, slog.LevelWarn, trigger.AuditEventSignatureFailed, attrs...)
 }
 
 func (st *githubWebhookIngressState) maybeWarnStalePrimary(installationID int64, repo string, now time.Time) {
@@ -283,7 +274,7 @@ func (st *githubWebhookIngressState) maybeWarnStalePrimary(installationID int64,
 	l.Warn("GitHub trigger primary project is stale; fanning out to all candidate projects",
 		"installation_id", installationID,
 		"repo", repo,
-		"routing", GitHubWebhookRoutingStalePrimary,
+		"routing", source.RoutingStalePrimary,
 	)
 }
 
@@ -305,11 +296,14 @@ func (st *githubWebhookIngressState) maybeWarnUnknownAppIdentity(appID int64, no
 	)
 }
 
-func (st *githubWebhookIngressState) recordReceiptAudit(ctx context.Context, rec githubReceiptAuditRecord) {
+func (st *githubWebhookIngressState) recordReceiptAuditWithKind(ctx context.Context, sourceKind string, rec githubReceiptAuditRecord) {
+	if sourceKind == "" {
+		sourceKind = store.TriggerSourceKindGitHub
+	}
 	l := st.auditLog()
 	attrs := []slog.Attr{
 		slog.String("event_type", trigger.AuditEventReceived),
-		slog.String("source_kind", store.TriggerSourceKindGitHub),
+		slog.String("source_kind", sourceKind),
 		slog.String("delivery", rec.Delivery),
 		slog.String("event", rec.Event),
 		slog.Int("payload_bytes", rec.PayloadBytes),
@@ -345,266 +339,86 @@ func (st *githubWebhookIngressState) recordReceiptAudit(ctx context.Context, rec
 	l.LogAttrs(ctx, slog.LevelInfo, trigger.AuditEventReceived, attrs...)
 }
 
-// handleGitHubContentWebhook executes Stage 3 design §4.1 steps 1–10 for
-// signature-verified GitHub App content-event deliveries after handleGitHubWebhook
-// has checked githubTriggersEnabled() in step 0.
-func (s *Server) handleGitHubContentWebhook(w http.ResponseWriter, r *http.Request, eventType, deliveryID string, body []byte) {
-	ctx := r.Context()
-	now := s.githubWebhookIngress.now().UTC()
+// sourceEventSink implements source.EventSink for app-shaped webhook sources:
+// per-target transaction (quota lock, dedup by key and body SHA-256, pending
+// cap, trigger_events insert + durablequeue Enqueue) and post-commit wake.
+// The source kind is taken from ev.SourceKind, which RouteDeps.ServeHTTP sets
+// from RouteDeps.Kind as the single source of truth.
+type sourceEventSink struct {
+	srv *Server
+}
 
-	// Step 1: X-GitHub-Hook-Installation-Target-Type == "integration" and
-	// X-GitHub-Hook-Installation-Target-ID == <configured AppID>.
-	s.mu.RLock()
-	appID := s.config.GitHubAppConfig.AppID
-	s.mu.RUnlock()
+var _ source.EventSink = (*sourceEventSink)(nil)
 
-	if !githubtrigger.WebhookTargetMatches(r.Header, appID) {
-		s.githubWebhookIngress.recordTargetMismatchAudit(ctx, now)
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "wrong target", nil)
-		return
+func (sink *sourceEventSink) EnqueueForTargets(ctx context.Context, ev source.Event, bodySHA256 string, targets []source.Target) ([]source.TargetResult, error) {
+	if sink == nil || sink.srv == nil || sink.srv.store == nil {
+		return nil, source.ErrUnavailable
 	}
-
-	// Step 2: event family in Stage 3 table else 200 ignored; X-GitHub-Delivery
-	// present, <= 64 bytes, and GUID-shaped (8-4-4-4-12 hex).
-	if len(r.Header.Values("X-GitHub-Event")) != 1 {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid event header", nil)
-		return
-	}
-	if !githubtrigger.IsSupportedEvent(eventType) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "event": eventType})
-		return
-	}
-	if len(r.Header.Values("X-GitHub-Delivery")) != 1 || !githubtrigger.IsDeliveryGUID(deliveryID) {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid delivery id", nil)
-		return
-	}
-	deliveryID = strings.ToLower(deliveryID)
-
-	// Step 3: hub-wide verified bucket for GitHub (100/s burst 500, no IP keying).
-	if !s.githubWebhookIngress.allowVerified(now) {
-		s.githubWebhookIngress.rateLimitedCount.Add(1)
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable, "rate limit exceeded", nil)
-		return
-	}
-
-	// Compute the signed raw-body SHA-256 before normalisation (Stage 3 rev 1.8
-	// §4.3/§4.4): deduplicating on (project_id, source_kind, body_sha256) blocks
-	// fresh-GUID replays of a captured signed body while leaving GitHub's manual
-	// Redeliver (identical bytes) classified as duplicate.
-	rawBodySum := sha256.Sum256(body)
-	rawBodySHA256 := hex.EncodeToString(rawBodySum[:])
-
-	// Step 4: normalise once from the raw JSON payload (pure, no DB or network
-	// I/O). Envelope errors (malformed JSON/UTF-8/NUL, missing or invalid
-	// action, installation.id, repository.full_name, sender, or
-	// performed_via_github_app) leave normRes.InstallationID == 0 and fail with
-	// 400 immediately; family/subject/ceiling errors populate normRes's routing
-	// fields and hold normErr until step 8 to preserve the §4.1 refusal order.
-	peekSlug, peekAliases, hadSlug := s.peekGitHubAppMentionIdentities()
-	normRes, normErr := githubtrigger.Normalize(eventType, deliveryID, body, githubtrigger.Options{
-		AppSlug:        peekSlug,
-		MentionAliases: peekAliases,
-		ReceivedAt:     now,
-	})
-	if normRes.InstallationID <= 0 {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid payload", nil)
-		return
-	}
-
-	if s.store == nil {
-		writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable, "trigger store is not available", nil)
-		return
-	}
-
-	// Step 5: installation lookup — must exist and have status == active.
-	inst, err := s.store.GetGitHubInstallation(ctx, normRes.InstallationID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		slog.Error("GitHub trigger ingress installation lookup failed",
-			"installation_id", normRes.InstallationID,
-			"delivery_id", deliveryID,
-			"error", err,
-		)
-		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "internal server error", nil)
-		return
-	}
-	if errors.Is(err, store.ErrNotFound) || inst == nil || inst.Status != store.GitHubInstallationStatusActive {
-		s.githubWebhookIngress.recordReceiptAudit(ctx, githubReceiptAuditRecord{
-			Delivery:       deliveryID,
-			Event:          eventType,
-			Action:         normRes.Action,
-			InstallationID: normRes.InstallationID,
-			Repo:           normRes.RepoFullName,
-			PayloadBytes:   len(body),
-			Result:         GitHubWebhookStatusUnknownInstallation,
-		})
-		writeJSON(w, http.StatusAccepted, GitHubWebhookAcceptedResponse{
-			Status:   GitHubWebhookStatusUnknownInstallation,
-			Delivery: deliveryID,
-		})
-		return
-	}
-
-	// Step 6: own-App guard (§5.7) — drop deliveries when either sender matches
-	// <slug>[bot] (type Bot) OR, on an object-creating action, the created
-	// object's performed_via_github_app.id equals the configured AppID.
-	botLogin := s.GitHubAppBotLogin(ctx)
-	if botLogin == "" {
-		s.githubWebhookIngress.maybeWarnUnknownAppIdentity(appID, now)
-	}
-	if normRes.IsOwnAppActor(botLogin, appID) {
-		s.githubWebhookIngress.selfIgnoredCount.Add(1)
-		writeJSON(w, http.StatusAccepted, GitHubWebhookAcceptedResponse{
-			Status:   GitHubWebhookStatusIgnored,
-			Reason:   "self",
-			Delivery: deliveryID,
-		})
-		return
-	}
-
-	// Step 7: fan-out (§4.2 steps 1–4).
-	candidates, err := s.listGitHubInstallationCandidateProjects(ctx, inst.InstallationID, normRes.RepoFullName)
-	if err != nil {
-		slog.Error("GitHub trigger ingress project fan-out lookup failed",
-			"installation_id", inst.InstallationID,
-			"delivery_id", deliveryID,
-			"error", err,
-		)
-		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "internal server error", nil)
-		return
-	}
-	if len(candidates) == 0 {
-		s.githubWebhookIngress.recordReceiptAudit(ctx, githubReceiptAuditRecord{
-			Delivery:       deliveryID,
-			Event:          eventType,
-			Action:         normRes.Action,
-			InstallationID: inst.InstallationID,
-			Repo:           normRes.RepoFullName,
-			PayloadBytes:   len(body),
-			Result:         GitHubWebhookStatusNoProject,
-		})
-		writeJSON(w, http.StatusAccepted, GitHubWebhookAcceptedResponse{
-			Status:   GitHubWebhookStatusNoProject,
-			Delivery: deliveryID,
-		})
-		return
-	}
-
-	selected, bypassed, routingStatus := ApplyPrimaryRouting(candidates, inst.TriggerRouting, normRes.RepoFullName)
-	auditRouting := ""
-	switch routingStatus {
-	case GitHubTriggerRoutingStatusOK:
-		if len(bypassed) > 0 {
-			auditRouting = GitHubWebhookRoutingRoutedToPrimary
-		}
-	case GitHubTriggerRoutingStatusStalePrimary:
-		auditRouting = GitHubWebhookRoutingStalePrimary
-		s.githubWebhookIngress.maybeWarnStalePrimary(inst.InstallationID, normRes.RepoFullName, now)
-	}
-
-	selectedIDs := make([]string, len(selected))
-	for i := range selected {
-		selectedIDs[i] = selected[i].ID
-	}
-
-	// Step 8: finish command mention detection if step 6 lazily fetched GET /app
-	// on a cold slug cache, then handle any held normaliser error (§5, §10.2).
-	if !hadSlug {
-		appSlug, mentionAliases, _ := s.GitHubAppMentionIdentities(ctx)
-		if normErr == nil && appSlug != "" {
-			normErr = normRes.ApplyAppSlug(appSlug, mentionAliases)
-		}
-	}
-	if normErr != nil {
-		if errors.Is(normErr, githubtrigger.ErrAttributesCeilingExceeded) {
-			skipped := make([]GitHubWebhookSkippedProject, len(selected))
-			for i := range selected {
-				skipped[i] = GitHubWebhookSkippedProject{
-					ProjectID: selected[i].ID,
-					Reason:    GitHubWebhookSkipReasonAttributesCeiling,
-				}
-			}
-			s.githubWebhookIngress.recordReceiptAudit(ctx, githubReceiptAuditRecord{
-				Delivery:           deliveryID,
-				Event:              eventType,
-				Action:             normRes.Action,
-				InstallationID:     inst.InstallationID,
-				Repo:               normRes.RepoFullName,
-				PayloadBytes:       len(body),
-				Result:             GitHubWebhookStatusSkipped,
-				Routing:            auditRouting,
-				BypassedProjectIDs: bypassed,
-				ProjectIDs:         selectedIDs,
-				SkippedProjects:    skipped,
-			})
-			writeJSON(w, http.StatusAccepted, GitHubWebhookAcceptedResponse{
-				Status:          GitHubWebhookStatusSkipped,
-				Delivery:        deliveryID,
-				SkippedProjects: skipped,
-			})
-			return
-		}
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid payload", nil)
-		return
-	}
-
-	queue := s.TriggerEventQueue()
+	queue := sink.srv.TriggerEventQueue()
 	if queue == nil {
-		writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable, "trigger event queue is not available", nil)
-		return
+		return nil, source.ErrUnavailable
 	}
 
-	// Step 9: per-project tx (dedup before pending-cap check, pending cap < 5000,
-	// insert trigger_events + durablequeue Enqueue) and Wake after commit.
-	storedHeaders := sanitizeGitHubEventHeaders(githubtrigger.FilterHeaders(r.Header))
-	projectedPayload := string(normRes.Payload)
+	sourceKind := ev.SourceKind
+	if sourceKind == "" {
+		return nil, errors.New("source event sink: missing event source kind")
+	}
+	storedHeaders := sanitizeSourceEventHeaders(ev.Headers)
+	projectedPayload := string(ev.Payload)
+	receivedAt := ev.ReceivedAt
+	if receivedAt.IsZero() {
+		receivedAt = sink.srv.githubWebhookIngress.now().UTC()
+	}
 
 	var (
-		events    []GitHubWebhookProjectEvent
-		skipped   []GitHubWebhookSkippedProject
+		results   []source.TargetResult
 		anyQueued bool
 	)
 
-	for i := range selected {
-		proj := &selected[i]
-		ev := store.TriggerEvent{
+	for i := range targets {
+		tgt := &targets[i]
+		dedupKey := ""
+		if ev.DedupKey != "" && tgt.ProjectID != "" {
+			dedupKey = ev.DedupKey + "/" + tgt.ProjectID
+		}
+		storeEv := store.TriggerEvent{
 			ID:           uuid.NewString(),
-			ProjectID:    proj.ID,
-			SourceKind:   store.TriggerSourceKindGitHub,
-			SourceID:     normRes.SourceID,
-			Type:         normRes.Type,
-			Subject:      normRes.Subject,
-			DedupKey:     normRes.DedupKey(proj.ID),
-			BodySHA256:   rawBodySHA256,
-			OccurredAt:   normRes.OccurredAt,
-			ReceivedAt:   now,
-			Attributes:   maps.Clone(normRes.Attributes),
-			Lists:        copyTriggerStringListMap(normRes.Lists),
+			ProjectID:    tgt.ProjectID,
+			SourceKind:   sourceKind,
+			SourceID:     ev.SourceID,
+			Type:         ev.Type,
+			Subject:      ev.Subject,
+			DedupKey:     dedupKey,
+			BodySHA256:   bodySHA256,
+			OccurredAt:   ev.OccurredAt,
+			ReceivedAt:   receivedAt,
+			Attributes:   maps.Clone(ev.Attributes),
+			Lists:        copyTriggerStringListMap(ev.Lists),
 			Headers:      maps.Clone(storedHeaders),
 			Payload:      projectedPayload,
-			PayloadBytes: normRes.PayloadBytes,
+			PayloadBytes: ev.PayloadBytes,
 			Status:       store.TriggerEventStatusPending,
-			CreatedAt:    now,
+			CreatedAt:    receivedAt,
 		}
 
 		var dupEventID string
-		txErr := s.store.WithTx(ctx, func(tx store.Store) error {
-			if lErr := tx.LockTriggerQuota(ctx, proj.ID); lErr != nil {
+		txErr := sink.srv.store.WithTx(ctx, func(tx store.Store) error {
+			if lErr := tx.LockTriggerQuota(ctx, tgt.ProjectID); lErr != nil {
 				return lErr
 			}
-			existing, gErr := tx.GetTriggerEventByDedupKey(ctx, store.TriggerSourceKindGitHub, normRes.SourceID, ev.DedupKey)
+			existing, gErr := tx.GetTriggerEventByDedupKey(ctx, sourceKind, ev.SourceID, storeEv.DedupKey)
 			if gErr == nil && existing != nil {
 				dupEventID = existing.ID
-				return errGitHubDuplicateDelivery
+				return errSourceDuplicateDelivery
 			}
 			if gErr != nil && !errors.Is(gErr, store.ErrNotFound) {
 				return gErr
 			}
 
-			existingByBody, bErr := tx.GetTriggerEventByBodySHA256(ctx, proj.ID, store.TriggerSourceKindGitHub, ev.BodySHA256)
+			existingByBody, bErr := tx.GetTriggerEventByBodySHA256(ctx, tgt.ProjectID, sourceKind, storeEv.BodySHA256)
 			if bErr == nil && existingByBody != nil {
 				dupEventID = existingByBody.ID
-				return errGitHubDuplicateDelivery
+				return errSourceDuplicateDelivery
 			}
 			if bErr != nil && !errors.Is(bErr, store.ErrNotFound) {
 				return bErr
@@ -612,158 +426,211 @@ func (s *Server) handleGitHubContentWebhook(w http.ResponseWriter, r *http.Reque
 
 			txCounter, ok := tx.(store.DurableQueuePendingCounter)
 			if !ok {
-				return errGitHubMissingPendingCounterTx
+				return errSourceMissingPendingCounterTx
 			}
-			pending, cErr := txCounter.CountDurableQueuePending(ctx, trigger.EventQueueKind, proj.ID)
+			pending, cErr := txCounter.CountDurableQueuePending(ctx, trigger.EventQueueKind, tgt.ProjectID)
 			if cErr != nil {
 				return cErr
 			}
 			if pending >= trigger.MaxPendingEventsPerProject {
-				return errGitHubProjectQueueFull
+				return errSourceProjectQueueFull
 			}
 
-			_, enqErr := trigger.EnqueueEvent(ctx, tx, tx, queue, &ev)
+			_, enqErr := trigger.EnqueueEvent(ctx, tx, tx, queue, &storeEv)
 			return enqErr
 		})
 
 		if txErr == nil {
 			anyQueued = true
-			events = append(events, GitHubWebhookProjectEvent{
-				ProjectID: proj.ID,
-				EventID:   ev.ID,
-				Status:    GitHubWebhookStatusQueued,
+			results = append(results, source.TargetResult{
+				ProjectID: tgt.ProjectID,
+				EventID:   storeEv.ID,
+				Status:    source.TargetStatusQueued,
 			})
 			continue
 		}
 
-		if errors.Is(txErr, errGitHubProjectQueueFull) {
-			skipped = append(skipped, GitHubWebhookSkippedProject{
-				ProjectID: proj.ID,
-				Reason:    GitHubWebhookSkipReasonQueueFull,
+		if errors.Is(txErr, errSourceProjectQueueFull) {
+			results = append(results, source.TargetResult{
+				ProjectID: tgt.ProjectID,
+				Status:    source.TargetStatusSkipped,
+				Reason:    sourceEventSkipReasonQueueFull,
 			})
 			continue
 		}
 
 		if errors.Is(txErr, store.ErrInvalidInput) {
-			slog.Warn("Skipping GitHub trigger event rejected by store validation",
-				"project_id", proj.ID,
-				"installation_id", inst.InstallationID,
-				"delivery_id", deliveryID,
-				"reason", GitHubWebhookSkipReasonInvalidEvent,
+			slog.Warn("Skipping source trigger event rejected by store validation",
+				"source_kind", sourceKind,
+				"project_id", tgt.ProjectID,
+				"source_id", ev.SourceID,
+				"delivery_id", ev.DeliveryID,
+				"reason", sourceEventSkipReasonInvalidEvent,
 			)
-			skipped = append(skipped, GitHubWebhookSkippedProject{
-				ProjectID: proj.ID,
-				Reason:    GitHubWebhookSkipReasonInvalidEvent,
+			results = append(results, source.TargetResult{
+				ProjectID: tgt.ProjectID,
+				Status:    source.TargetStatusSkipped,
+				Reason:    sourceEventSkipReasonInvalidEvent,
 			})
 			continue
 		}
 
-		if errors.Is(txErr, errGitHubDuplicateDelivery) ||
+		if errors.Is(txErr, errSourceDuplicateDelivery) ||
 			(!errors.Is(txErr, durablequeue.ErrDuplicate) && errors.Is(txErr, store.ErrAlreadyExists)) {
 			if dupEventID == "" {
-				existing, gErr := s.store.GetTriggerEventByDedupKey(ctx, store.TriggerSourceKindGitHub, normRes.SourceID, ev.DedupKey)
-				if errors.Is(gErr, store.ErrNotFound) && ev.BodySHA256 != "" {
-					existing, gErr = s.store.GetTriggerEventByBodySHA256(ctx, proj.ID, store.TriggerSourceKindGitHub, ev.BodySHA256)
+				existing, gErr := sink.srv.store.GetTriggerEventByDedupKey(ctx, sourceKind, ev.SourceID, storeEv.DedupKey)
+				if errors.Is(gErr, store.ErrNotFound) && storeEv.BodySHA256 != "" {
+					existing, gErr = sink.srv.store.GetTriggerEventByBodySHA256(ctx, tgt.ProjectID, sourceKind, storeEv.BodySHA256)
 				}
 				if gErr != nil || existing == nil {
 					if anyQueued {
 						queue.Wake(trigger.EventQueueKind)
-						s.githubWebhookIngress.recordReceiptAudit(ctx, githubReceiptAuditRecord{
-							Delivery:           deliveryID,
-							Event:              eventType,
-							Action:             normRes.Action,
-							InstallationID:     inst.InstallationID,
-							Repo:               normRes.RepoFullName,
-							PayloadBytes:       len(body),
-							Result:             GitHubWebhookStatusError,
-							Routing:            auditRouting,
-							BypassedProjectIDs: bypassed,
-							ProjectIDs:         selectedIDs,
-							Events:             events,
-							SkippedProjects:    skipped,
-						})
 					}
-					slog.Error("Failed to resolve GitHub trigger event after unique conflict",
-						"project_id", proj.ID,
-						"installation_id", inst.InstallationID,
-						"delivery_id", deliveryID,
+					slog.Error("Failed to resolve source trigger event after unique conflict",
+						"source_kind", sourceKind,
+						"project_id", tgt.ProjectID,
+						"source_id", ev.SourceID,
+						"delivery_id", ev.DeliveryID,
 						"error", txErr,
 						"lookup_error", gErr,
 					)
-					writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to persist github trigger event", nil)
-					return
+					return results, txErr
 				}
 				dupEventID = existing.ID
 			}
-			events = append(events, GitHubWebhookProjectEvent{
-				ProjectID: proj.ID,
+			results = append(results, source.TargetResult{
+				ProjectID: tgt.ProjectID,
 				EventID:   dupEventID,
-				Status:    GitHubWebhookStatusDuplicate,
+				Status:    source.TargetStatusDuplicate,
 			})
 			continue
 		}
 
 		if anyQueued {
 			queue.Wake(trigger.EventQueueKind)
-			s.githubWebhookIngress.recordReceiptAudit(ctx, githubReceiptAuditRecord{
-				Delivery:           deliveryID,
-				Event:              eventType,
-				Action:             normRes.Action,
-				InstallationID:     inst.InstallationID,
-				Repo:               normRes.RepoFullName,
-				PayloadBytes:       len(body),
-				Result:             GitHubWebhookStatusError,
-				Routing:            auditRouting,
-				BypassedProjectIDs: bypassed,
-				ProjectIDs:         selectedIDs,
-				Events:             events,
-				SkippedProjects:    skipped,
-			})
 		}
-		slog.Error("Failed to persist GitHub trigger event",
-			"project_id", proj.ID,
-			"installation_id", inst.InstallationID,
-			"delivery_id", deliveryID,
+		slog.Error("Failed to persist source trigger event",
+			"source_kind", sourceKind,
+			"project_id", tgt.ProjectID,
+			"source_id", ev.SourceID,
+			"delivery_id", ev.DeliveryID,
 			"error", txErr,
 		)
-		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to persist github trigger event", nil)
-		return
+		return results, txErr
 	}
 
 	if anyQueued {
 		queue.Wake(trigger.EventQueueKind)
 	}
 
-	// Step 10: 202 response body + content-free trigger.event.received audit.
-	topStatus := GitHubWebhookStatusSkipped
-	switch {
-	case anyQueued:
-		topStatus = GitHubWebhookStatusQueued
-	case len(events) > 0:
-		topStatus = GitHubWebhookStatusDuplicate
+	return results, nil
+}
+
+type githubRouteLimiter struct {
+	st *githubWebhookIngressState
+}
+
+func (l githubRouteLimiter) Allow(now time.Time) bool {
+	return l.st.allowVerified(now)
+}
+
+type githubRouteAudit struct {
+	st *githubWebhookIngressState
+}
+
+func (a githubRouteAudit) RecordReceipt(ctx context.Context, rec source.ReceiptAuditRecord) {
+	var instID int64
+	if rec.InstallationID != "" {
+		if parsed, err := strconv.ParseInt(rec.InstallationID, 10, 64); err == nil && parsed > 0 {
+			instID = parsed
+		}
 	}
-
-	s.githubWebhookIngress.recordReceiptAudit(ctx, githubReceiptAuditRecord{
-		Delivery:           deliveryID,
-		Event:              eventType,
-		Action:             normRes.Action,
-		InstallationID:     inst.InstallationID,
-		Repo:               normRes.RepoFullName,
-		PayloadBytes:       len(body),
-		Result:             topStatus,
-		Routing:            auditRouting,
-		BypassedProjectIDs: bypassed,
-		ProjectIDs:         selectedIDs,
-		Events:             events,
-		SkippedProjects:    skipped,
+	a.st.recordReceiptAuditWithKind(ctx, rec.Kind, githubReceiptAuditRecord{
+		Delivery:           rec.Delivery,
+		Event:              rec.Event,
+		Action:             rec.Action,
+		InstallationID:     instID,
+		Repo:               rec.Resource,
+		PayloadBytes:       rec.PayloadBytes,
+		Result:             rec.Result,
+		Routing:            rec.Routing,
+		BypassedProjectIDs: rec.BypassedProjectIDs,
+		ProjectIDs:         rec.ProjectIDs,
+		Events:             rec.Events,
+		SkippedProjects:    rec.SkippedProjects,
 	})
+}
 
-	writeJSON(w, http.StatusAccepted, GitHubWebhookAcceptedResponse{
-		Status:          topStatus,
-		Delivery:        deliveryID,
-		Events:          events,
-		SkippedProjects: skipped,
+func (a githubRouteAudit) RecordSignatureFailure(ctx context.Context, now time.Time, reason string) {
+	a.st.recordSignatureFailureAudit(ctx, now, reason)
+}
+
+func (a githubRouteAudit) RecordTargetMismatch(ctx context.Context, now time.Time) {
+	a.st.recordTargetMismatchAudit(ctx, now)
+}
+
+func (a githubRouteAudit) RecordSelfIgnored(_ context.Context) {}
+
+func (s *Server) githubWebhookSecretSource() source.SecretSource {
+	return source.SecretFunc(func(ctx context.Context) (string, error) {
+		s.mu.RLock()
+		webhookSecret := s.config.GitHubAppConfig.WebhookSecret
+		s.mu.RUnlock()
+		if webhookSecret != "" {
+			return webhookSecret, nil
+		}
+		sec, err := s.loadGitHubAppSecret(ctx, GitHubAppSecretWebhookSecret)
+		if err == nil {
+			return sec, nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("GitHub webhook secret lookup failed", "error", err)
+		}
+		return "", nil
 	})
+}
+
+// sourceRouteDepsOption customises the source.RouteDeps constructed by
+// githubSourceRouteDeps. Production callers pass no options.
+type sourceRouteDepsOption func(*source.RouteDeps)
+
+// githubSourceRouteDeps builds the provider-neutral source.RouteDeps for GitHub
+// App webhooks from the Server's GitHubSource*() seam accessors.
+func (s *Server) githubSourceRouteDeps(opts ...sourceRouteDepsOption) source.RouteDeps {
+	deps := source.RouteDeps{
+		Kind:       store.TriggerSourceKindGitHub,
+		Verifier:   s.GitHubSourceWireVerifier(),
+		Resolver:   s.GitHubSourceInstallationResolver(),
+		Normalizer: s.GitHubSourceNormalizer(),
+		Actor:      s.GitHubSourceActorIdentity(),
+		Secrets:    s.githubWebhookSecretSource(),
+		Sink:       &sourceEventSink{srv: s},
+		Limiter:    githubRouteLimiter{st: &s.githubWebhookIngress},
+		Audit:      githubRouteAudit{st: &s.githubWebhookIngress},
+		Metrics:    serverTriggerMetrics{srv: s},
+		MaxBody:    source.DefaultMaxBodyBytes,
+		Now:        s.githubWebhookIngress.now,
+		PingEvent:  "ping",
+		ContentEnabled: func(context.Context) bool {
+			return s.githubTriggersEnabled()
+		},
+		OnSecretNotConfigured: func() {
+			s.githubWebhookNoSecretWarnOnce.Do(func() {
+				slog.Warn("GitHub webhook received but no webhook secret is configured; rejecting")
+			})
+		},
+		SecretNotConfiguredMessage: "GitHub webhook is not configured",
+		PersistErrorMessage:        "failed to persist github trigger event",
+		WriteError: func(w http.ResponseWriter, status int, code, message string) {
+			writeError(w, status, code, message, nil)
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&deps)
+		}
+	}
+	return deps
 }
 
 func (s *Server) listGitHubInstallationCandidateProjects(ctx context.Context, installationID int64, repoFullName string) ([]store.Project, error) {
@@ -795,22 +662,22 @@ func (s *Server) listGitHubInstallationCandidateProjects(ctx context.Context, in
 	}
 }
 
-func sanitizeGitHubEventHeaders(in map[string]string) map[string]string {
+func sanitizeSourceEventHeaders(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return map[string]string{}
 	}
 	out := make(map[string]string, len(in))
 	for k, v := range in {
-		maxBytes := maxGitHubStoredHeaderBytes
+		maxBytes := maxSourceStoredHeaderBytes
 		if strings.EqualFold(k, "User-Agent") {
-			maxBytes = maxGitHubStoredUserAgentBytes
+			maxBytes = maxSourceStoredUserAgentBytes
 		}
-		out[k] = sanitizeGitHubHeaderValue(v, maxBytes)
+		out[k] = sanitizeSourceHeaderValue(v, maxBytes)
 	}
 	return out
 }
 
-func sanitizeGitHubHeaderValue(val string, maxBytes int) string {
+func sanitizeSourceHeaderValue(val string, maxBytes int) string {
 	val = strings.ToValidUTF8(val, "")
 	val = strings.ReplaceAll(val, "\x00", "")
 	if len(val) <= maxBytes {

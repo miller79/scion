@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -220,17 +221,36 @@ func (s *LocalStorage) DeletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
-// List lists objects matching the given options.
+// List lists objects matching the given options in true UTF-8 lexicographic
+// full-path order (matching GCS), before applying StartOffset and MaxResults.
 func (s *LocalStorage) List(ctx context.Context, opts ListOptions) (*ListResult, error) {
-	prefixPath := s.basePath
-	if opts.Prefix != "" {
-		prefixPath = s.fullPath(opts.Prefix)
+	normPrefix := strings.TrimPrefix(opts.Prefix, "/")
+	walkRoot := s.basePath
+	if normPrefix != "" {
+		candidate := s.fullPath(normPrefix)
+		// Only root the walk inside candidate when the prefix ends with "/"
+		// (an explicit directory prefix). Without a trailing slash, GCS matches
+		// sibling names such as "a/bc" alongside "a/b/*", so walk the parent.
+		if strings.HasSuffix(normPrefix, "/") {
+			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+				walkRoot = candidate
+			} else {
+				walkRoot = filepath.Dir(candidate)
+			}
+		} else {
+			walkRoot = filepath.Dir(candidate)
+		}
 	}
 
-	result := &ListResult{}
-	count := 0
+	type listEntry struct {
+		key      string
+		isPrefix bool
+		obj      Object
+	}
+	var entries []listEntry
+	seenPrefixes := make(map[string]struct{})
 
-	err := filepath.Walk(prefixPath, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(walkRoot, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
@@ -238,8 +258,8 @@ func (s *LocalStorage) List(ctx context.Context, opts ListOptions) (*ListResult,
 			return err
 		}
 
-		// Skip the root directory
-		if path == prefixPath && info.IsDir() {
+		// Skip the walk root directory itself.
+		if path == walkRoot && info.IsDir() {
 			return nil
 		}
 
@@ -247,51 +267,87 @@ func (s *LocalStorage) List(ctx context.Context, opts ListOptions) (*ListResult,
 		relPath, _ := filepath.Rel(s.basePath, path)
 		relPath = filepath.ToSlash(relPath)
 
-		// Handle delimiter (directory listing)
-		if opts.Delimiter != "" && info.IsDir() {
-			prefix := relPath + "/"
-			if opts.StartOffset != "" && prefix < opts.StartOffset {
+		if info.IsDir() {
+			dirPrefix := relPath + "/"
+			if normPrefix != "" && !strings.HasPrefix(dirPrefix, normPrefix) && !strings.HasPrefix(normPrefix, dirPrefix) {
 				return filepath.SkipDir
 			}
-			if opts.MaxResults > 0 && count >= opts.MaxResults {
-				result.NextOffset = prefix
-				return filepath.SkipAll
+			// Any directory whose full prefix sorts strictly before StartOffset
+			// and is not a prefix of StartOffset has all descendants strictly
+			// before StartOffset in UTF-8 lexical order, so it can be pruned
+			// without changing results.
+			if opts.StartOffset != "" && dirPrefix < opts.StartOffset && !strings.HasPrefix(opts.StartOffset, dirPrefix) {
+				return filepath.SkipDir
 			}
-			result.Prefixes = append(result.Prefixes, prefix)
-			count++
-			return filepath.SkipDir
-		}
-
-		// Skip directories, and temporary files of uploads in progress
-		// (or stranded by a crash).
-		if info.IsDir() || strings.HasPrefix(info.Name(), UploadTempPrefix) {
+			// Handle delimiter (directory listing)
+			if opts.Delimiter != "" {
+				if normPrefix != "" && !strings.HasPrefix(dirPrefix, normPrefix) {
+					return nil
+				}
+				if _, dup := seenPrefixes[dirPrefix]; !dup {
+					seenPrefixes[dirPrefix] = struct{}{}
+					entries = append(entries, listEntry{
+						key:      dirPrefix,
+						isPrefix: true,
+					})
+				}
+				return filepath.SkipDir
+			}
 			return nil
 		}
 
-		// Objects before StartOffset were returned by an earlier page.
+		// Skip temporary files of uploads in progress (or stranded by a crash).
+		if strings.HasPrefix(info.Name(), UploadTempPrefix) {
+			return nil
+		}
+
+		if normPrefix != "" && !strings.HasPrefix(relPath, normPrefix) {
+			return nil
+		}
 		if opts.StartOffset != "" && relPath < opts.StartOffset {
 			return nil
 		}
 
-		// Apply max results
-		if opts.MaxResults > 0 && count >= opts.MaxResults {
-			result.NextOffset = relPath
-			return filepath.SkipAll
-		}
-
-		result.Objects = append(result.Objects, Object{
-			Name:    relPath,
-			Size:    info.Size(),
-			Created: info.ModTime(),
-			Updated: info.ModTime(),
+		entries = append(entries, listEntry{
+			key: relPath,
+			obj: Object{
+				Name:    relPath,
+				Size:    info.Size(),
+				Created: info.ModTime(),
+				Updated: info.ModTime(),
+			},
 		})
-		count++
-
 		return nil
 	})
 
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("failed to list objects: %w", err)
+	}
+
+	// Sort in strict UTF-8 lexicographic full-path order (GCS order) before
+	// applying StartOffset and MaxResults. filepath.Walk visits "x/" before
+	// "x-y/" or "x.jsonl/", which violates StartOffset pagination when a path
+	// segment is a prefix of a sibling followed by a byte < '/'.
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].key < entries[j].key
+	})
+
+	result := &ListResult{}
+	count := 0
+	for _, e := range entries {
+		if opts.StartOffset != "" && e.key < opts.StartOffset {
+			continue
+		}
+		if opts.MaxResults > 0 && count >= opts.MaxResults {
+			result.NextOffset = e.key
+			break
+		}
+		if e.isPrefix {
+			result.Prefixes = append(result.Prefixes, e.key)
+		} else {
+			result.Objects = append(result.Objects, e.obj)
+		}
+		count++
 	}
 
 	return result, nil
@@ -378,14 +434,136 @@ func (s *LocalStorage) Copy(ctx context.Context, srcPath, dstPath string) (*Obje
 	}, nil
 }
 
+// Compose implements Composer by streaming srcs in order into a temporary file
+// beside dst and atomically renaming it into place.
+func (s *LocalStorage) Compose(ctx context.Context, dst string, srcs []string, opts UploadOptions) (*Object, error) {
+	if dst == "" || len(srcs) == 0 {
+		return nil, ErrInvalidPath
+	}
+	dstClean := strings.TrimPrefix(dst, "/")
+	if dstClean == "" {
+		return nil, ErrInvalidPath
+	}
+	srcPaths := make([]string, len(srcs))
+	for i, src := range srcs {
+		srcClean := strings.TrimPrefix(src, "/")
+		if srcClean == "" {
+			return nil, ErrInvalidPath
+		}
+		srcPaths[i] = s.fullPath(srcClean)
+	}
+
+	dstFullPath := s.fullPath(dstClean)
+	dir := filepath.Dir(dstFullPath)
+	if err := mkdirAllSynced(dir); err != nil {
+		return nil, fmt.Errorf("failed to create destination directory: %w", err)
+	}
+
+	tmp, tmpName, err := createTemp(dir, UploadTempPrefix+filepath.Base(dstFullPath)+"-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create compose temp file: %w", err)
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	hash := sha256.New()
+	mw := io.MultiWriter(tmp, hash)
+	buf := make([]byte, 64*1024)
+	var totalSize int64
+
+	for _, srcFull := range srcPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := copyFileToWriter(ctx, srcFull, mw, buf)
+		if err != nil {
+			return nil, err
+		}
+		totalSize += n
+	}
+
+	if err := tmp.Sync(); err != nil {
+		return nil, fmt.Errorf("failed to sync composed file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close composed file: %w", err)
+	}
+	if err := os.Rename(tmpName, dstFullPath); err != nil {
+		_ = os.Remove(tmpName)
+		done = true
+		return nil, fmt.Errorf("failed to move composed file into place: %w", err)
+	}
+	done = true
+	if err := syncDir(dir); err != nil {
+		return nil, fmt.Errorf("failed to sync directory: %w", err)
+	}
+	info, err := os.Stat(dstFullPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat composed file: %w", err)
+	}
+
+	return &Object{
+		Name:        dstClean,
+		Size:        totalSize,
+		ContentType: opts.ContentType,
+		ETag:        hex.EncodeToString(hash.Sum(nil)),
+		Created:     info.ModTime(),
+		Updated:     info.ModTime(),
+		Metadata:    opts.Metadata,
+	}, nil
+}
+
+func copyFileToWriter(ctx context.Context, path string, w io.Writer, buf []byte) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, ErrNotFound
+		}
+		return 0, fmt.Errorf("failed to open compose source: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		nr, rerr := f.Read(buf)
+		if nr > 0 {
+			nw, werr := w.Write(buf[:nr])
+			total += int64(nw)
+			if werr != nil {
+				return total, fmt.Errorf("failed to write composed data: %w", werr)
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, fmt.Errorf("failed to read compose source: %w", rerr)
+		}
+	}
+}
+
 // Close releases any resources held by the storage client.
 func (s *LocalStorage) Close() error {
 	// Nothing to close for local storage
 	return nil
 }
 
-// Ensure LocalStorage implements Storage interface.
-var _ Storage = (*LocalStorage)(nil)
+// Ensure LocalStorage implements Storage and Composer interfaces.
+var (
+	_ Storage  = (*LocalStorage)(nil)
+	_ Composer = (*LocalStorage)(nil)
+)
 
 // UploadTempPrefix starts the name of the temporary file an upload writes
 // before renaming it over its target. Such files are never listed, and

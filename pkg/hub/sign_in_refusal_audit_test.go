@@ -22,11 +22,13 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -194,12 +196,12 @@ func TestGoogleIdentityResolver_NewUserRefusalAudit(t *testing.T) {
 	for _, tc := range signInDenialAuditCases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newInviteFlowStore()
-			srv := newLiveModeServer(st, tc.mode)
+			srv := newLiveModeServer(st.asStore(), tc.mode)
 			srv.config.AuthorizedDomains = tc.domains
 			rec := &inviteAuditRecorder{}
 			srv.auditLogger = rec
 
-			_, err := resolveNewUser(newAuditResolver(st, srv), tc.email)
+			_, err := resolveNewUser(newAuditResolver(st.asStore(), srv), tc.email)
 			require.ErrorIs(t, err, ErrAccessDenied)
 			_, err = st.GetUserByEmail(context.Background(), tc.email)
 			require.Error(t, err)
@@ -212,13 +214,13 @@ func TestGoogleIdentityResolver_NewUserAllowedNoRefusalAudit(t *testing.T) {
 	for _, tc := range signInAllowedAuditCases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newInviteFlowStore()
-			srv := newLiveModeServer(st, tc.mode)
+			srv := newLiveModeServer(st.asStore(), tc.mode)
 			srv.config.AuthorizedDomains = tc.domains
 			srv.config.AdminEmails = tc.admins
 			rec := &inviteAuditRecorder{}
 			srv.auditLogger = rec
 
-			user, err := resolveNewUser(newAuditResolver(st, srv), tc.email)
+			user, err := resolveNewUser(newAuditResolver(st.asStore(), srv), tc.email)
 			require.NoError(t, err)
 			require.NotNil(t, user)
 			assert.Equal(t, tc.email, user.Email)
@@ -238,4 +240,116 @@ func TestWebServer_AuditLoggerFromHubServer(t *testing.T) {
 	got := ws.auditLogger()
 	require.NotNil(t, got)
 	assert.Same(t, srv.GetAuditLogger(), got)
+}
+
+func requireOneActivationEvent(t *testing.T, rec *inviteAuditRecorder, email, userID string) {
+	t.Helper()
+	require.Len(t, rec.events, 1, "activating an invited user must record exactly one audit event")
+	e := rec.events[0]
+	assert.Equal(t, InviteAuditUserActivated, e.EventType)
+	assert.Equal(t, email, e.Email)
+	assert.Empty(t, e.InviteID)
+	assert.Equal(t, userID, e.ActorID)
+	assert.Equal(t, email, e.ActorEmail)
+	assert.True(t, e.Success)
+	assert.Empty(t, e.FailReason)
+	assert.Nil(t, e.Details)
+}
+
+func TestProxyAuth_InviteActivationAudit(t *testing.T) {
+	t.Run("records structured user_activated audit event once", func(t *testing.T) {
+		st := newLiveModeStore()
+		require.NoError(t, st.CreateUser(context.Background(), &store.User{
+			ID:     "u-inv-proxy",
+			Email:  "invited-proxy@example.com",
+			Role:   store.UserRoleMember,
+			Status: store.UserStatusInvited,
+		}))
+		srv := newLiveModeServer(st, "invite_only")
+		rec := &inviteAuditRecorder{}
+		srv.auditLogger = rec
+		_, login := newAuditProxyWebServer(t, st, srv)
+
+		assert.Equal(t, http.StatusOK, login("invited-proxy@example.com"))
+		u, err := st.GetUserByEmail(context.Background(), "invited-proxy@example.com")
+		require.NoError(t, err)
+		assert.Equal(t, store.UserStatusActive, u.Status)
+		requireOneActivationEvent(t, rec, "invited-proxy@example.com", "u-inv-proxy")
+
+		// A subsequent login by the now-active user must not emit a second activation event.
+		assert.Equal(t, http.StatusOK, login("invited-proxy@example.com"))
+		assert.Len(t, rec.events, 1)
+	})
+
+	t.Run("does not record activation when UpdateUser fails", func(t *testing.T) {
+		base := newLiveModeStore()
+		require.NoError(t, base.CreateUser(context.Background(), &store.User{
+			ID:     "u-inv-proxy-fail",
+			Email:  "invited-proxy-fail@example.com",
+			Role:   store.UserRoleMember,
+			Status: store.UserStatusInvited,
+		}))
+		st := &hubstorefakes.HookStore{
+			Store: base,
+			OnUpdateUser: func(context.Context, *store.User) error {
+				return errors.New("db write failed")
+			},
+		}
+		srv := newLiveModeServer(st, "invite_only")
+		rec := &inviteAuditRecorder{}
+		srv.auditLogger = rec
+		_, login := newAuditProxyWebServer(t, st, srv)
+
+		assert.Equal(t, http.StatusInternalServerError, login("invited-proxy-fail@example.com"))
+		assert.Empty(t, rec.events)
+	})
+}
+
+func TestOAuthCallback_InviteActivationAudit(t *testing.T) {
+	t.Run("records structured user_activated audit event once", func(t *testing.T) {
+		st := newLiveModeStore()
+		require.NoError(t, st.CreateUser(context.Background(), &store.User{
+			ID:     "u-inv-oauth",
+			Email:  "invited-oauth@example.com",
+			Role:   store.UserRoleMember,
+			Status: store.UserStatusInvited,
+		}))
+		srv := newLiveModeServer(st, "invite_only")
+		rec := &inviteAuditRecorder{}
+		srv.auditLogger = rec
+		ws := newAuditOAuthWebServer(t, st, srv)
+
+		assert.Equal(t, "/", oauthCallbackLogin(t, ws, "invited-oauth@example.com"))
+		u, err := st.GetUserByEmail(context.Background(), "invited-oauth@example.com")
+		require.NoError(t, err)
+		assert.Equal(t, store.UserStatusActive, u.Status)
+		requireOneActivationEvent(t, rec, "invited-oauth@example.com", "u-inv-oauth")
+
+		// A subsequent login by the now-active user must not emit a second activation event.
+		assert.Equal(t, "/", oauthCallbackLogin(t, ws, "invited-oauth@example.com"))
+		assert.Len(t, rec.events, 1)
+	})
+
+	t.Run("does not record activation when UpdateUser fails", func(t *testing.T) {
+		base := newLiveModeStore()
+		require.NoError(t, base.CreateUser(context.Background(), &store.User{
+			ID:     "u-inv-oauth-fail",
+			Email:  "invited-oauth-fail@example.com",
+			Role:   store.UserRoleMember,
+			Status: store.UserStatusInvited,
+		}))
+		st := &hubstorefakes.HookStore{
+			Store: base,
+			OnUpdateUser: func(context.Context, *store.User) error {
+				return errors.New("db write failed")
+			},
+		}
+		srv := newLiveModeServer(st, "invite_only")
+		rec := &inviteAuditRecorder{}
+		srv.auditLogger = rec
+		ws := newAuditOAuthWebServer(t, st, srv)
+
+		assert.Equal(t, "/login?error=user_create_failed", oauthCallbackLogin(t, ws, "invited-oauth-fail@example.com"))
+		assert.Empty(t, rec.events)
+	})
 }

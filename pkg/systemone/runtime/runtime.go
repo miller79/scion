@@ -257,6 +257,29 @@ type transportKey struct {
 
 type evalCallTrackerKey struct{}
 type evalProjectIDKey struct{}
+type hubScopedCredentialsOnlyKey struct{}
+
+// WithHubScopedCredentialsOnly marks ctx so Runtime.Evaluate and
+// Runtime.ValidateCompiled refuse any instance whose credential resolution can
+// consult a project-scoped secret (options["secret_scope"] != "" and != "hub"),
+// failing closed with FailNoEligibleInstance before credential resolution or
+// provider I/O (design §4.6 D3-b).
+func WithHubScopedCredentialsOnly(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, hubScopedCredentialsOnlyKey{}, true)
+}
+
+// HubScopedCredentialsOnlyFromContext reports whether ctx requires
+// hub-scoped-only credentials via WithHubScopedCredentialsOnly.
+func HubScopedCredentialsOnlyFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(hubScopedCredentialsOnlyKey{}).(bool)
+	return v
+}
 
 // WithEvalProjectID attaches a validated evaluation project ID to ctx so
 // CredentialSource implementations resolving project-scoped named secrets
@@ -449,21 +472,81 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 	if r == nil || compiled == nil {
 		return nil
 	}
+	candidates, err := r.resolveValidationCandidates(ctx, compiled)
+	if err != nil {
+		return err
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var firstErr error
+	for _, inst := range candidates {
+		if err := r.validateCompiledForInstance(compiled, inst); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		return nil
+	}
+	return firstErr
+}
+
+// EligibleCapabilities returns the credential-free provider.Capabilities for
+// every instance eligible to evaluate compiled under the project allowlist
+// attached to ctx via WithEvalProjectID. It never reads secrets or invokes a
+// provider. When r.instances is nil, it returns (nil, nil).
+func (r *Runtime) EligibleCapabilities(ctx context.Context, compiled *spec.Compiled) ([]provider.Capabilities, error) {
+	if r == nil || compiled == nil {
+		return nil, nil
+	}
+	candidates, err := r.resolveValidationCandidates(ctx, compiled)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	out := make([]provider.Capabilities, 0, len(candidates))
+	for _, inst := range candidates {
+		adapter, ok := r.registry.Get(inst.Adapter)
+		if !ok {
+			return nil, &spec.CompileError{
+				Path:     "spec.binding.instance",
+				Category: spec.CategoryBinding,
+				Message:  fmt.Sprintf("adapter %q for instance %q is not registered", inst.Adapter, inst.Name),
+			}
+		}
+		caps, capErr, panicked := capabilitiesSafely(adapter, inst.View())
+		if panicked || capErr != nil {
+			return nil, &spec.CompileError{
+				Path:     "spec.binding.instance",
+				Category: spec.CategoryBinding,
+				Message:  fmt.Sprintf("failed to inspect capabilities for instance %q", inst.Name),
+			}
+		}
+		out = append(out, caps)
+	}
+	return out, nil
+}
+
+func (r *Runtime) resolveValidationCandidates(ctx context.Context, compiled *spec.Compiled) ([]Instance, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if compiled.Spec.Binding.Pool != "" {
-		return &spec.CompileError{
+		return nil, &spec.CompileError{
 			Path:     "spec.binding.pool",
 			Category: spec.CategoryBinding,
 			Message:  fmt.Sprintf("pool binding %q is not supported yet (deferred to P4)", compiled.Spec.Binding.Pool),
 		}
 	}
 	if r.instances == nil {
-		return nil
+		return nil, nil
 	}
 
 	projectID := strings.TrimSpace(EvalProjectIDFromContext(ctx))
@@ -473,9 +556,9 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 		allowed, err := r.projectAllowlist.AllowedInstances(ctx, projectID)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding",
 				Category: spec.CategoryBinding,
 				Message:  fmt.Sprintf("failed to resolve allowed System One instances for project %q", projectID),
@@ -492,7 +575,7 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 	case compiled.Spec.Binding.Instance != "":
 		if checkAllowlist {
 			if _, ok := allowedSet[compiled.Spec.Binding.Instance]; !ok {
-				return &spec.CompileError{
+				return nil, &spec.CompileError{
 					Path:     "spec.binding.instance",
 					Category: spec.CategoryBinding,
 					Message:  fmt.Sprintf("instance %q is not allowed for project %q", compiled.Spec.Binding.Instance, projectID),
@@ -502,19 +585,26 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 		inst, found, err := r.instances.GetInstance(ctx, compiled.Spec.Binding.Instance)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding.instance",
 				Category: spec.CategoryBinding,
 				Message:  fmt.Sprintf("failed to resolve instance %q", compiled.Spec.Binding.Instance),
 			}
 		}
 		if !found || !inst.Enabled {
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding.instance",
 				Category: spec.CategoryBinding,
 				Message:  fmt.Sprintf("instance %q is not found or disabled", compiled.Spec.Binding.Instance),
+			}
+		}
+		if HubScopedCredentialsOnlyFromContext(ctx) && !provider.IsHubScopedCredentialOptions(inst.Options) {
+			return nil, &spec.CompileError{
+				Path:     "spec.binding.instance",
+				Category: spec.CategoryBinding,
+				Message:  fmt.Sprintf("instance %q uses project-scoped credentials and is not eligible for hub-scoped-only evaluation", compiled.Spec.Binding.Instance),
 			}
 		}
 		candidates = []Instance{inst}
@@ -522,7 +612,7 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 	case r.defaultInstance != "":
 		if checkAllowlist {
 			if _, ok := allowedSet[r.defaultInstance]; !ok {
-				return &spec.CompileError{
+				return nil, &spec.CompileError{
 					Path:     "spec.binding",
 					Category: spec.CategoryBinding,
 					Message:  fmt.Sprintf("default instance %q is not allowed for project %q", r.defaultInstance, projectID),
@@ -532,19 +622,26 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 		inst, found, err := r.instances.GetInstance(ctx, r.defaultInstance)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding",
 				Category: spec.CategoryBinding,
 				Message:  fmt.Sprintf("failed to resolve default instance %q", r.defaultInstance),
 			}
 		}
 		if !found || !inst.Enabled {
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding",
 				Category: spec.CategoryBinding,
 				Message:  fmt.Sprintf("default instance %q is not found or disabled", r.defaultInstance),
+			}
+		}
+		if HubScopedCredentialsOnlyFromContext(ctx) && !provider.IsHubScopedCredentialOptions(inst.Options) {
+			return nil, &spec.CompileError{
+				Path:     "spec.binding",
+				Category: spec.CategoryBinding,
+				Message:  fmt.Sprintf("default instance %q uses project-scoped credentials and is not eligible for hub-scoped-only evaluation", r.defaultInstance),
 			}
 		}
 		candidates = []Instance{inst}
@@ -553,9 +650,9 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 		all, err := r.instances.ListInstances(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding",
 				Category: spec.CategoryBinding,
 				Message:  "failed to list instances for compile validation",
@@ -563,6 +660,9 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 		}
 		for _, inst := range all {
 			if !inst.Enabled {
+				continue
+			}
+			if HubScopedCredentialsOnlyFromContext(ctx) && !provider.IsHubScopedCredentialOptions(inst.Options) {
 				continue
 			}
 			if checkAllowlist {
@@ -574,38 +674,27 @@ func (r *Runtime) ValidateCompiled(ctx context.Context, compiled *spec.Compiled)
 		}
 		if len(candidates) == 0 {
 			if checkAllowlist {
-				return &spec.CompileError{
+				return nil, &spec.CompileError{
 					Path:     "spec.binding",
 					Category: spec.CategoryBinding,
 					Message:  fmt.Sprintf("no enabled System One instance is allowed for project %q", projectID),
 				}
 			}
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding",
 				Category: spec.CategoryBinding,
 				Message:  "no enabled System One instance is available",
 			}
 		}
 		if len(candidates) > 1 {
-			return &spec.CompileError{
+			return nil, &spec.CompileError{
 				Path:     "spec.binding",
 				Category: spec.CategoryBinding,
 				Message:  fmt.Sprintf("unbound rule is ambiguous: %d eligible instances; bind an instance explicitly", len(candidates)),
 			}
 		}
 	}
-
-	var firstErr error
-	for _, inst := range candidates {
-		if err := r.validateCompiledForInstance(compiled, inst); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		return nil
-	}
-	return firstErr
+	return candidates, nil
 }
 
 func (r *Runtime) validateCompiledForInstance(compiled *spec.Compiled, inst Instance) error {
@@ -807,8 +896,8 @@ func (r *Runtime) Evaluate(ctx context.Context, compiled *spec.Compiled, input I
 		return r.finishFailed(ctx, compiled.Kind, start, eval, precheckReason)
 	}
 
-	// Step 4: Verify P1 single-request question limit and auth scheme support.
-	if caps.MaxQuestionsPerRequest > 0 && len(compiled.Spec.Questions) > caps.MaxQuestionsPerRequest {
+	// Step 4: Verify single-spec effective question limit (A2.1 §8.4, O-6/O-10) and auth scheme support.
+	if limit := provider.SingleSpecQuestionLimit(caps); limit > 0 && len(compiled.Spec.Questions) > limit {
 		return r.finishFailed(ctx, compiled.Kind, start, eval, provider.FailUnsupported)
 	}
 	selectedScheme, authReason := selectInstanceAuthScheme(caps, inst)
@@ -1311,6 +1400,9 @@ func (r *Runtime) resolveBinding(
 			if !candidate.Enabled {
 				continue
 			}
+			if HubScopedCredentialsOnlyFromContext(callerCtx) && !provider.IsHubScopedCredentialOptions(candidate.Options) {
+				continue
+			}
 			if checkAllowlist {
 				if _, ok := allowedSet[candidate.Name]; !ok {
 					continue
@@ -1331,6 +1423,9 @@ func (r *Runtime) resolveBinding(
 	}
 
 	if !inst.Enabled {
+		return Instance{}, nil, provider.Capabilities{}, provider.FailNoEligibleInstance
+	}
+	if HubScopedCredentialsOnlyFromContext(callerCtx) && !provider.IsHubScopedCredentialOptions(inst.Options) {
 		return Instance{}, nil, provider.Capabilities{}, provider.FailNoEligibleInstance
 	}
 	adapter, ok := r.registry.Get(inst.Adapter)
@@ -1584,6 +1679,13 @@ func selectInputFields(
 		}
 
 		val := supplied.Value
+		if name == "event.payload" && decl.Kind == spec.FieldKindJSON && len(compiled.PayloadPaths) > 0 {
+			narrowed, nErr := narrowJSONPayloadByPaths(val, compiled.PayloadPaths)
+			if nErr != nil {
+				return nil, nil, InputFingerprint{}, 0, provider.FailInvalidRequest
+			}
+			val = narrowed
+		}
 		truncated := false
 		if decl.MaxBytes > 0 && len(val) > decl.MaxBytes {
 			if truncate {

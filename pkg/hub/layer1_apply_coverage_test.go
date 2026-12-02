@@ -57,8 +57,9 @@ type layer1LiveProbe struct {
 // dbUnwrittenLayer1Paths; when one becomes writable it needs a probe or the
 // restart_required flag.
 var layer1NotWritableKeys = map[string]string{
-	"default_max_agent_role": "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
-	"default_agent_role":     "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_max_agent_role":          "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_agent_role":              "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_installation_agent_role": "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
 }
 
 func observeLocked[T any](f func(s *Server) T) func(s *Server, _ *OperationalSettings) any {
@@ -199,6 +200,8 @@ var telemetryProbeDocs = map[string]string{
 	"telemetry.retention.hourly_rollups_days":  `{"retention":{"hourly_rollups_days":7}}`,
 	"telemetry.retention.daily_rollups_days":   `{"retention":{"daily_rollups_days":180}}`,
 	"telemetry.retention.scope_counters_days":  `{"retention":{"scope_counters_days":75}}`,
+	"telemetry.retention.group_rollups_days":   `{"retention":{"group_rollups_days":180}}`,
+	"telemetry.retention.budget_state_days":    `{"retention":{"budget_state_days":45}}`,
 	"telemetry.retention.meter_health_days":    `{"retention":{"meter_health_days":15}}`,
 	"telemetry.retention.sweep_interval":       `{"retention":{"sweep_interval":"12h"}}`,
 	"telemetry.retention.batch_size":           `{"retention":{"batch_size":2500}}`,
@@ -289,6 +292,10 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 			observe: observeLocked(func(s *Server) any { return s.config.AutoSuspendIdle })},
 		"server.hub.idle_suspend_after": {section: "lifecycle", doc: `{"idle_suspend_after":"23m"}`,
 			observe: observeLocked(func(s *Server) any { return s.config.IdleSuspendAfter })},
+		"server.hub.background_liveness_cap_local": {section: "lifecycle", doc: `{"background_liveness_cap_local":"3h"}`,
+			observe: func(s *Server, _ *OperationalSettings) any { return s.backgroundLivenessCaps().Local }},
+		"server.hub.background_liveness_cap_reserved": {section: "lifecycle", doc: `{"background_liveness_cap_reserved":"45m"}`,
+			observe: func(s *Server, _ *OperationalSettings) any { return s.backgroundLivenessCaps().Reserved }},
 		"server.hub.soft_delete_retention": {section: "lifecycle", doc: `{"soft_delete_retention":"3h"}`,
 			observe: func(s *Server, _ *OperationalSettings) any { r, _ := s.softDeleteSettings(); return r }},
 		"server.hub.soft_delete_retain_files": {section: "lifecycle", doc: `{"soft_delete_retain_files":true}`,
@@ -352,6 +359,17 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 		"server.github_app.private_key_path":        {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"private_key_path":"/etc/probe.pem"}`, observe: observeGitHubApp},
 		"server.github_app.app_slug":                {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"app_slug":"scion-probe"}`, observe: observeGitHubApp},
 		"server.github_app.command_mention_aliases": {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"command_mention_aliases":["scion","scion-probe"]}`, observe: observeGitHubApp},
+		"server.github_app.extra_repos_policy":      {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"extra_repos_policy":"hub_admin"}`, observe: observeGitHubApp},
+
+		// jira
+		"server.jira":                  {section: "jira", doc: `{"site_url":"https://probe.atlassian.net"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.site_url":         {section: "jira", doc: `{"site_url":"https://probe.atlassian.net"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.cloud_id":         {section: "jira", doc: `{"cloud_id":"11111111-2222-3333-4444-555555555555"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.webhooks_enabled": {section: "jira", doc: `{"webhooks_enabled":true}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.mcp_enabled":      {section: "jira", doc: `{"mcp_enabled":true}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.mcp_url":          {section: "jira", doc: `{"mcp_url":"https://mcp.example.com/v2/mcp"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.api_base_url":     {section: "jira", doc: `{"api_base_url":"https://api.example.com"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.auth_url":         {section: "jira", doc: `{"auth_url":"https://auth.example.com"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
 
 		// notifications
 		"server.notification_channels": {section: "notifications",
@@ -406,6 +424,30 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 		"server.hub.uploads.max_workspace_file_size": {section: opsettings.UploadsSectionName, doc: `{"max_workspace_file_size":83886080}`,
 			observe: func(s *Server, _ *OperationalSettings) any {
 				return s.ResolvedUploads().MaxWorkspaceFileSize
+			}},
+		"server.hub.uploads.chunk_bytes": {section: opsettings.UploadsSectionName, doc: `{"chunk_bytes":4194304}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().ChunkBytes
+			}},
+		"server.hub.uploads.session_idle_ttl": {section: opsettings.UploadsSectionName, doc: `{"session_idle_ttl":"30m"}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().SessionIdleTTL
+			}},
+		"server.hub.uploads.session_max_lifetime": {section: opsettings.UploadsSectionName, doc: `{"session_max_lifetime":"48h"}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().SessionMaxLifetime
+			}},
+		"server.hub.uploads.max_sessions_per_user": {section: opsettings.UploadsSectionName, doc: `{"max_sessions_per_user":8}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().MaxSessionsPerUser
+			}},
+		"server.hub.uploads.max_pending_bytes_per_user": {section: opsettings.UploadsSectionName, doc: `{"max_pending_bytes_per_user":4294967296}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().MaxPendingBytesPerUser
+			}},
+		"server.hub.uploads.max_pending_bytes_hub": {section: opsettings.UploadsSectionName, doc: `{"max_pending_bytes_hub":34359738368}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().MaxPendingBytesHub
 			}},
 	}
 	for path, doc := range telemetryProbeDocs {

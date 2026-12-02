@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -46,6 +47,9 @@ const auditCancelDrainGrace = 250 * time.Millisecond
 
 // emitDecisionAudit builds and emits a decision audit record from a Decide call.
 func (a *AuthzService) emitDecisionAudit(ctx context.Context, request AuthzRequest, decision Decision) {
+	if isDryRunPreview(ctx) {
+		return
+	}
 	// Sampling: always audit deny decisions; sample allow decisions, unless
 	// either always-audit marker is set. AuthzRequest.AlwaysAudit is set by
 	// the caller before evaluation; Decision.AlwaysAudit is set from inside
@@ -516,8 +520,13 @@ func (s *Server) handleAuthzExplain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, apierr.DefaultMaxJSONBodyBytes)
 	var req explainRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid request body", nil)
 		return
 	}

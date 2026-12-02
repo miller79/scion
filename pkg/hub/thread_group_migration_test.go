@@ -545,11 +545,7 @@ func TestThreadGroupMigration_SkipsDeletedConversation(t *testing.T) {
 	f := newTGMFixture(t)
 	ctx := context.Background()
 	t1 := f.topic(f.proj.ID, "t1")
-	conv, err := f.s.GetConversation(ctx, f.conv(t1))
-	require.NoError(t, err)
-	now := time.Now()
-	conv.DeletedAt = &now
-	require.NoError(t, f.s.UpdateConversation(ctx, conv))
+	require.NoError(t, f.s.DeleteConversation(ctx, f.conv(t1)))
 	f.setPrefs("u-a", groupsDoc(t, map[string][]personalThreadGroup{f.proj.ID: {tgmPG("g1", "Release", t1)}}), "")
 
 	st := f.pass()
@@ -1175,7 +1171,7 @@ func TestThreadGroupMigration_IndeterminateAccessDefersUser(t *testing.T) {
 	f.setPrefs("u-a", groupsDoc(t, map[string][]personalThreadGroup{f.proj.ID: {tgmPG("g1", "Release", t1)}}), "")
 
 	healthy := f.srv.authzService
-	f.srv.authzService = NewAuthzService(&failBindingsStore{Store: f.s, failErr: errors.New("injected binding resolution failure")}, healthy.logger)
+	f.srv.authzService = NewAuthzService(newFailBindingsStore(f.s, errors.New("injected binding resolution failure")), healthy.logger)
 	t.Cleanup(func() { f.srv.authzService = healthy })
 	id := NewAuthenticatedUser(f.id("u-a"), "", "", store.UserRoleMember, threadGroupMigrationClientType)
 	require.True(t, f.srv.authzService.CheckAccess(context.Background(), id, projectResource(f.proj), ActionRead).IsIndeterminate(),

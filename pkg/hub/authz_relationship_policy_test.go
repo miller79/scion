@@ -63,6 +63,7 @@ var relationshipOwnerExcluded = map[relationshipAllowKey][]string{
 		"project.clone", "project.list", "project.secret_read", "project.manage_visitors",
 		"project.chat_post", "project.manage_message_policies", "project.read_message_policies",
 		"project.manage_system_one_instances", "project.manage_pre_start_hooks",
+		"project.trajectory.read", "system_one.evaluate",
 	},
 	{"owner", "user", "template"}:       {"template.create_global", "template.update_global", "template.delete_global"},
 	{"owner", "user", "harness_config"}: {},
@@ -91,6 +92,16 @@ var relationshipOwnerExcluded = map[relationshipAllowKey][]string{
 	// Launcher status read (ptone/scion#3409): agent.read only.
 	{"launcher", "agent", "agent"}: {
 		"agent.create", "agent.list", "agent.update", "agent.delete", "agent.attach",
+		"agent.lifecycle", "agent.port_access", "agent.stop_all", "agent.message",
+		"agent.set_message_mode", "agent.grant_hub_mode", "agent.status_update",
+		"agent.log_append", "agent.notify", "agent.token_refresh", "agent.port_forward",
+		"agent.identity_token", "agent.delegation.create", "agent.delegation.exchange",
+		"agent.delegation.revoke", "agent.delegation.credential.revoke", "agent.delegation.list", "agent.delegation.read",
+		"agent.delegation.revoke_all",
+	},
+	// Creator direct-child label edit (ptone/scion#9867): agent.update only.
+	{"creator_label", "agent", "agent"}: {
+		"agent.create", "agent.read", "agent.list", "agent.delete", "agent.attach",
 		"agent.lifecycle", "agent.port_access", "agent.stop_all", "agent.message",
 		"agent.set_message_mode", "agent.grant_hub_mode", "agent.status_update",
 		"agent.log_append", "agent.notify", "agent.token_refresh", "agent.port_forward",

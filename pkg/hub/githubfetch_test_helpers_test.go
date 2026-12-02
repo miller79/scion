@@ -33,6 +33,18 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 )
 
+// resetForTest clears memoized ref and root-tree entries under m.mu without
+// overwriting the live mutex or singleflight groups.
+func (m *templateBatchMemo) resetForTest() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refItems = nil
+	m.refOrder = nil
+	m.treeItems = nil
+	m.treeOrder = nil
+	m.treeBytes = 0
+}
+
 const defaultFakeReimportSHA = "1111111111111111111111111111111111111111"
 
 // fakeReimportGitHub is a test githubfetch.Doer that serves GitHub ref, tree,
@@ -52,6 +64,8 @@ type fakeReimportGitHub struct {
 	auths       []string
 	tarballURLs []string
 	tarballAuth []string
+	rawURLs     []string
+	rawAuth     []string
 }
 
 func newFakeReimportGitHubClient(t *testing.T, f *fakeReimportGitHub) *githubfetch.Client {
@@ -97,6 +111,22 @@ func (f *fakeReimportGitHub) recordedTarballAuths() []string {
 	defer f.mu.Unlock()
 	out := make([]string, len(f.tarballAuth))
 	copy(out, f.tarballAuth)
+	return out
+}
+
+func (f *fakeReimportGitHub) recordedRawURLs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.rawURLs))
+	copy(out, f.rawURLs)
+	return out
+}
+
+func (f *fakeReimportGitHub) recordedRawAuths() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.rawAuth))
+	copy(out, f.rawAuth)
 	return out
 }
 
@@ -149,6 +179,30 @@ func (f *fakeReimportGitHub) Open(_ context.Context, r githubfetch.Request) (*gi
 			}
 		}
 		return inspectAndNormalizeArchive(body, commitOverride)
+	}
+
+	if strings.EqualFold(u.Host, "raw.githubusercontent.com") {
+		parts := strings.SplitN(strings.TrimPrefix(u.Path, "/"), "/", 4)
+		if len(parts) < 4 {
+			return &githubfetch.Response{Status: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		reqSHA := parts[2]
+		filePath := parts[3]
+		_, _, files := archiveForSHA(reqSHA)
+		f.mu.Lock()
+		f.rawURLs = append(f.rawURLs, r.URL)
+		f.rawAuth = append(f.rawAuth, r.Authorization)
+		f.mu.Unlock()
+		for _, af := range files {
+			if af.rel == filePath {
+				return &githubfetch.Response{
+					Status: http.StatusOK,
+					Header: make(http.Header),
+					Body:   io.NopCloser(bytes.NewReader(af.data)),
+				}, nil
+			}
+		}
+		return &githubfetch.Response{Status: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
 	}
 
 	isTarball := strings.Contains(u.Path, "/tarball/") || strings.HasSuffix(u.Path, ".tar.gz")
@@ -227,6 +281,47 @@ func (f *fakeReimportGitHub) Open(_ context.Context, r githubfetch.Request) (*gi
 		}
 		_, _, files := archiveForSHA(reqSHA)
 		var treeEntries []map[string]any
+		// When serving the root tree (subPath == ""), also emit "type": "tree"
+		// entries for every directory prefix with the exact same synthetic
+		// TreeSHA that a per-path /git/trees/{sha}:{dir} request would return.
+		if subPath == "" {
+			dirSet := make(map[string]struct{})
+			var dirs []string
+			for _, af := range files {
+				parts := strings.Split(af.rel, "/")
+				for i := 1; i < len(parts); i++ {
+					dir := strings.Join(parts[:i], "/")
+					if _, exists := dirSet[dir]; !exists {
+						dirSet[dir] = struct{}{}
+						dirs = append(dirs, dir)
+					}
+				}
+			}
+			for _, dir := range dirs {
+				dh := sha1.New() //nolint:gosec // synthetic git tree SHA for tests
+				pfx := dir + "/"
+				for _, af := range files {
+					if !strings.HasPrefix(af.rel, pfx) {
+						continue
+					}
+					modeStr := "100644"
+					if af.mode&0o111 != 0 {
+						modeStr = "100755"
+					}
+					_, _ = fmt.Fprintf(dh, "%s %s %s\n", modeStr, strings.TrimPrefix(af.rel, pfx), af.blobSHA)
+				}
+				dirSHA := treeOverride
+				if dirSHA == "" {
+					dirSHA = hex.EncodeToString(dh.Sum(nil))
+				}
+				treeEntries = append(treeEntries, map[string]any{
+					"path": dir,
+					"mode": "040000",
+					"type": "tree",
+					"sha":  dirSHA,
+				})
+			}
+		}
 		h := sha1.New() //nolint:gosec // synthetic git tree SHA for tests
 		for _, af := range files {
 			rel := af.rel
@@ -272,6 +367,7 @@ type fakeArchiveFile struct {
 	mode    int64
 	size    int64
 	blobSHA string
+	data    []byte
 }
 
 func inspectAndNormalizeArchive(raw []byte, commitOverride string) (string, []byte, []fakeArchiveFile) {
@@ -326,6 +422,7 @@ func inspectAndNormalizeArchive(raw []byte, commitOverride string) (string, []by
 					mode:    hdr.Mode,
 					size:    int64(len(data)),
 					blobSHA: hex.EncodeToString(h.Sum(nil)),
+					data:    data,
 				})
 			}
 		}

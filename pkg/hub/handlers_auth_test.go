@@ -206,6 +206,85 @@ func TestAuthMe(t *testing.T) {
 	if resp.Email != user.Email {
 		t.Errorf("expected email %q, got %q", user.Email, resp.Email)
 	}
+	if resp.PrincipalKind != "user" {
+		t.Errorf("expected principalKind %q, got %q", "user", resp.PrincipalKind)
+	}
+}
+
+func TestAuthMe_PrincipalKind_DevAndAgent(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+
+	t.Run("dev", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+testDevToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp UserResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		if resp.PrincipalKind != "dev" {
+			t.Errorf("expected principalKind %q, got %q", "dev", resp.PrincipalKind)
+		}
+	})
+
+	t.Run("agent", func(t *testing.T) {
+		proj := &store.Project{
+			ID:   tid("proj-authme-agent"),
+			Name: "AuthMe Agent Project",
+			Slug: "authme-agent",
+		}
+		if err := s.CreateProject(ctx, proj); err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
+		agent := &store.Agent{
+			ID:              tid("agent-authme-1"),
+			Name:            "authme-agent",
+			Slug:            "authme-agent",
+			ProjectID:       proj.ID,
+			RuntimeBrokerID: tid("broker-authme"),
+			Phase:           "running",
+			RunID:           "run-authme-1",
+		}
+		if err := s.CreateAgent(ctx, agent); err != nil {
+			t.Fatalf("CreateAgent: %v", err)
+		}
+		agentToken, agentCred, err := srv.SignAgentToken(AgentTokenGrant{
+			AgentID:   agent.ID,
+			ProjectID: proj.ID,
+			Scopes:    []AgentTokenScope{ScopeAgentStatusUpdate},
+		}, "run-authme-1")
+		if err != nil {
+			t.Fatalf("SignAgentToken: %v", err)
+		}
+		if err := s.CreateAgentCredential(ctx, agentCred); err != nil {
+			t.Fatalf("CreateAgentCredential: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("X-Scion-Agent-Token", agentToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp UserResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		if resp.Role != "agent" {
+			t.Errorf("expected role %q, got %q", "agent", resp.Role)
+		}
+		if resp.PrincipalKind != "agent" {
+			t.Errorf("expected principalKind %q, got %q", "agent", resp.PrincipalKind)
+		}
+	})
 }
 
 // TestAuthRefreshRoleReevaluation covers the role re-evaluation that happens on
@@ -1251,9 +1330,6 @@ func TestColdStartSuperAdminBinding(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1")
@@ -1332,9 +1408,6 @@ func TestD11Fix2_LoginDemotionDeletesBinding(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1")
@@ -2091,22 +2164,32 @@ func webTestLogin(t *testing.T, s store.Store, email, role string) {
 
 func TestHandleTestLogin_GrantsFollowRole(t *testing.T) {
 	srv, s := newLoginGrantServer(t, store.UserRoleMember, nil)
-	const email = "testlogin@example.com"
 
-	webTestLogin(t, s, email, store.UserRoleViewer)
-	assertViewerGrants(t, srv, s, email)
+	const (
+		viewerEmail = "testlogin-viewer@example.com"
+		memberEmail = "testlogin-member@example.com"
+		adminEmail  = "testlogin-admin@example.com"
+	)
 
-	webTestLogin(t, s, email, store.UserRoleMember)
-	assertMemberGrants(t, srv, s, email)
+	webTestLogin(t, s, viewerEmail, store.UserRoleViewer)
+	assertViewerGrants(t, srv, s, viewerEmail)
 
-	webTestLogin(t, s, email, store.UserRoleAdmin)
-	assertAdminGrants(t, s, email)
+	webTestLogin(t, s, memberEmail, store.UserRoleMember)
+	assertMemberGrants(t, srv, s, memberEmail)
 
-	webTestLogin(t, s, email, store.UserRoleMember)
-	assertMemberGrants(t, srv, s, email)
+	webTestLogin(t, s, adminEmail, store.UserRoleAdmin)
+	assertAdminGrants(t, s, adminEmail)
 
-	webTestLogin(t, s, email, store.UserRoleViewer)
-	assertViewerGrants(t, srv, s, email)
+	// Re-signing in as an existing user with a different requested role keeps
+	// both the stored role and its hub grants intact.
+	webTestLogin(t, s, adminEmail, store.UserRoleMember)
+	assertAdminGrants(t, s, adminEmail)
+
+	webTestLogin(t, s, memberEmail, store.UserRoleAdmin)
+	assertMemberGrants(t, srv, s, memberEmail)
+
+	webTestLogin(t, s, viewerEmail, store.UserRoleAdmin)
+	assertViewerGrants(t, srv, s, viewerEmail)
 }
 
 // TestHandleTestLogin_ColdStartAdminHasEffectiveGrant verifies that on a fresh
@@ -2119,9 +2202,6 @@ func TestHandleTestLogin_ColdStartAdminHasEffectiveGrant(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1")
@@ -2222,6 +2302,65 @@ func TestWebLogin_UpdateUserFailure_SkipsGrantSync(t *testing.T) {
 			assert.Equal(t, store.UserRoleAdmin, stored.Role, "role update was injected to fail")
 			assert.Equal(t, before, observeHubRoleGrants(t, s, u.ID),
 				"grants must follow the persisted role when UpdateUser fails")
+		})
+	}
+}
+
+func TestAuthLogout_Handler(t *testing.T) {
+	srv, _ := testServer(t)
+
+	accessToken, _, _, err := srv.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:      "logout-user-1",
+		Email:       "logout@example.com",
+		DisplayName: "Logout User",
+		Role:        store.UserRoleMember,
+		ClientType:  ClientTypeCLI,
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name       string
+		authHeader string
+		body       string
+	}{
+		{
+			name:       "authenticated session",
+			authHeader: "Bearer " + accessToken,
+		},
+		{
+			name: "unauthenticated",
+		},
+		{
+			name:       "invalid bearer token succeeds idempotently",
+			authHeader: "Bearer not-a-valid-token",
+		},
+		{
+			name: "with refresh token body",
+			body: `{"refreshToken":"some-refresh-token"}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			} else {
+				bodyReader = strings.NewReader("")
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", bodyReader)
+			req.Header.Set("Content-Type", "application/json")
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			rec := httptest.NewRecorder()
+
+			srv.Handler().ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			var resp AuthLogoutResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.True(t, resp.Success)
 		})
 	}
 }

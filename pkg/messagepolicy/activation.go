@@ -15,7 +15,6 @@
 package messagepolicy
 
 import (
-	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -118,22 +117,10 @@ func cloneStringsNonNil(in []string) []string {
 	return slices.Clone(in)
 }
 
-// NewActivation constructs a message_policy v1 CEL Activation from f.
-// Unevaluated judgment maps are populated as empty maps so reading any key
-// produces EvalError{Reason: "missing_input"} -> ClassFailed, never false.
-func NewActivation(f Facts) Activation {
+func baseActivationVars(f Facts) map[string]any {
 	truncBody, origBytes, wasTruncated := TruncateBodyUTF8(f.Message.Body, MaxBodyBytes)
 
-	flags := make(map[string]bool, len(f.Judgments.Flags))
-	maps.Copy(flags, f.Judgments.Flags)
-
-	labels := make(map[string]string, len(f.Judgments.Labels))
-	maps.Copy(labels, f.Judgments.Labels)
-
-	scores := make(map[string]float64, len(f.Judgments.Scores))
-	maps.Copy(scores, f.Judgments.Scores)
-
-	vars := map[string]any{
+	return map[string]any{
 		"surface": f.Surface,
 		"sender": map[string]string{
 			"kind":       f.Sender.Kind,
@@ -162,11 +149,14 @@ func NewActivation(f Facts) Activation {
 			"agent_participant_ids": cloneStringsNonNil(f.Conversation.AgentParticipantIDs),
 			"user_participant_ids":  cloneStringsNonNil(f.Conversation.UserParticipantIDs),
 		},
-		"judgment_flags":  flags,
-		"judgment_labels": labels,
-		"judgment_scores": scores,
 	}
-	return Activation{vars: vars}
+}
+
+// NewChainBaseActivation constructs a message_policy_chain v2 base CEL
+// Activation from f without the reserved legacy judgment_* variables
+// (Amendment A1 §5). The ChainRun Enricher supplies `chain.*` per step.
+func NewChainBaseActivation(f Facts) Activation {
+	return Activation{vars: baseActivationVars(f)}
 }
 
 // Map returns the underlying CEL activation variable bindings.

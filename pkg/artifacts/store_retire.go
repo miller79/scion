@@ -64,6 +64,10 @@ const (
 	AuthorityCustodianProjectAdmin = "custodian_project_admin"
 	AuthorityRetention             = "retention"
 	AuthorityReconciler            = "reconciler"
+	// AuthorityAncestorSuccession is the hub's automatic transfer of a deleted
+	// agent's artifacts to its nearest live eligible ancestor agent
+	// (ptone/scion#9846).
+	AuthorityAncestorSuccession = "ancestor_succession"
 	// AuthorityMigration is a store migration's own change, such as
 	// 0014_review_ladder's conversions (see applyReviewLadder).
 	AuthorityMigration = "migration"
@@ -435,6 +439,34 @@ func (s *sqlStore) ListLiveOwners(ctx context.Context, after *Owner, limit int) 
 	return out, nil
 }
 
+// ListLiveOwnedArtifacts implements Store.
+func (s *sqlStore) ListLiveOwnedArtifacts(ctx context.Context, owner Owner, scopeKind, scopeRef, afterID string, limit int) ([]ArtifactRef, error) {
+	if limit <= 0 {
+		return nil, errors.New("artifacts: ListLiveOwnedArtifacts needs a positive limit")
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
+		WHERE owner_kind = ? AND owner_ref = ? AND scope_kind = ? AND scope_ref = ?
+		AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND id > ?
+		ORDER BY id LIMIT `+strconv.Itoa(limit)),
+		owner.Kind, owner.Ref, scopeKind, scopeRef, afterID)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list live owned artifacts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ArtifactRef
+	for rows.Next() {
+		var ref ArtifactRef
+		if err := rows.Scan(&ref.ID, &ref.ScopeRef); err != nil {
+			return nil, fmt.Errorf("artifacts: scan owned artifact: %w", err)
+		}
+		out = append(out, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: list live owned artifacts: %w", err)
+	}
+	return out, nil
+}
+
 // CountLiveOwners implements Store.
 func (s *sqlStore) CountLiveOwners(ctx context.Context, after *Owner) (int, error) {
 	where, args := ownersAfter(after)
@@ -472,16 +504,15 @@ func (s *sqlStore) setOwnerOrphaned(ctx context.Context, owner Owner, orphaned b
 	if limit <= 0 {
 		return 0, errors.New("artifacts: SetOwnerOrphaned needs a positive limit")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("artifacts: begin orphan mark: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
 	cond, action := `orphaned_at IS NULL`, EventOrphaned
 	if !orphaned {
 		cond, action = `orphaned_at IS NOT NULL`, EventUnorphaned
 	}
-	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
+	// Select candidate IDs outside the write transaction so SQLite does not
+	// acquire a SHARED lock inside a DEFERRED transaction and fail immediately
+	// with SQLITE_BUSY (bypassing busy_timeout) when upgrading to a write lock
+	// on the subsequent UPDATE.
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
 		WHERE owner_kind = ? AND owner_ref = ? AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND `+cond+`
 		ORDER BY id LIMIT `+strconv.Itoa(limit)), owner.Kind, owner.Ref)
 	if err != nil {
@@ -502,6 +533,14 @@ func (s *sqlStore) setOwnerOrphaned(ctx context.Context, owner Owner, orphaned b
 	if err := rows.Err(); err != nil {
 		return 0, fmt.Errorf("artifacts: find owner's artifacts: %w", err)
 	}
+	if len(ids) == 0 && s.beforeOrphanUpdate == nil {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("artifacts: begin orphan mark: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	if s.beforeOrphanUpdate != nil {
 		if err := s.beforeOrphanUpdate(tx); err != nil {
 			return 0, err

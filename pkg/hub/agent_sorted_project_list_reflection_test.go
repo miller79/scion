@@ -71,9 +71,11 @@ func TestResourceEqual_MutationCoversEveryField(t *testing.T) {
 				// directly by name.
 				switch field.Name {
 				case "launchedTarget":
-					mutated.launchedTarget = &store.Agent{ID: "x"}
+					mutated = mutated.WithLaunchedTarget(&store.Agent{ID: "x"})
+				case "labelEditTarget":
+					mutated = mutated.WithLabelEditTarget(&store.Agent{ID: "x"})
 				case "deliveryItem":
-					mutated.deliveryItem = &materialDeliveryItem{Key: "x"}
+					mutated = mutated.WithDeliveryItem(&MaterialDeliveryItem{Key: "x"})
 				default:
 					t.Fatalf("unhandled unexported Resource field %s; extend this test", field.Name)
 				}
@@ -235,7 +237,7 @@ var reflectFillStoreAgentSkipFields = map[string]bool{
 	"StartClaimID": true, "StartClaimKind": true, "StartClaimState": true,
 	"StartClaimOwner": true, "StartClaimTarget": true, "StartClaimAt": true,
 	"StartClaimLeaseUntil": true, "StartClaimUnconfirmedAt": true,
-	"LastDeliveryAt": true, "IdleSuspendClaimUntil": true, "IdleSuspendClaimActive": true, "IdleSuspendClaimLeaseActive": true,
+	"LastDeliveryAt": true, "LastAttachedAt": true, "IdleSuspendClaimUntil": true, "IdleSuspendClaimActive": true, "IdleSuspendClaimLeaseActive": true,
 	"StartClaimHoldUntil": true, "StartClaimLaunchID": true,
 	// soft_delete_op_id is written only through SetAgentSoftDeleteOpID
 	// (never by CreateAgent/UpdateAgent) and is set only alongside

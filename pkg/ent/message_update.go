@@ -375,6 +375,26 @@ func (_u *MessageUpdate) ClearHoldLaunchID() *MessageUpdate {
 	return _u
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (_u *MessageUpdate) SetHoldKind(v string) *MessageUpdate {
+	_u.mutation.SetHoldKind(v)
+	return _u
+}
+
+// SetNillableHoldKind sets the "hold_kind" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableHoldKind(v *string) *MessageUpdate {
+	if v != nil {
+		_u.SetHoldKind(*v)
+	}
+	return _u
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (_u *MessageUpdate) ClearHoldKind() *MessageUpdate {
+	_u.mutation.ClearHoldKind()
+	return _u
+}
+
 // SetNotReached sets the "not_reached" field.
 func (_u *MessageUpdate) SetNotReached(v string) *MessageUpdate {
 	_u.mutation.SetNotReached(v)
@@ -412,6 +432,20 @@ func (_u *MessageUpdate) SetNillableNotReachedAt(v *time.Time) *MessageUpdate {
 // ClearNotReachedAt clears the value of the "not_reached_at" field.
 func (_u *MessageUpdate) ClearNotReachedAt() *MessageUpdate {
 	_u.mutation.ClearNotReachedAt()
+	return _u
+}
+
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (_u *MessageUpdate) SetChatV2Origin(v bool) *MessageUpdate {
+	_u.mutation.SetChatV2Origin(v)
+	return _u
+}
+
+// SetNillableChatV2Origin sets the "chat_v2_origin" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableChatV2Origin(v *bool) *MessageUpdate {
+	if v != nil {
+		_u.SetChatV2Origin(*v)
+	}
 	return _u
 }
 
@@ -561,6 +595,11 @@ func (_u *MessageUpdate) check() error {
 			return &ValidationError{Name: "hold_launch_id", err: fmt.Errorf(`ent: validator failed for field "Message.hold_launch_id": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.HoldKind(); ok {
+		if err := message.HoldKindValidator(v); err != nil {
+			return &ValidationError{Name: "hold_kind", err: fmt.Errorf(`ent: validator failed for field "Message.hold_kind": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.NotReached(); ok {
 		if err := message.NotReachedValidator(v); err != nil {
 			return &ValidationError{Name: "not_reached", err: fmt.Errorf(`ent: validator failed for field "Message.not_reached": %w`, err)}
@@ -684,6 +723,12 @@ func (_u *MessageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.HoldLaunchIDCleared() {
 		_spec.ClearField(message.FieldHoldLaunchID, field.TypeString)
 	}
+	if value, ok := _u.mutation.HoldKind(); ok {
+		_spec.SetField(message.FieldHoldKind, field.TypeString, value)
+	}
+	if _u.mutation.HoldKindCleared() {
+		_spec.ClearField(message.FieldHoldKind, field.TypeString)
+	}
 	if value, ok := _u.mutation.NotReached(); ok {
 		_spec.SetField(message.FieldNotReached, field.TypeString, value)
 	}
@@ -695,6 +740,9 @@ func (_u *MessageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.NotReachedAtCleared() {
 		_spec.ClearField(message.FieldNotReachedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.ChatV2Origin(); ok {
+		_spec.SetField(message.FieldChatV2Origin, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.Channel(); ok {
 		_spec.SetField(message.FieldChannel, field.TypeString, value)
@@ -1104,6 +1152,26 @@ func (_u *MessageUpdateOne) ClearHoldLaunchID() *MessageUpdateOne {
 	return _u
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (_u *MessageUpdateOne) SetHoldKind(v string) *MessageUpdateOne {
+	_u.mutation.SetHoldKind(v)
+	return _u
+}
+
+// SetNillableHoldKind sets the "hold_kind" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableHoldKind(v *string) *MessageUpdateOne {
+	if v != nil {
+		_u.SetHoldKind(*v)
+	}
+	return _u
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (_u *MessageUpdateOne) ClearHoldKind() *MessageUpdateOne {
+	_u.mutation.ClearHoldKind()
+	return _u
+}
+
 // SetNotReached sets the "not_reached" field.
 func (_u *MessageUpdateOne) SetNotReached(v string) *MessageUpdateOne {
 	_u.mutation.SetNotReached(v)
@@ -1141,6 +1209,20 @@ func (_u *MessageUpdateOne) SetNillableNotReachedAt(v *time.Time) *MessageUpdate
 // ClearNotReachedAt clears the value of the "not_reached_at" field.
 func (_u *MessageUpdateOne) ClearNotReachedAt() *MessageUpdateOne {
 	_u.mutation.ClearNotReachedAt()
+	return _u
+}
+
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (_u *MessageUpdateOne) SetChatV2Origin(v bool) *MessageUpdateOne {
+	_u.mutation.SetChatV2Origin(v)
+	return _u
+}
+
+// SetNillableChatV2Origin sets the "chat_v2_origin" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableChatV2Origin(v *bool) *MessageUpdateOne {
+	if v != nil {
+		_u.SetChatV2Origin(*v)
+	}
 	return _u
 }
 
@@ -1303,6 +1385,11 @@ func (_u *MessageUpdateOne) check() error {
 			return &ValidationError{Name: "hold_launch_id", err: fmt.Errorf(`ent: validator failed for field "Message.hold_launch_id": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.HoldKind(); ok {
+		if err := message.HoldKindValidator(v); err != nil {
+			return &ValidationError{Name: "hold_kind", err: fmt.Errorf(`ent: validator failed for field "Message.hold_kind": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.NotReached(); ok {
 		if err := message.NotReachedValidator(v); err != nil {
 			return &ValidationError{Name: "not_reached", err: fmt.Errorf(`ent: validator failed for field "Message.not_reached": %w`, err)}
@@ -1443,6 +1530,12 @@ func (_u *MessageUpdateOne) sqlSave(ctx context.Context) (_node *Message, err er
 	if _u.mutation.HoldLaunchIDCleared() {
 		_spec.ClearField(message.FieldHoldLaunchID, field.TypeString)
 	}
+	if value, ok := _u.mutation.HoldKind(); ok {
+		_spec.SetField(message.FieldHoldKind, field.TypeString, value)
+	}
+	if _u.mutation.HoldKindCleared() {
+		_spec.ClearField(message.FieldHoldKind, field.TypeString)
+	}
 	if value, ok := _u.mutation.NotReached(); ok {
 		_spec.SetField(message.FieldNotReached, field.TypeString, value)
 	}
@@ -1454,6 +1547,9 @@ func (_u *MessageUpdateOne) sqlSave(ctx context.Context) (_node *Message, err er
 	}
 	if _u.mutation.NotReachedAtCleared() {
 		_spec.ClearField(message.FieldNotReachedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.ChatV2Origin(); ok {
+		_spec.SetField(message.FieldChatV2Origin, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.Channel(); ok {
 		_spec.SetField(message.FieldChannel, field.TypeString, value)

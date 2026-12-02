@@ -308,12 +308,19 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 	messageID, _ := parseUUID(in.Message.ID)
 	projectID, _ := parseUUID(in.Message.ProjectID)
 	var conversationID *uuid.UUID
+	var chatKey string
 	if in.Message.ConversationID != "" {
 		cid, err := parseUUID(in.Message.ConversationID)
 		if err != nil {
 			return nil, err
 		}
 		conversationID = &cid
+		if conv, err := client.Conversation.Get(ctx, cid); err == nil && conv != nil {
+			chatKey = decisionChatKeyFromConversation(string(conv.Kind), conv.ExternalRef)
+		}
+	}
+	if chatKey == "" {
+		chatKey = in.Message.ThreadID
 	}
 
 	// 7. The decision rows.
@@ -323,7 +330,7 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 			SetID(rowIDs[i]).
 			SetProjectID(projectID).
 			SetNillableConversationID(conversationID).
-			SetNillableChatKey(nullableString(in.Message.ThreadID)).
+			SetNillableChatKey(nullableString(chatKey)).
 			SetMessageID(messageID).
 			SetPosition(i).
 			SetAskerAgentID(agentID).
@@ -352,10 +359,10 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 	if _, err := client.Decision.CreateBulk(creates...).Save(ctx); err != nil {
 		return nil, markMessageActionRace(err)
 	}
-	if in.Message.ThreadID != "" {
+	if chatKey != "" {
 		if err := applyDecisionFacetDeltas(ctx, client, []facetEntryDelta{{
 			ProjectID: projectID,
-			ChatKey:   in.Message.ThreadID,
+			ChatKey:   chatKey,
 			Kind:      decisionfacetentry.KindAsker,
 			ActorID:   agentID.String(),
 			Name:      in.AskerAgentName,
@@ -366,6 +373,20 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 		}
 	}
 	return &store.DecisionPromptResult{Decisions: results, IntroLength: introLen}, nil
+}
+
+// decisionChatKeyFromConversation derives the web chat key (topic ID or dm:
+// key) from a conversation's kind and external_ref.
+func decisionChatKeyFromConversation(kind, externalRef string) string {
+	if kind == "direct" && strings.HasPrefix(externalRef, "dm:") {
+		return externalRef
+	}
+	if rest, ok := strings.CutPrefix(externalRef, "thread:"); ok {
+		if _, topicID, ok := strings.Cut(rest, ":"); ok && topicID != "" {
+			return topicID
+		}
+	}
+	return ""
 }
 
 // reserveDecisionNumbers takes need numbers from the agent's counter and
@@ -678,6 +699,9 @@ func validateRecordAnswerInput(in *store.RecordAnswerInput) error {
 	if _, verr := messages.NormalizeOtherText(in.ChoiceID, in.OtherText); verr != nil {
 		return fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
+	if _, verr := messages.NormalizeDecisionComment(in.Comment); verr != nil {
+		return fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
 	if err := decisionanswer.ProvenanceValidator(decisionanswer.Provenance(in.Provenance)); err != nil {
 		return fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
 	}
@@ -703,8 +727,8 @@ func validateRecordAnswerInput(in *store.RecordAnswerInput) error {
 }
 
 // sameAnswer reports whether an existing row is the answer in describes:
-// same (choice_id, other_text), non-dismiss outcome, and same answerer.
-func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText string) bool {
+// same (choice_id, other_text, comment), non-dismiss outcome, and same answerer.
+func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText, comment string) bool {
 	if row.Outcome == decisionanswer.OutcomeDismiss {
 		return false
 	}
@@ -718,6 +742,13 @@ func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText 
 	if rowOther != otherText {
 		return false
 	}
+	rowComment := ""
+	if row.Comment != nil {
+		rowComment = *row.Comment
+	}
+	if rowComment != comment {
+		return false
+	}
 	if in.AnsweredByUserID != "" || row.AnsweredByUserID != nil {
 		return row.AnsweredByUserID != nil && *row.AnsweredByUserID == in.AnsweredByUserID
 	}
@@ -729,6 +760,10 @@ func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText 
 // ErrDecisionAnswerConflict when the key names a different answer.
 func (c *CompositeStore) replayableAnswer(ctx context.Context, in *store.RecordAnswerInput) (*store.DecisionAnswer, bool, error) {
 	otherText, verr := messages.NormalizeOtherText(in.ChoiceID, in.OtherText)
+	if verr != nil {
+		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
 	if verr != nil {
 		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
@@ -749,7 +784,7 @@ func (c *CompositeStore) replayableAnswer(ctx context.Context, in *store.RecordA
 	if err != nil {
 		return nil, false, mapError(err)
 	}
-	if !sameAnswer(row, in, otherText) {
+	if !sameAnswer(row, in, otherText, comment) {
 		return nil, false, fmt.Errorf("%w: the idempotency key was used for a different answer", store.ErrDecisionAnswerConflict)
 	}
 	return answerToStore(row), true, nil
@@ -759,6 +794,10 @@ func (c *CompositeStore) replayableAnswer(ctx context.Context, in *store.RecordA
 func (c *CompositeStore) recordAnswerTx(ctx context.Context, in *store.RecordAnswerInput) (*store.DecisionAnswer, bool, error) {
 	client := c.client
 	otherText, verr := messages.NormalizeOtherText(in.ChoiceID, in.OtherText)
+	if verr != nil {
+		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
 	if verr != nil {
 		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
@@ -842,6 +881,7 @@ func (c *CompositeStore) recordAnswerTx(ctx context.Context, in *store.RecordAns
 		SetChoiceID(in.ChoiceID).
 		SetChoiceLabel(label).
 		SetNillableOtherText(nullableString(otherText)).
+		SetNillableComment(nullableString(comment)).
 		SetNillableAnsweredByUserID(nullableString(in.AnsweredByUserID)).
 		SetAnsweredByName(in.AnsweredByName).
 		SetAnsweredByEmail(in.AnsweredByEmail).
@@ -960,6 +1000,9 @@ func validateRecordAnswerSetInput(in *store.RecordAnswerSetInput) error {
 		if err := decisionanswer.SurfaceValidator(decisionanswer.Surface(in.Surface)); err != nil {
 			return fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
 		}
+	}
+	if _, verr := messages.NormalizeDecisionComment(in.Comment); verr != nil {
+		return fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
 	seen := make(map[string]bool, len(in.Answers))
 	for _, a := range in.Answers {
@@ -1145,6 +1188,10 @@ func (c *CompositeStore) recordAnswerSetTx(ctx context.Context, in *store.Record
 	if surface == "" {
 		surface = store.DecisionSurfaceNative
 	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
+	if verr != nil {
+		return nil, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
 	res := &store.AnswerSetResult{BatchID: batchID.String()}
 	var facetDeltas []facetEntryDelta
 	for _, r := range rows {
@@ -1162,6 +1209,7 @@ func (c *CompositeStore) recordAnswerSetTx(ctx context.Context, in *store.Record
 			SetChoiceID(a.ChoiceID).
 			SetChoiceLabel(labels[a.DecisionRowID]).
 			SetNillableOtherText(nullableString(otherTexts[a.DecisionRowID])).
+			SetNillableComment(nullableString(comment)).
 			SetAnsweredByUserID(in.AnsweredByUserID).
 			SetAnsweredByName(in.AnsweredByName).
 			SetAnsweredByEmail(in.AnsweredByEmail).
@@ -1281,6 +1329,10 @@ func replayableAnswerSet(ctx context.Context, client *ent.Client, rows []*ent.De
 		}
 		want[a.DecisionRowID] = setAnswerWant{choiceID: a.ChoiceID, otherText: otherText}
 	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
+	if verr != nil {
+		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
 	batch := *found[0].BatchID
 	for _, f := range found {
 		if f.AnsweredByUserID == nil || *f.AnsweredByUserID != in.AnsweredByUserID || f.BatchID == nil || *f.BatchID != batch {
@@ -1290,7 +1342,11 @@ func replayableAnswerSet(ctx context.Context, client *ent.Client, rows []*ent.De
 		if f.OtherText != nil {
 			fOther = *f.OtherText
 		}
-		if w, ok := want[f.DecisionRowID.String()]; !ok || w.choiceID != f.ChoiceID || w.otherText != fOther {
+		fComment := ""
+		if f.Comment != nil {
+			fComment = *f.Comment
+		}
+		if w, ok := want[f.DecisionRowID.String()]; !ok || w.choiceID != f.ChoiceID || w.otherText != fOther || fComment != comment {
 			return nil, false, mismatch
 		}
 	}
@@ -1433,6 +1489,9 @@ func answerToStore(r *ent.DecisionAnswer) *store.DecisionAnswer {
 	}
 	if r.OtherText != nil {
 		a.OtherText = *r.OtherText
+	}
+	if r.Comment != nil {
+		a.Comment = *r.Comment
 	}
 	if r.AnsweredByUserID != nil {
 		a.AnsweredByUserID = *r.AnsweredByUserID
@@ -1606,7 +1665,7 @@ func dismissalReasonContainsFold(q string) predicate.Decision {
 // effectiveAnswerLabelContainsFold matches decisions whose effective answer
 // (Decision.EffectiveAnswer: the direct answer when present, otherwise the
 // agent-interpreted answer, skipping dismissed decisions and outcome=dismiss
-// rows) has a choice_label or other_text containing q case-insensitively.
+// rows) has a choice_label, other_text or comment containing q case-insensitively.
 func effectiveAnswerLabelContainsFold(q string) predicate.Decision {
 	return func(s *entsql.Selector) {
 		ta := entsql.Table(decisionanswer.Table).As("da_eff")
@@ -1630,6 +1689,7 @@ func effectiveAnswerLabelContainsFold(q string) predicate.Decision {
 						entsql.Or(
 							entsql.ContainsFold(ta.C(decisionanswer.FieldChoiceLabel), q),
 							entsql.ContainsFold(ta.C(decisionanswer.FieldOtherText), q),
+							entsql.ContainsFold(ta.C(decisionanswer.FieldComment), q),
 						),
 						entsql.Or(
 							entsql.EQ(ta.C(decisionanswer.FieldProvenance), decisionanswer.ProvenanceDirect),

@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,7 @@ type fakeTemplateUpdateService struct {
 	reimported  []string
 	overrides   []string
 	reimportErr map[string]error
+	reimportRes map[string]*hubclient.ReimportTemplateResponse
 	// deadlines records, per reimport, the time left until its deadline.
 	deadlines []time.Duration
 	// delay is how long each reimport takes.
@@ -106,6 +108,9 @@ func (f *fakeTemplateUpdateService) Reimport(ctx context.Context, id, sourceURL 
 	f.overrides = append(f.overrides, sourceURL)
 	if err := f.reimportErr[id]; err != nil {
 		return nil, err
+	}
+	if res := f.reimportRes[id]; res != nil {
+		return res, nil
 	}
 	return &hubclient.ReimportTemplateResponse{Templates: []string{id}, Count: 1}, nil
 }
@@ -193,13 +198,14 @@ func TestUpdateAllTemplates(t *testing.T) {
 			{ID: "b", Name: "b", Scope: "project", SourceURL: ghSource},
 			{ID: "bad", Name: "bad", Scope: "user", SourceURL: ghSource},
 			{ID: "gitlab", Name: "gitlab", Scope: "global", SourceURL: "https://gitlab.com/acme/repo/-/tree/main/t"},
+			{ID: "other-host", Name: "other-host", Scope: "global", SourceURL: "https://example.com/acme/repo/tree/main/t"},
 			{ID: "creds", Name: "creds", Scope: "global", SourceURL: "https://user:secret@github.com/acme/repo/tree/main/t"},
 		},
 		reimportErr: map[string]error{"bad": errors.New("boom")},
 	}
 	err := updateAllTemplates(context.Background(), svc, "", "", time.Minute)
 	require.Error(t, err, "a failed reimport makes the command fail")
-	assert.Equal(t, []string{"a", "b", "bad"}, svc.reimported, "templates without a GitHub source URL are skipped, not attempted")
+	assert.Equal(t, []string{"a", "b", "bad", "gitlab"}, svc.reimported, "templates without a refreshable SCM source URL are skipped, not attempted")
 	for _, o := range svc.overrides {
 		assert.Empty(t, o)
 	}
@@ -265,14 +271,26 @@ func TestUpdateAllTemplates_PerTemplateDeadline(t *testing.T) {
 
 func TestTemplateSourceRefreshable(t *testing.T) {
 	for raw, want := range map[string]bool{
-		ghSource:                                  true,
-		"https://GitHub.com/acme/repo":            true,
+		ghSource:                       true,
+		"https://GitHub.com/acme/repo": true,
+		"https://gitlab.com/acme/repo": true,
+		"https://GitLab.com/grp/sub/repo/-/tree/main/.scion/templates/t":            true,
+		"https://dev.azure.com/org/proj/_git/repo?path=/templates/t&version=GBmain": true,
+		"https://myorg.visualstudio.com/proj/_git/repo?path=/templates/t":           true,
+		"https://bitbucket.org/ws/repo/src/main/.scion/templates/t":                 true,
+		"https://gitlab.com/acme/repo/-/archive/main/repo-main.tar.gz":              false,
+		"https://github.com/acme/repo/archive/main.tar.gz":                          false,
+		"https://bitbucket.org/ws/repo/get/main.tar.gz":                             false,
+		"https://user:secret@dev.azure.com/org/proj/_git/repo?path=/templates/t":    false,
+		"https://user:secret@bitbucket.org/ws/repo/src/main/templates/t":            false,
 		"":                                        false,
 		"builtin://scion/1.0/template/default":    false,
 		"http://github.com/acme/repo":             false,
-		"https://gitlab.com/acme/repo":            false,
+		"http://gitlab.com/acme/repo":             false,
 		"https://other.github.com/acme/repo":      false,
+		"https://other.gitlab.com/acme/repo":      false,
 		"https://user:secret@github.com/acme/rep": false,
+		"https://user:secret@gitlab.com/acme/rep": false,
 		":gcs:bucket/path":                        false,
 	} {
 		assert.Equal(t, want, templateSourceRefreshable(raw), raw)
@@ -410,4 +428,196 @@ func TestUpdateSingleTemplate_DisplaysSchemelessOverride(t *testing.T) {
 	})
 	assert.Contains(t, out, "from https://github.com/acme/repo/tree/main/t...")
 	assert.NotContains(t, out, "secret")
+}
+
+func TestUpdateSingleTemplate_NotRefreshed(t *testing.T) {
+	const sha = "abcdef0123456789abcdef0123456789abcdef01"
+	keptResp := &hubclient.ReimportTemplateResponse{
+		Templates:         []string{},
+		Count:             0,
+		Status:            hubclient.ReimportStatusNotRefreshed,
+		Reason:            "not refreshed, keeping abcdef0 (GitHub rate limit exceeded; retry later)",
+		KeptCommit:        sha,
+		RetryAfterSeconds: 45,
+	}
+
+	t.Run("human output exits zero and prints kept commit", func(t *testing.T) {
+		svc := &fakeTemplateUpdateService{
+			templates:   []hubclient.Template{{ID: "t1", Name: "my-template", Scope: "global", SourceURL: ghSource}},
+			reimportRes: map[string]*hubclient.ReimportTemplateResponse{"t1": keptResp},
+		}
+		out := captureStdout(t, func() {
+			require.NoError(t, updateSingleTemplate(context.Background(), svc, "my-template", "", "", ""))
+		})
+		assert.Contains(t, out, "not refreshed, keeping abcdef0")
+		assert.NotContains(t, out, "Updated 0 template(s)")
+	})
+
+	t.Run("json output exits zero with warn status and details", func(t *testing.T) {
+		prev := outputFormat
+		outputFormat = "json"
+		defer func() { outputFormat = prev }()
+
+		svc := &fakeTemplateUpdateService{
+			templates:   []hubclient.Template{{ID: "t1", Name: "my-template", Scope: "global", SourceURL: ghSource}},
+			reimportRes: map[string]*hubclient.ReimportTemplateResponse{"t1": keptResp},
+		}
+		out := captureStdout(t, func() {
+			require.NoError(t, updateSingleTemplate(context.Background(), svc, "my-template", "", "", ""))
+		})
+		var res ActionResult
+		require.NoError(t, json.Unmarshal([]byte(out), &res), out)
+		assert.Equal(t, "warn", res.Status)
+		assert.Contains(t, res.Message, "not refreshed, keeping abcdef0")
+		assert.Equal(t, hubclient.ReimportStatusNotRefreshed, res.Details["status"])
+		assert.Equal(t, sha, res.Details["keptCommit"])
+		assert.Equal(t, float64(45), res.Details["retryAfterSeconds"])
+		assert.Equal(t, float64(0), res.Details["count"])
+	})
+}
+
+func TestUpdateAllTemplates_NotRefreshed(t *testing.T) {
+	const sha = "1111111111111111111111111111111111111111"
+	keptResp := &hubclient.ReimportTemplateResponse{
+		Templates:         []string{},
+		Count:             0,
+		Status:            hubclient.ReimportStatusNotRefreshed,
+		Reason:            "not refreshed, keeping 1111111 (GitHub rate limit exceeded; retry later)",
+		KeptCommit:        sha,
+		RetryAfterSeconds: 30,
+	}
+
+	t.Run("human output exits zero and reports kept separately from failed", func(t *testing.T) {
+		svc := &fakeTemplateUpdateService{
+			templates: []hubclient.Template{
+				{ID: "a", Name: "a", Scope: "global", SourceURL: ghSource},
+				{ID: "b", Name: "b", Scope: "project", SourceURL: ghSource},
+			},
+			reimportRes: map[string]*hubclient.ReimportTemplateResponse{"b": keptResp},
+		}
+		out := captureStdout(t, func() {
+			require.NoError(t, updateAllTemplates(context.Background(), svc, "", "", time.Minute))
+		})
+		assert.Contains(t, out, "not refreshed, keeping 1111111")
+		assert.Contains(t, out, "Updated 1, not refreshed 1 (rate limited), skipped 0 (no refreshable source URL), failed 0")
+	})
+
+	t.Run("json output exits zero with distinct notRefreshed count", func(t *testing.T) {
+		prev := outputFormat
+		outputFormat = "json"
+		defer func() { outputFormat = prev }()
+
+		svc := &fakeTemplateUpdateService{
+			templates: []hubclient.Template{
+				{ID: "a", Name: "a", Scope: "global", SourceURL: ghSource},
+				{ID: "b", Name: "b", Scope: "project", SourceURL: ghSource},
+			},
+			reimportRes: map[string]*hubclient.ReimportTemplateResponse{"b": keptResp},
+		}
+		out := captureStdout(t, func() {
+			require.NoError(t, updateAllTemplates(context.Background(), svc, "", "", time.Minute))
+		})
+		var res ActionResult
+		require.NoError(t, json.Unmarshal([]byte(out), &res), out)
+		assert.Equal(t, "warn", res.Status)
+		assert.Equal(t, float64(1), res.Details["updated"])
+		assert.Equal(t, float64(1), res.Details["notRefreshed"])
+		assert.Equal(t, float64(0), res.Details["failed"])
+		items, ok := res.Details["notRefreshedItems"].([]interface{})
+		require.True(t, ok, "notRefreshedItems: %v", res.Details["notRefreshedItems"])
+		require.Len(t, items, 1)
+		item := items[0].(map[string]interface{})
+		assert.Equal(t, "b", item["id"])
+		assert.Equal(t, sha, item["keptCommit"])
+		assert.Equal(t, float64(30), item["retryAfterSeconds"])
+	})
+
+	t.Run("hard failure alongside kept still exits non-zero", func(t *testing.T) {
+		svc := &fakeTemplateUpdateService{
+			templates: []hubclient.Template{
+				{ID: "b", Name: "b", Scope: "project", SourceURL: ghSource},
+				{ID: "bad", Name: "bad", Scope: "global", SourceURL: ghSource},
+			},
+			reimportRes: map[string]*hubclient.ReimportTemplateResponse{"b": keptResp},
+			reimportErr: map[string]error{"bad": errors.New("boom")},
+		}
+		err := updateAllTemplates(context.Background(), svc, "", "", time.Minute)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "1 template(s) failed")
+	})
+}
+
+func TestUpdateAllTemplates_UnsupportedSourceCountedAsSkipped(t *testing.T) {
+	const (
+		ghSource    = "https://github.com/acme/repo/tree/main/templates/a"
+		ghBadSource = "https://github.com/acme/repo/tree/main/templates/bad?x=1"
+		glSource    = "https://gitlab.com/grp/proj/-/tree/main/templates/b"
+	)
+
+	t.Run("non-GitHub unsupported_source is skipped", func(t *testing.T) {
+		svc := &fakeTemplateUpdateService{
+			templates: []hubclient.Template{
+				{ID: "a", Name: "a", Scope: "project", SourceURL: ghSource},
+				{ID: "b", Name: "b", Scope: "project", SourceURL: glSource},
+			},
+			reimportErr: map[string]error{
+				"b": &apiclient.APIError{
+					StatusCode: 400,
+					Code:       "unsupported_source",
+					Message:    "refreshing from source is only supported for templates imported from a GitHub folder URL",
+				},
+			},
+		}
+
+		origJSON := outputFormat
+		outputFormat = "json"
+		t.Cleanup(func() { outputFormat = origJSON })
+
+		out := captureStdout(t, func() {
+			err := updateAllTemplates(context.Background(), svc, "", "", time.Minute)
+			require.NoError(t, err)
+		})
+
+		var res ActionResult
+		require.NoError(t, json.Unmarshal([]byte(out), &res))
+		assert.Equal(t, "success", res.Status)
+		assert.Equal(t, float64(1), res.Details["updated"])
+		assert.Equal(t, float64(1), res.Details["skipped"])
+		assert.Equal(t, float64(0), res.Details["failed"])
+		assert.Contains(t, res.Message, "Updated 1, skipped 1 (no refreshable source URL), failed 0")
+	})
+
+	t.Run("GitHub unsupported_source remains a failure", func(t *testing.T) {
+		svc := &fakeTemplateUpdateService{
+			templates: []hubclient.Template{
+				{ID: "a", Name: "a", Scope: "project", SourceURL: ghSource},
+				{ID: "bad", Name: "bad", Scope: "project", SourceURL: ghBadSource},
+			},
+			reimportErr: map[string]error{
+				"bad": &apiclient.APIError{
+					StatusCode: 400,
+					Code:       "unsupported_source",
+					Message:    "refreshing from source is only supported for templates imported from a GitHub folder URL",
+				},
+			},
+		}
+
+		origJSON := outputFormat
+		outputFormat = "json"
+		t.Cleanup(func() { outputFormat = origJSON })
+
+		var runErr error
+		out := captureStdout(t, func() {
+			runErr = updateAllTemplates(context.Background(), svc, "", "", time.Minute)
+		})
+		require.Error(t, runErr)
+		assert.Contains(t, runErr.Error(), "1 template(s) failed")
+
+		var res ActionResult
+		require.NoError(t, json.Unmarshal([]byte(out), &res))
+		assert.Equal(t, "warn", res.Status)
+		assert.Equal(t, float64(1), res.Details["updated"])
+		assert.Equal(t, float64(0), res.Details["skipped"])
+		assert.Equal(t, float64(1), res.Details["failed"])
+	})
 }

@@ -76,7 +76,7 @@ func TestDelegationCeiling_EdgeLookupErrorDenies(t *testing.T) {
 			require.True(t, d.Allowed, "%s with a live edge store: reason %q", name, d.Reason)
 		}
 
-		faulty := NewAuthzService(&edgeLookupErrStore{Store: f.store, failID: f.parentID}, slog.Default())
+		faulty := NewAuthzService(newEdgeLookupErrStore(f.store, f.parentID), slog.Default())
 		for name, d := range f.decisions(faulty, f.parentID) {
 			assert.False(t, d.Allowed, "%s: reason %q", name, d.Reason)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy, name)
@@ -96,7 +96,7 @@ func TestDelegationCeiling_EdgeLookupErrorDenies(t *testing.T) {
 			require.True(t, d.Allowed, "%s with a live edge store: reason %q", name, d.Reason)
 		}
 
-		faulty := NewAuthzService(&edgeLookupErrStore{Store: f.store, failID: f.parentID}, slog.Default())
+		faulty := NewAuthzService(newEdgeLookupErrStore(f.store, f.parentID), slog.Default())
 		for name, d := range f.decisions(faulty, childID) {
 			assert.False(t, d.Allowed, "%s: reason %q", name, d.Reason)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy, name)
@@ -141,12 +141,12 @@ func TestWalkDelegationChain_DuplicateActiveEdgesDenyRead(t *testing.T) {
 	f := newCeilingStoreErrorFixture(t, "dup")
 	secondUser := tid("cse-user-dup-2")
 	createDCUser(t, f.store, secondUser, "cse-dup-2@test.com", f.projectID, store.ProjectRoleOwner)
-	st := &extraEdgeStore{Store: f.store, delegateID: f.parentID, extra: &store.DelegationEdge{
+	st := newExtraEdgeStore(f.store, f.parentID, &store.DelegationEdge{
 		ID:            tid("cse-dup-extra-edge"),
 		DelegatorType: store.DelegationPrincipalUser, DelegatorID: secondUser,
 		DelegateType: store.DelegationPrincipalAgent, DelegateID: f.parentID,
 		ScopeType: store.RoleScopeProject, ScopeID: f.projectID, Role: string(AgentRoleFull), Active: true,
-	}}
+	})
 	ctx := context.Background()
 	res := Resource{Type: "project", ID: f.projectID}
 
@@ -252,9 +252,11 @@ func TestProgenyListPredicate_NarrowerThanPointRead(t *testing.T) {
 	// The source agent's delegator holds template.read on the record it owns,
 	// and not on the bare kind.
 	record := Resource{Type: "template", ID: src.ID, OwnerID: sourceUser}
-	holds, detail := f.authz.relationshipSourceDelegationHolds(ctx, sourceAgent, record, "template.read")
+	holds, detail, err := f.authz.relationshipSourceDelegationHolds(ctx, sourceAgent, record, "template.read")
+	require.NoError(t, err)
 	require.True(t, holds, "record-level delegation: %s", detail)
-	holds, _ = f.authz.relationshipSourceDelegationHolds(ctx, sourceAgent, Resource{Type: "template"}, "template.read")
+	holds, _, err = f.authz.relationshipSourceDelegationHolds(ctx, sourceAgent, Resource{Type: "template"}, "template.read")
+	require.NoError(t, err)
 	require.False(t, holds, "kind-level delegation")
 
 	d := decidePerm(f.authz, reader, record, ActionRead, "template.read", true)

@@ -18,8 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
@@ -131,6 +129,45 @@ func (s *Server) webAttachmentMaxBytes(ctx context.Context) int64 {
 	return s.attachmentMaxBytes(ctx, toArtifacts)
 }
 
+// Reasons reported in AttachmentWarning when a named artifact attachment
+// cannot be bound to a stored message (ptone/scion#6766).
+const (
+	attachmentWarnAlreadyBound  = "attachment was already sent in another message"
+	attachmentWarnNotOwned      = "attachment does not belong to this sender"
+	attachmentWarnMissingUpload = "attachment upload could not be found"
+	attachmentWarnNoProject     = "the message project could not be determined for this attachment"
+	attachmentWarnBindFailed    = "the hub could not bind the attachment to the message"
+)
+
+// attachmentBindWarningReason maps a BindAttachment error to a short,
+// host-independent explanation for the sender.
+func attachmentBindWarningReason(err error) string {
+	switch {
+	case errors.Is(err, artifacts.ErrAttachmentBound):
+		return attachmentWarnAlreadyBound
+	case errors.Is(err, artifacts.ErrAttachmentNotOwned):
+		return attachmentWarnNotOwned
+	case errors.Is(err, artifacts.ErrNotFound):
+		return attachmentWarnMissingUpload
+	default:
+		return attachmentWarnBindFailed
+	}
+}
+
+// attachmentBindWarning builds the sender-visible warning for one artifact
+// attachment that could not be bound to its message.
+func attachmentBindWarning(ref AttachmentRef, reason string) AttachmentWarning {
+	path := ref.Name
+	if path == "" {
+		path = ref.ID
+	}
+	return AttachmentWarning{
+		ID:     ref.ID,
+		Path:   path,
+		Reason: reason,
+	}
+}
+
 // bindChatAttachments binds each artifact attachment of refs to the stored
 // message messageID, sent by (senderKind, senderID), under the
 // attachment's row lock,
@@ -138,14 +175,17 @@ func (s *Server) webAttachmentMaxBytes(ctx context.Context) int64 {
 // could not be derived, and then no attachment is bound). It returns refs
 // without those that could not be bound (one sent meanwhile in another
 // message, for example), so the message never names an attachment it does
-// not hold. AttachmentStore references are returned as they are. A failure
-// is logged with the attachment id only.
-func (s *Server) bindChatAttachments(ctx context.Context, senderKind, senderID, messageID string, project *string, refs []AttachmentRef) []AttachmentRef {
+// not hold, together with one AttachmentWarning per dropped attachment so the
+// caller can report the drop to the sender (ptone/scion#6766). AttachmentStore
+// references are returned as they are. A failure is logged with the attachment
+// id only.
+func (s *Server) bindChatAttachments(ctx context.Context, senderKind, senderID, messageID string, project *string, refs []AttachmentRef) ([]AttachmentRef, []AttachmentWarning) {
 	if len(refs) == 0 {
-		return refs
+		return refs, nil
 	}
 	var svc *artifacts.Service
 	out := make([]AttachmentRef, 0, len(refs))
+	var warnings []AttachmentWarning
 	for _, ref := range refs {
 		if !ref.artifact {
 			out = append(out, ref)
@@ -154,6 +194,7 @@ func (s *Server) bindChatAttachments(ctx context.Context, senderKind, senderID, 
 		if project == nil {
 			s.messageLog.Error("No message project for the attachment; dropped from the message",
 				"attachment", ref.ID, "message", messageID)
+			warnings = append(warnings, attachmentBindWarning(ref, attachmentWarnNoProject))
 			continue
 		}
 		if svc == nil {
@@ -162,11 +203,12 @@ func (s *Server) bindChatAttachments(ctx context.Context, senderKind, senderID, 
 		if err := svc.BindAttachment(ctx, ref.ID, senderKind, senderID, messageID, *project); err != nil {
 			s.messageLog.Error("Failed to bind attachment to message; dropped from the message",
 				"attachment", ref.ID, "message", messageID, "error", err)
+			warnings = append(warnings, attachmentBindWarning(ref, attachmentBindWarningReason(err)))
 			continue
 		}
 		out = append(out, ref)
 	}
-	return out
+	return out, warnings
 }
 
 // bindProject returns the project to record on the artifact attachments of
@@ -214,27 +256,6 @@ func legacyAttachmentRefs(refs []AttachmentRef) []AttachmentRef {
 	}
 	return out
 }
-
-// stageArtifactAttachment copies artifact attachment ref, bound to message
-// messageID, into the agent staging directory and returns the agent-visible
-// path. It is part of the send path only (stageChatAttachments), after the
-// send was authorized and the message stored: the bytes are opened through
-// OpenBoundAttachment, which checks no caller, so it must never be reached
-// from a request that names an attachment.
-func (s *Server) stageArtifactAttachment(ctx context.Context, staging *attachmentStaging, messageID string, ref AttachmentRef) (string, error) {
-	if staging == nil {
-		return "", errNoAttachmentStaging
-	}
-	svc := s.attachmentService()
-	return staging.stageFrom(func() (io.ReadCloser, error) {
-		rc, _, err := svc.OpenBoundAttachment(ctx, ref.ID, messageID)
-		return rc, err
-	}, ref.ID, ref.Name)
-}
-
-// errNoAttachmentStaging: the project has no staging directory, and an
-// artifact attachment has no hub-local path to send instead.
-var errNoAttachmentStaging = errors.New("no attachment staging directory for this project")
 
 // mergeArtifactAttachments adds the artifact attachments of the messages
 // in msgIDs to byMessage (the AttachmentStore attachments of history),
@@ -371,23 +392,7 @@ func (s *Server) messageProjectForBind(ctx context.Context, msg *store.Message) 
 		}
 		return agent.ProjectID, nil
 	}
-	if msg.ThreadID == "" || strings.HasPrefix(msg.ThreadID, "dm:") {
-		return "", nil
-	}
-	s.mu.RLock()
-	wcs := s.webChatStore
-	s.mu.RUnlock()
-	if wcs == nil {
-		return "", nil
-	}
-	topic, err := wcs.GetTopic(ctx, msg.ThreadID)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && topic == nil) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("topic lookup: %w", err)
-	}
-	return topic.ProjectID, nil
+	return "", nil
 }
 
 // dmAgentParties returns the agent ids named in the key of direct

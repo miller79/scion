@@ -37,6 +37,7 @@ import (
 func TestCheckHubImportSource_Default(t *testing.T) {
 	allowed := map[string]string{
 		"https://github.com/acme/repo/tree/main/templates": "https://github.com/acme/repo/tree/main/templates",
+		"https://github.com:443/acme/repo/tree/main/t":     "https://github.com/acme/repo/tree/main/t",
 		"https://GitHub.com/acme/repo/tree/main/templates": "https://github.com/acme/repo/tree/main/templates",
 		"HTTPS://github.com/acme/repo":                     "https://github.com/acme/repo",
 		"https://github.com/acme/repo/archive/main.tar.gz": "https://github.com/acme/repo/archive/main.tar.gz",
@@ -249,4 +250,149 @@ func TestAllowedImportSources_V1YAMLRoundTrip(t *testing.T) {
 	back := ConvertGlobalToV1ServerConfig(gc)
 	require.NotNil(t, back.Hub)
 	assert.Equal(t, []string{"gs://team-bucket/templates"}, back.Hub.AllowedImportSources)
+}
+
+// TestCheckHubImportSourceWithOptions_MultiProviderSCM verifies D3: built-in
+// non-GitHub SaaS SCM web hosts (gitlab.com, dev.azure.com, *.visualstudio.com,
+// bitbucket.org) are default-allowed only when MultiProviderSCM is true, while
+// SSH/API/spoofed hosts stay refused.
+func TestCheckHubImportSourceWithOptions_MultiProviderSCM(t *testing.T) {
+	multiAllowed := map[string]string{
+		"https://gitlab.com/grp/sub/templates/-/tree/main/tmpl": "https://gitlab.com/grp/sub/templates/-/tree/main/tmpl",
+		"https://gitlab.com:443/grp/proj":                       "https://gitlab.com/grp/proj",
+		"https://GitLab.com/grp/proj":                           "https://gitlab.com/grp/proj",
+		"https://dev.azure.com/org/proj/_git/repo":              "https://dev.azure.com/org/proj/_git/repo",
+		"https://myorg.visualstudio.com/proj/_git/repo":         "https://myorg.visualstudio.com/proj/_git/repo",
+		"https://bitbucket.org/ws/repo/src/main/templates":      "https://bitbucket.org/ws/repo/src/main/templates",
+	}
+
+	// With MultiProviderSCM=false (default), all non-GitHub SaaS hosts are refused.
+	for raw := range multiAllowed {
+		_, err := CheckHubImportSource(raw, nil)
+		require.ErrorIs(t, err, ErrImportSourceNotAllowed, "default policy must refuse %q", raw)
+		_, err = CheckHubImportSourceWithOptions(raw, nil, ImportSourcePolicyOptions{MultiProviderSCM: false})
+		require.ErrorIs(t, err, ErrImportSourceNotAllowed, "MultiProviderSCM=false must refuse %q", raw)
+	}
+
+	// With MultiProviderSCM=true, all built-in SaaS web hosts are allowed.
+	opts := ImportSourcePolicyOptions{MultiProviderSCM: true}
+	for raw, want := range multiAllowed {
+		got, err := CheckHubImportSourceWithOptions(raw, nil, opts)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+	// GitHub remains allowed with MultiProviderSCM=true, including explicit :443.
+	for raw, want := range map[string]string{
+		"https://github.com/acme/repo/tree/main/templates": "https://github.com/acme/repo/tree/main/templates",
+		"https://github.com:443/acme/repo/tree/main/t":     "https://github.com/acme/repo/tree/main/t",
+	} {
+		got, err := CheckHubImportSourceWithOptions(raw, nil, opts)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+
+	// Azure DevOps web URLs may carry only "path" and "version" query keys when MultiProviderSCM=true.
+	for raw, want := range map[string]string{
+		"https://dev.azure.com/org/proj/_git/repo?path=/templates&version=GBmain":           "https://dev.azure.com/org/proj/_git/repo?path=/templates&version=GBmain",
+		"https://myorg.visualstudio.com/proj/_git/repo?path=/sub&version=GBrelease/2026/q4": "https://myorg.visualstudio.com/proj/_git/repo?path=/sub&version=GBrelease/2026/q4",
+	} {
+		got, err := CheckHubImportSourceWithOptions(raw, nil, opts)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+		// Must stay refused when MultiProviderSCM=false.
+		_, err = CheckHubImportSourceWithOptions(raw, nil, ImportSourcePolicyOptions{MultiProviderSCM: false})
+		require.ErrorIs(t, err, ErrImportSourceNotAllowed, "MultiProviderSCM=false must refuse %q", raw)
+	}
+
+	// Non-web hosts (SSH, API, multi-label subdomains, spoofed hosts, bad ports/schemes/userinfo/query) stay refused.
+	alwaysRefused := []string{
+		"https://vs-ssh.visualstudio.com/v3/org/proj/repo",
+		"https://ssh.dev.azure.com/v3/org/proj/repo",
+		"https://dev.azure.com/org/proj/_git/repo?token=SECRET",
+		"https://dev.azure.com/org/proj/_git/repo?path=/a&path=/b",
+		"https://dev.azure.com/org/proj/_git/repo?path=/a;version=GBmain",
+		"https://github.com/acme/repo?path=/a&version=GBmain",
+		"https://altssh.gitlab.com/grp/proj",
+		"https://api.bitbucket.org/2.0/repositories/ws/repo",
+		"https://api.github.com/repos/acme/repo",
+		"https://gitlab.com/grp/proj/-/tree/main/tmpl?private_token=SECRET",
+		"https://gitlab.com/grp/proj/-/tree/main/tmpl?ref_type=heads&x=1",
+		"https://gitlab.com/grp/proj/-/tree/main/tmpl?ref_type=heads&ref_type=tags",
+		"https://gitlab.com/grp/proj/-/tree/main/tmpl?ref_type=other",
+		"https://gitlab.com/grp/proj/-/tree/main/tmpl?ref_type=heads#frag",
+		"https://gitlab.com/grp/proj/-/tree/main/tmpl?",
+		"https://github.com/acme/repo/tree/main/tmpl?ref_type=heads",
+		"https://codeload.github.com/acme/repo/tar.gz/main",
+		"https://a.b.visualstudio.com/proj/_git/repo",
+		"https://visualstudio.com/proj/_git/repo",
+		"https://gitlab.com.evil.example/grp/proj",
+		"http://gitlab.com/grp/proj",
+		"https://user:SECRET@gitlab.com/grp/proj",
+		"https://gitlab.com:8443/grp/proj",
+		"https://gitlab.com/grp/proj?private_token=SECRET",
+		"https://gitlab.com/grp/proj#frag",
+		"https://selfhosted.gitlab.example.com/grp/proj",
+	}
+	for _, raw := range alwaysRefused {
+		_, err := CheckHubImportSourceWithOptions(raw, nil, opts)
+		require.ErrorIs(t, err, ErrImportSourceNotAllowed, "MultiProviderSCM=true must refuse %q", raw)
+		assert.NotContains(t, err.Error(), raw)
+		assert.NotContains(t, err.Error(), "SECRET")
+	}
+}
+
+// TestCheckHubImportSourceWithOptions_GitLabRefType verifies that GitLab web
+// URLs carrying only ?ref_type=heads or ?ref_type=tags are accepted and
+// canonicalized away under MultiProviderSCM, while non-GitLab hosts,
+// experiment-off mode, allowlist entries, extra query params, and fragments
+// remain refused without echoing the URL.
+func TestCheckHubImportSourceWithOptions_GitLabRefType(t *testing.T) {
+	opts := ImportSourcePolicyOptions{MultiProviderSCM: true}
+	valid := map[string]string{
+		"https://gitlab.com/grp/sub/repo/-/tree/main/tmpl?ref_type=heads": "https://gitlab.com/grp/sub/repo/-/tree/main/tmpl",
+		"https://gitlab.com/grp/repo/-/tree/v1.2.3/tmpl?ref_type=tags":    "https://gitlab.com/grp/repo/-/tree/v1.2.3/tmpl",
+		"https://GitLab.com:443/grp/repo/-/blob/main/a.md?ref_type=heads": "https://gitlab.com/grp/repo/-/blob/main/a.md",
+	}
+	for raw, want := range valid {
+		got, err := CheckHubImportSourceWithOptions(raw, nil, opts)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+
+		// With MultiProviderSCM=false, gitlab.com is still refused even when
+		// explicitly allowlisted (experiment-off parity with main).
+		_, err = CheckHubImportSourceWithOptions(raw, nil, ImportSourcePolicyOptions{MultiProviderSCM: false})
+		require.ErrorIs(t, err, ErrImportSourceNotAllowed, raw)
+		assert.NotContains(t, err.Error(), raw)
+
+		allowlist, normErr := NormalizeAllowedImportSources([]string{"https://gitlab.com/"})
+		require.NoError(t, normErr)
+		_, err = CheckHubImportSourceWithOptions(raw, allowlist, ImportSourcePolicyOptions{MultiProviderSCM: false})
+		require.ErrorIs(t, err, ErrImportSourceNotAllowed, "allowlisted gitlab with ?ref_type must be refused when MultiProviderSCM=false: %s", raw)
+		assert.NotContains(t, err.Error(), raw)
+	}
+
+	// Allowlist entries never accept query strings, including ?ref_type=heads.
+	_, err := NormalizeAllowedImportSources([]string{"https://gitlab.com/grp/repo?ref_type=heads"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "ref_type")
+}
+
+func TestStripGitLabRefTypeQuery(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://gitlab.com/grp/repo/-/tree/main/templates?ref_type=heads", "https://gitlab.com/grp/repo/-/tree/main/templates"},
+		{"https://gitlab.com/grp/repo/-/tree/v1.0/templates?ref_type=tags", "https://gitlab.com/grp/repo/-/tree/v1.0/templates"},
+		{"https://gitlab.com/grp/repo/-/tree/feat%2Fx/my templates?ref_type=heads", "https://gitlab.com/grp/repo/-/tree/feat%2Fx/my templates"},
+		{"https://GitLab.com/grp/repo/-/tree/main/templates?ref_type=heads", "https://GitLab.com/grp/repo/-/tree/main/templates"},
+		{"https://gitlab.com/grp/repo/-/tree/main/templates", "https://gitlab.com/grp/repo/-/tree/main/templates"},
+		{"https://gitlab.com/grp/repo/-/tree/main/templates?ref_type=other", "https://gitlab.com/grp/repo/-/tree/main/templates?ref_type=other"},
+		{"https://gitlab.com/grp/repo/-/tree/main/templates?ref_type=heads&x=1", "https://gitlab.com/grp/repo/-/tree/main/templates?ref_type=heads&x=1"},
+		{"https://github.com/org/repo/tree/main/templates?ref_type=heads", "https://github.com/org/repo/tree/main/templates?ref_type=heads"},
+		{":gcs:bucket/templates", ":gcs:bucket/templates"},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, StripGitLabRefTypeQuery(tc.in), tc.in)
+	}
 }

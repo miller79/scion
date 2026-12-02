@@ -18,6 +18,7 @@
       "default_thinking_level",
       "default_max_agent_role",
       "default_agent_role",
+      "default_installation_agent_role",
       "default_runtime_broker",
       "default_timezone",
       "default_gcp_identity_mode",
@@ -116,7 +117,8 @@
       "server.github_app.installation_url",
       "server.github_app.private_key_path",
       "server.github_app.app_slug",
-      "server.github_app.command_mention_aliases"
+      "server.github_app.command_mention_aliases",
+      "server.github_app.extra_repos_policy"
     ],
     "harness_configs": [
       "harness_configs"
@@ -125,11 +127,23 @@
       "server.hub.observability.metrics_enabled",
       "server.hub.observability.tracing_enabled"
     ],
+    "jira": [
+      "server.jira",
+      "server.jira.site_url",
+      "server.jira.cloud_id",
+      "server.jira.webhooks_enabled",
+      "server.jira.mcp_enabled",
+      "server.jira.mcp_url",
+      "server.jira.api_base_url",
+      "server.jira.auth_url"
+    ],
     "lifecycle": [
       "server.hub.auto_suspend_stalled",
       "server.hub.stalled_threshold",
       "server.hub.auto_suspend_idle",
       "server.hub.idle_suspend_after",
+      "server.hub.background_liveness_cap_local",
+      "server.hub.background_liveness_cap_reserved",
       "server.hub.soft_delete_retention",
       "server.hub.soft_delete_retain_files",
       "server.hub.start_claim_lease_ttl",
@@ -197,6 +211,8 @@
       "telemetry.retention.hourly_rollups_days",
       "telemetry.retention.daily_rollups_days",
       "telemetry.retention.scope_counters_days",
+      "telemetry.retention.group_rollups_days",
+      "telemetry.retention.budget_state_days",
       "telemetry.retention.meter_health_days",
       "telemetry.retention.sweep_interval",
       "telemetry.retention.batch_size",
@@ -204,7 +220,13 @@
     ],
     "uploads": [
       "server.hub.uploads.max_attachment_size",
-      "server.hub.uploads.max_workspace_file_size"
+      "server.hub.uploads.max_workspace_file_size",
+      "server.hub.uploads.chunk_bytes",
+      "server.hub.uploads.session_idle_ttl",
+      "server.hub.uploads.session_max_lifetime",
+      "server.hub.uploads.max_sessions_per_user",
+      "server.hub.uploads.max_pending_bytes_per_user",
+      "server.hub.uploads.max_pending_bytes_hub"
     ]
   },
   "layer0_prefixes": [
@@ -251,6 +273,7 @@
     "server.hub.csp_report_raw_samples",
     "server.hub.membership_sweep_report_only",
     "server.hub.missing_agent_grace",
+    "server.hub.message_ready_hold",
     "server.hub.conduit",
     "server.hub.port_proxy",
     "server.hub.sse",
@@ -261,7 +284,8 @@
     "server.hub.schedules",
     "server.hub.default_message_mode",
     "server.hub.init_firewall",
-    "server.relay"
+    "server.relay",
+    "server.mcp"
   ],
   "file_keys": [
     "active_profile",

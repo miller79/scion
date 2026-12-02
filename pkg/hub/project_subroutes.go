@@ -49,6 +49,7 @@ const (
 	projectSubRouteTriggerSources    projectSubRouteKind = "trigger-sources"
 	projectSubRouteSystemOne         projectSubRouteKind = "system-one"
 	projectSubRouteUsage             projectSubRouteKind = "usage"
+	projectSubRouteGit               projectSubRouteKind = "git"
 )
 
 // projectSubRouteTable lists every first path segment after
@@ -88,9 +89,11 @@ var projectSubRouteTable = map[string]projectSubRouteKind{
 	"import-templates":         projectSubRouteCatalogImport,
 	"import-harness-configs":   projectSubRouteCatalogImport,
 	"workspace":                projectSubRouteWorkspace,
+	"github":                   projectSubRouteGitHub,
 	"github-installation":      projectSubRouteGitHub,
 	"github-status":            projectSubRouteGitHub,
 	"github-permissions":       projectSubRouteGitHub,
+	"github-extra-repos":       projectSubRouteGitHub,
 	"git-identity":             projectSubRouteGitHub,
 	"visitors":                 projectSubRouteVisitors,
 	"leave":                    projectSubRouteLeave,
@@ -98,6 +101,7 @@ var projectSubRouteTable = map[string]projectSubRouteKind{
 	"trigger-sources":          projectSubRouteTriggerSources,
 	"system-one":               projectSubRouteSystemOne,
 	"usage":                    projectSubRouteUsage,
+	"git":                      projectSubRouteGit,
 }
 
 // projectSubRouteListed reports whether subPath (the path after

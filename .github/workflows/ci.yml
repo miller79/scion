@@ -213,39 +213,78 @@ jobs:
           ./hack/check-fork-ci-gate.sh --selftest
           ./hack/check-fork-ci-gate.sh
 
-  build-and-test:
-    name: Build & Test
+  # DowngradeFloor vs the nightly cut (scripts/release/check-downgrade-floor-cut.sh,
+  # ptone/scion#9831). When a commit on main changes pkg/version.DowngradeFloor,
+  # the floor must name the first nightly that contains the commit; otherwise
+  # that nightly refuses to tag (later floor) or a nightly without the migration
+  # stays a downgrade target (earlier floor). Push-only: it cannot block the
+  # merge, but it turns red minutes after it, usually hours before the 03:00
+  # UTC cut. The base is the push's previous main (github.event.before), so a
+  # multi-commit push is checked as a whole; HEAD^1 when that is unavailable.
+  # When the floor is unchanged, hack/checkfloormigrations flags destructive
+  # changes in the ent schema and the hand-written migration homes in its
+  # header, which then need a floor bump or a "Downgrade-Floor: not-needed:
+  # <reason>" trailer (ptone/scion#9981).
+  # Stays on ubuntu-latest: a quick check with a stdlib-only Go helper.
+  downgrade-floor-cut-check:
+    name: DowngradeFloor cut check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (github.event_name == 'push') }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 50
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Setup Go
+        id: go
+        uses: ./.github/actions/setup-go-cache
+        with:
+          workload: downgrade-floor-cut-check
+
+      - name: Check DowngradeFloor against the nightly cut
+        env:
+          BEFORE: ${{ github.event.before }}
+          GOTOOLCHAIN: local
+        run: |
+          base=HEAD^1
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]] \
+              && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
+            base="$BEFORE"
+          fi
+          ./scripts/release/check-downgrade-floor-cut.sh --landed --base "$base"
+
+      - name: Save Go cache
+        uses: ./.github/actions/save-go-cache
+        with:
+          key: ${{ steps.go.outputs.cache-key }}
+          cache-hit: ${{ steps.go.outputs.cache-hit }}
+
+  build-and-lint:
+    name: Build & Lint
     # Stays on ubuntu-latest for now. Routed, it would add 15-20 runner-minutes
     # to every run, more than the cr-ci runners (MAX_CONCURRENT_RUNNERS 4)
     # absorb at the fork's peak hours. It moves to the cr-ci runner in its own
     # change once capacity is raised (the 15-runner quota), with a warm-cache
     # timing measurement (cr-ci-rev-16 O1).
     runs-on: ubuntu-latest
-    # Sized from data (ptone/scion#3183): over the 267 successful upstream
-    # runs of this job on 2026-10-04/05, the job took p50 13.4m / p95 14.4m /
-    # max 14.5m (Run Tests: p50 4.7m / max 5.1m). Without a limit the job
-    # inherits GitHub's 360m default: two stalled Run Tests on 2026-10-05
-    # ran 41m and 83m (78m silent) until cancelled by hand.
-    # Resized (ptone/scion#7279): over the 34 completed upstream main-push
-    # runs of 2026-11-03, successful runs took up to 29.6m and the steps
-    # before Run Tests up to 21.0m (all steps ~1.3x slower on slow runners);
-    # three runs hit the 30m limit, two inside Run Tests and one in Save Go
-    # cache after the tests passed. Worst case under the Run Tests watchdog
-    # below is ~37m (21.0m max pre-test steps + 15m deadline + 1m grace +
-    # Build Binary).
-    # Budget: the watchdog's diagnostics end ~16.1m into Run Tests, so this
-    # timeout cuts them off if the steps before Run Tests take more than
-    # ~28.9m (max 21.0m on 2026-11-03). Keep timeout > pre-test max + ~17m
-    # (21.0m + ~17m = ~38m < 45m on 2026-11-03): raise it if steps are added
-    # before Run Tests or they grow.
+    # Sized from data (ptone/scion#10301): after Run Tests moved out into the
+    # parallel fast-test shard matrix below, this job runs only web build/checks,
+    # fmt/vet/custom guards, Build Binary, and Save Go cache. On 2026-11-30
+    # upstream main runs, those steps took 18m-27.5m (bimodal ubuntu-latest
+    # hardware), leaving ~15m+ headroom under 45m (returned from the 60m stopgap
+    # in ptone/scion#10285).
     timeout-minutes: 45
     # needs: changes gates the web checks below (typecheck, e2e-perf
     # lint/test, Vitest) on changes.outputs.web_checks (ptone/scion#4256):
     # true when a PR touches web/, harnesses/, any pkg/**/testdata/ or this
     # workflow (the out-of-tree inputs those checks read; see the regex in
-    # the changes job). The job itself always runs, so the "Build & Test"
-    # check is always reported: !cancelled() keeps it running even when the
-    # changes job fails.
+    # the changes job). !cancelled() keeps this job running even when the
+    # changes job fails; the build-and-test rollup job below guarantees the
+    # "Build & Test" check is always reported.
     #
     # Each gated step uses
     #   needs.changes.result != 'success' ||
@@ -259,7 +298,7 @@ jobs:
     # before.
     #
     # Build Web UI is NOT gated: web/embed.go embeds web/dist/client into
-    # the Go build, and the Go tests and Build Binary below need it.
+    # the Go build, and Build Binary below needs it.
     needs: changes
     if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (!cancelled()) }}
     steps:
@@ -449,6 +488,17 @@ jobs:
       - name: Test the pkg/hub shard skip summary
         run: make hubshard-skip-summary-selftest
 
+      # Fast-test shard manifest parity and self-tests (ptone/scion#10301).
+      - name: Check fast-test shard parity
+        run: |
+          if ! make fastshard-parity; then
+            echo "::error title=fast-test shard parity::hack/fastshard/shards.txt would drop, duplicate or misconfigure test-fast-ci packages; see the step log above and hack/fastshard/README.md."
+            exit 1
+          fi
+
+      - name: Test fast-test shard planner and hang watchdog
+        run: make fastshard-selftest hangwatch-selftest testpart-selftest
+
       - name: Check Annotation Prefix
         run: make check-annotation-prefix
 
@@ -493,6 +543,26 @@ jobs:
       - name: Check Conversation Upsert Guard
         run: ./hack/check-conversation-upsert-guard.sh
 
+      - name: Check Hub Store Embeds Guard
+        run: |
+          set +e
+          ./hack/check-hub-store-embeds.sh --self-test
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            set -e
+            echo "::error title=Hub store embeds NOT checked::check-hub-store-embeds --self-test failed (exit $rc) — the guard itself is broken or could not run, so nothing was analysed."
+            exit "$rc"
+          fi
+          ./hack/check-hub-store-embeds.sh
+          rc=$?
+          set -e
+          if [ "$rc" -eq 1 ]; then
+            echo "::error title=Hub store embeds::pkg/hub/*_test.go store.Store embeds do not match hack/hub-store-embeds-baseline.txt. For new test doubles, use hubstorefakes.HookStore (pkg/hub/internal/hubstorefakes); if embeds were removed, lower or delete the entry in hack/hub-store-embeds-baseline.txt. Details are in the step log."
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error title=Hub store embeds NOT checked::check-hub-store-embeds could not run (exit $rc) — nothing was analysed."
+          fi
+          exit "$rc"
+
       - name: Check Hub Store Reassignment Guard
         run: |
           set +e
@@ -531,6 +601,31 @@ jobs:
           elif [ "$rc" -ne 0 ]; then
             echo "::error title=Store delete callers NOT checked::check-store-delete-callers could not run (exit $rc) — nothing was analysed."
           fi
+          exit "$rc"
+
+      - name: Check Root Open Callers
+        run: |
+          # Invoked directly rather than via `make check-root-open`: GNU make
+          # reports its own failure code (always 2), which would collapse the
+          # script's exit 1 (violations / stale allowlist) and exit 3/4
+          # (nothing was analysed; see hack/LINT-CONVENTIONS.md) into one
+          # indistinguishable result.
+          set +e
+          ./hack/check-root-open.sh --self-test
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            set -e
+            echo "::error title=Root open callers NOT checked::check-root-open --self-test failed (exit $rc) — the guard itself is broken or could not run, so nothing was analysed."
+            exit "$rc"
+          fi
+          ./hack/check-root-open.sh
+          rc=$?
+          set -e
+          case "$rc" in
+            0) ;;
+            1) echo "::error title=Root open callers::A direct (*os.Root).Open/OpenFile/Create or os.OpenInRoot call does not match hack/root-open-allowlist.txt. Use pkg/util/rootopen helpers, or add/update a justified entry in hack/root-open-allowlist.txt. Details are in the step log." ;;
+            *) echo "::error title=Root open callers NOT checked::check-root-open could not run (exit $rc) — NOTHING WAS ANALYSED. This is an environment failure, not a statement about the codebase." ;;
+          esac
           exit "$rc"
 
       - name: Check ent driver assertions
@@ -611,6 +706,11 @@ jobs:
           esac
           exit "$rc"
 
+      - name: Check ATIF-v1.8 Schema Drift
+        if: ${{ !cancelled() }}
+        run: |
+          CI=true ./hack/check-atif-schema.sh
+
       - name: Test Image and CD Scripts
         run: |
           if ! make test-image-scripts; then
@@ -679,6 +779,56 @@ jobs:
             0) ;;
             1) echo "::error title=Agent mutators::An ent agent mutation outside pkg/store bypasses the lifecycle observer (WP1 design 2.8). Route it through a store method that observes the write. See the step log above." ;;
             *) echo "::error title=Agent mutators NOT checked::check-agent-mutators could not run (exit $rc) — NOTHING WAS ANALYSED. This is an environment failure, not a statement about the codebase." ;;
+          esac
+          exit "$rc"
+
+      - name: Check Trigger Re-attribution
+        run: |
+          # mixed-rule-arrays-design.md §11.6 (ptone/scion#9916, #9990): every
+          # trigger re-attribution and AuthorityCeiling / InitiatorAttribution
+          # write under pkg/hub/... must go through (*Server).reattributeTriggerRevision.
+          # Invoked directly, like check-agent-mutators, so exit 1 (finding)
+          # and exit 2 (nothing analysed) stay distinct.
+          # Keep this step directly after Check Agent Mutators: both run
+          # go/packages over pkg/hub, so this step reuses the warm export cache
+          # (~6-9s) instead of paying the cold compile cost a second time.
+          set +e
+          ./hack/check-trigger-reattribution.sh --self-test
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            set -e
+            echo "::error title=Trigger re-attribution NOT checked::check-trigger-reattribution --self-test failed (exit $rc) — the guard itself is broken or could not run, so nothing was analysed."
+            exit "$rc"
+          fi
+          ./hack/check-trigger-reattribution.sh
+          rc=$?
+          set -e
+          case "$rc" in
+            0) ;;
+            1) echo "::error title=Trigger re-attribution::A trigger re-attribution or AuthorityCeiling/InitiatorAttribution write under pkg/hub/... bypasses (*Server).reattributeTriggerRevision (mixed-rule-arrays-design.md §11.6). See the step log above." ;;
+            *) echo "::error title=Trigger re-attribution NOT checked::check-trigger-reattribution could not run (exit $rc) — NOTHING WAS ANALYSED. This is an environment failure, not a statement about the codebase." ;;
+          esac
+          exit "$rc"
+
+      - name: Check Dispatch Agent Role Writer Guard
+        run: |
+          # Keep directly after Check Trigger Re-attribution to reuse the warm
+          # pkg/hub export cache (ptone/scion#9837 §8).
+          set +e
+          ./hack/check-dispatch-role.sh --self-test
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            set -e
+            echo "::error title=Dispatch role writer NOT checked::check-dispatch-role --self-test failed (exit $rc) — the guard itself is broken or could not run, so nothing was analysed."
+            exit "$rc"
+          fi
+          ./hack/check-dispatch-role.sh
+          rc=$?
+          set -e
+          case "$rc" in
+            0) ;;
+            1) echo "::error title=Dispatch role writer::A DispatchAgentEventPayload.AgentRole or AgentRoleSource write under pkg/hub/... bypasses (*Server).nextDispatchRole (ptone/scion#9837 §8). See the step log above." ;;
+            *) echo "::error title=Dispatch role writer NOT checked::check-dispatch-role could not run (exit $rc) — NOTHING WAS ANALYSED. This is an environment failure, not a statement about the codebase." ;;
           esac
           exit "$rc"
 
@@ -846,201 +996,28 @@ jobs:
           esac
           exit "$rc"
 
-      # Run Tests with a diagnostic hang watchdog (ptone/scion#3183). It is
-      # diagnostic only: no retries, and on a normal pass or fail the step
-      # exits with make test-fast-ci's own exit code. If the tests are still
-      # running at the deadline (15m, ~3x the slowest successful Run Tests
-      # of 5.1m), it logs the test process tree, the full process tree and
-      # every pipe fd with its owning PID, sends SIGQUIT to the Go test
-      # binaries (goroutine dumps), then to the whole tree, SIGKILLs what is
-      # left, and fails with exit 124.
-      # The step timeout is only a backstop in case the watchdog itself fails.
-      - name: Run Tests
-        timeout-minutes: 18
+      - name: Check Pi Harness Version Sync
         run: |
-          deadline_secs=900   # 15m
-          grace_secs=30       # per escalation stage (QUIT binaries, QUIT tree)
-          test_cmd=(make test-fast-ci)
-
-          # bash starts background jobs with SIGINT/SIGQUIT ignored, and that
-          # survives exec. Go test binaries get goroutine dumps on SIGQUIT
-          # regardless (the Go runtime reinstalls its SIGQUIT handler), but
-          # make/go keep an ignored SIGINT, so cancellation (INT) would not
-          # reach them, and non-Go children would ignore the stage-2 QUIT.
-          # env --default-signal (GNU coreutils >= 8.31) restores the defaults
-          # a foreground make had. Probe for it so that a coreutils without
-          # the flag (e.g. an older uutils) degrades instead of failing.
-          sigreset=(env "--default-signal=INT,QUIT")
-          if ! "${sigreset[@]}" true >/dev/null 2>&1; then
-            echo "hangwatch: note: env --default-signal is unavailable; running make test-fast-ci without it (cancel will forward TERM as well as INT)"
-            sigreset=()
-          fi
-
-          # PIDs (other than this shell) that hold the write end of this
-          # step's output pipe on their stdout or stderr. This catches
-          # orphans that left the test session (setsid, daemonised) and would
-          # keep the step's output open after make exits. Only write ends
-          # count (fdinfo access mode O_WRONLY or O_RDWR), so a process that
-          # reads the pipe on fd 1 or 2 is never matched.
-          step_out=$(readlink "/proc/$$/fd/1" 2>/dev/null || true)
-          step_err=$(readlink "/proc/$$/fd/2" 2>/dev/null || true)
-          # No pipeline inside: its own subshells would hold stderr too.
-          pipe_holders() {
-            local fd pid target key val flags self=$BASHPID
-            for fd in /proc/[0-9]*/fd/1 /proc/[0-9]*/fd/2; do
-              pid=${fd#/proc/}; pid=${pid%%/*}
-              if [ "$pid" = "$$" ] || [ "$pid" = "$self" ]; then continue; fi
-              target=$(readlink "$fd" 2>/dev/null) || continue
-              case "$target" in pipe:*) ;; *) continue ;; esac
-              if [ "$target" != "$step_out" ] && [ "$target" != "$step_err" ]; then continue; fi
-              flags=
-              while read -r key val; do
-                if [ "$key" = "flags:" ]; then flags=$val; break; fi
-              done 2>/dev/null <"/proc/$pid/fdinfo/${fd##*/}" || true
-              case "$flags" in ''|*[!0-7]*) continue ;; esac
-              if [ $(( 8#$flags & 3 )) -ne 0 ]; then echo "$pid"; fi
-            done
-          }
-
-          # Kill processes outside the test session that still hold this
-          # step's output pipe; they would keep the step open after it exits.
-          # $1 completes the warning. Run on every exit path.
-          kill_escaped() {
-            local leftovers holders escaped="" p
-            leftovers=$(pgrep -s "$test_pid" 2>/dev/null || true)
-            holders=$(pipe_holders || true)
-            for p in $holders; do
-              case " $escaped " in *" $p "*) continue ;; esac
-              grep -qx "$p" <<<"$leftovers" || escaped+="$p "
-            done
-            if [ -n "$escaped" ]; then
-              echo "::warning title=Run Tests left orphans holding the step output::Processes outside the test session still held this step's stdout/stderr $1: $escaped"
-              # shellcheck disable=SC2086 # word-splitting the PID list is intended
-              ps -o pid,ppid,pgid,sid,etime,args -p "$(echo $escaped | tr ' ' ',')" || true
-              # shellcheck disable=SC2086
-              kill -KILL $escaped 2>/dev/null || true
-            fi
-          }
-
-          # Own session, so the whole test tree can be signalled as one unit.
-          # A background child of a non-interactive shell is not a process-
-          # group leader, so setsid execs in place: the PID is also the SID.
-          # As a background job its stdin is /dev/null (bash does this without
-          # job control); before the watchdog make inherited the runner's
-          # stdin. No test reads stdin, so this is deliberate and harmless.
-          setsid "${sigreset[@]}" "${test_cmd[@]}" &
-          test_pid=$!
-          # The deadline timer must never hold the step's output pipe open,
-          # which is the very failure it exists to diagnose, so it gets no
-          # stdout/stderr. It is killed as soon as the tests exit.
-          sleep "$deadline_secs" >/dev/null 2>&1 &
-          timer_pid=$!
-
-          # Signal everything in the test session (pgrep/pkill -s), matching
-          # how leftovers are found below.
-          forward() { pkill -"$1" -s "$test_pid" 2>/dev/null || true; }
-          trap 'forward TERM; kill "$timer_pid" 2>/dev/null || true; kill_escaped "when the step was cancelled (SIGTERM), and were killed"; exit 143' TERM
-          # Without env --default-signal, make and go ignore INT: send TERM too.
-          trap 'forward INT; [ "${#sigreset[@]}" -gt 0 ] || forward TERM; kill "$timer_pid" 2>/dev/null || true; kill_escaped "when the step was cancelled (SIGINT), and were killed"; exit 130' INT
-          trap 'kill "$timer_pid" 2>/dev/null || true' EXIT
-
-          # The tests have exited with rc. Anything still in their session, or
-          # anything still holding this step's output pipe, is an orphan;
-          # report it, kill it, and exit with rc unchanged.
-          finish() {
-            local rc=$1 leftovers
-            kill "$timer_pid" 2>/dev/null || true
-            wait "$timer_pid" 2>/dev/null || true
-            leftovers=$(pgrep -s "$test_pid" || true)
-            if [ -n "$leftovers" ]; then
-              echo "::warning title=Run Tests left orphans::Processes left behind by make test-fast-ci were killed after it exited (exit code $rc is unchanged): $(echo "$leftovers" | tr '\n' ' ')"
-              # shellcheck disable=SC2086 # word-splitting the PID list is intended
-              ps -o pid,ppid,pgid,sid,etime,args -p "$(echo $leftovers | tr ' ' ',')" || true
-              forward KILL
-            fi
-            kill_escaped "after make test-fast-ci exited, and were killed (exit code $rc is unchanged)"
-            exit "$rc"
-          }
-
-          # make exited on its own after the deadline, before the watchdog
-          # signalled it: not a hang, so its exit code stands.
-          finished_late() {
-            local trc
-            set +e; wait "$test_pid" 2>/dev/null; trc=$?; set -e
-            echo "::warning title=Run Tests finished after the deadline::make test-fast-ci ran past ${deadline_secs}s but exited on its own (exit $trc) before the watchdog signalled it; diagnostics are in the step log above (ptone/scion#3183)."
-            finish "$trc"
-          }
-
-          # Send signal $1 to the test session (extra pkill args follow). A
-          # timeout is only recorded if make itself was still alive, so
-          # signalling orphans after make exited never turns its exit code
-          # into 124.
-          signalled=0
-          signal_tree() {
-            local sig=$1 alive=0; shift
-            if kill -0 "$test_pid" 2>/dev/null; then alive=1; fi
-            if pkill -"$sig" -s "$test_pid" "$@" && [ "$alive" -eq 1 ]; then signalled=1; fi
-          }
-
+          # Invoked directly rather than via `make check-pi-harness-version`,
+          # for the same reason as Check Authorization Guards above: make
+          # collapses exit 1 (mismatch/violation) and exit 3/4/5 (nothing analysed).
           set +e
-          wait -n -p done_pid "$test_pid" "$timer_pid"
+          ./hack/check-pi-harness-version.sh --self-test
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            set -e
+            echo "::error title=Pi harness version NOT checked::check-pi-harness-version --self-test failed (exit $rc) — the check itself is broken or could not run, so nothing was analysed."
+            exit "$rc"
+          fi
+          ./hack/check-pi-harness-version.sh
           rc=$?
           set -e
-
-          if [ "$done_pid" = "$test_pid" ]; then
-            finish "$rc"
-          fi
-          # The timer fired. If make exited at the same instant, it was not
-          # a hang: report its own exit code.
-          if ! kill -0 "$test_pid" 2>/dev/null; then
-            set +e; wait "$test_pid"; rc=$?; set -e
-            echo "hangwatch: make test-fast-ci exited at the deadline on its own (exit $rc); not treated as a timeout"
-            finish "$rc"
-          fi
-
-          echo "===== hangwatch: make test-fast-ci still running after ${deadline_secs}s; collecting diagnostics ====="
-          echo "----- hangwatch: test process tree (session $test_pid) -----"
-          ps -s "$test_pid" --forest -o pid,ppid,pgid,sid,etime,stat,args || true
-          echo "----- hangwatch: full process tree (ps -ef --forest) -----"
-          ps -ef --forest || true
-          echo "----- hangwatch: pipe fds, grouped by pipe (pipe pid fd comm); this step's stdout is $step_out, stderr is $step_err -----"
-          pipes=$(
-            self=$BASHPID
-            for fd in /proc/[0-9]*/fd/*; do
-              pid=${fd#/proc/}; pid=${pid%%/*}
-              [ "$pid" = "$self" ] && continue
-              target=$(readlink "$fd" 2>/dev/null) || continue
-              case "$target" in pipe:*) ;; *) continue ;; esac
-              printf '%s pid=%s fd=%s %s\n' "$target" "$pid" "${fd##*/}" "$(cat "/proc/$pid/comm" 2>/dev/null)"
-            done
-          ) || true
-          printf '%s\n' "$pipes" | sort -V || true
-          echo "----- hangwatch: SIGQUIT to Go test binaries (goroutine dumps follow) -----"
-          pgrep -a -s "$test_pid" -f '\.test( |$)' || echo "(no Go test binaries running)"
-          signal_tree QUIT -f '\.test( |$)'
-          for _ in $(seq "$grace_secs"); do kill -0 "$test_pid" 2>/dev/null || break; sleep 1; done
-          if kill -0 "$test_pid" 2>/dev/null; then
-            echo "----- hangwatch: SIGQUIT to the whole test process tree -----"
-            signal_tree QUIT
-            for _ in $(seq "$grace_secs"); do pgrep -s "$test_pid" >/dev/null || break; sleep 1; done
-          fi
-          # make exited on its own during the grace period without being
-          # signalled: report its code, and finish() kills any orphans.
-          if [ "$signalled" -eq 0 ] && ! kill -0 "$test_pid" 2>/dev/null; then
-            finished_late
-          fi
-          if pgrep -s "$test_pid" >/dev/null; then
-            echo "----- hangwatch: SIGKILL to what is left -----"
-            pgrep -a -s "$test_pid" || true
-            signal_tree KILL
-          fi
-          if [ "$signalled" -eq 0 ]; then
-            finished_late
-          fi
-          set +e; wait "$test_pid" 2>/dev/null; set -e
-          kill_escaped "after the watchdog killed make test-fast-ci, and were killed"
-          echo "::error title=Run Tests timed out::make test-fast-ci was still running after ${deadline_secs}s (the deadline is ~3x the slowest successful Run Tests when it was sized) and was killed by the hang watchdog. Process tree, pipe holders and goroutine dumps are in the step log above. Not retried (ptone/scion#3183)."
-          exit 124
+          case "$rc" in
+            0) ;;
+            1) echo "::error title=Pi harness version mismatch::harnesses/pi/Dockerfile ARG PI_VERSION, package.json, and package-lock.json disagree or weaken pinning. Update ARG PI_VERSION in harnesses/pi/Dockerfile, regenerate package-lock.json (npm install --package-lock-only --ignore-scripts), and update docs together." ;;
+            *) echo "::error title=Pi harness version NOT checked::check-pi-harness-version.sh could not run (exit $rc) — NOTHING WAS ANALYSED. This is an environment failure, not a statement about the codebase." ;;
+          esac
+          exit "$rc"
 
       - name: Build Binary
         run: make build
@@ -1050,6 +1027,141 @@ jobs:
         with:
           key: ${{ steps.go.outputs.cache-key }}
           cache-hit: ${{ steps.go.outputs.cache-hit }}
+
+  # Fast Go unit tests (no SQLite, pkg/hub itself excluded), split into
+  # package-group shards so every shard stays ~3x+ under the 900s hang
+  # watchdog without raising the watchdog budget (ptone/scion#10301).
+  # The manifest in hack/fastshard/shards.txt is the source of truth; the
+  # matrix below must match `hack/fastshard/fastshard.sh shards` in order
+  # (checked by the first step of every leg). web/dist/client/.gitkeep is
+  # committed, so Go tests compile without Build Web UI.
+  fast-test:
+    name: Go tests (fast) ${{ matrix.shard }}
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    runs-on: ubuntu-latest
+    # 30m: ~3m setup + up to ~10m cold prebuild + 15m watchdog deadline + 1m grace + diagnostics + cache save.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [agent-1, agent-2, runtime, trajectory, tool-cmd, hub, rest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check shard matrix & resolve cache workload
+        id: shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          JOB_INDEX: ${{ strategy.job-index }}
+          JOB_TOTAL: ${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          manifest_shards=$(./hack/fastshard/fastshard.sh shards)
+          manifest_total=$(printf '%s\n' "$manifest_shards" | wc -l | tr -d ' ')
+          if [ "$manifest_total" != "$JOB_TOTAL" ]; then
+            echo "::error title=fast-test matrix::matrix has $JOB_TOTAL jobs but hack/fastshard/shards.txt defines $manifest_total shards; update fast-test.strategy.matrix.shard in .github/workflows/ci.yml"
+            exit 1
+          fi
+          expected=$(printf '%s\n' "$manifest_shards" | sed -n "$((JOB_INDEX + 1))p")
+          if [ "$expected" != "$SHARD" ]; then
+            echo "::error title=fast-test matrix::matrix.shard is '$SHARD' at job-index $JOB_INDEX, expected '$expected' from hack/fastshard/shards.txt; keep the matrix list in manifest order"
+            exit 1
+          fi
+          read -r part parts < <(./hack/fastshard/fastshard.sh parts "$SHARD")
+          workload=$(./hack/fastshard/fastshard.sh workload "$SHARD")
+          save_cache=false
+          if [ "$part" = 1 ]; then
+            save_cache=true
+          fi
+          {
+            echo "part=$part"
+            echo "parts=$parts"
+            echo "workload=$workload"
+            echo "save_cache=$save_cache"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        id: go
+        uses: ./.github/actions/setup-go-cache
+        with:
+          workload: ${{ steps.shard.outputs.workload }}
+
+      # Prebuild test binaries outside the 900s Run Tests hang watchdog so
+      # cold-cache module downloads and compilation (fork PRs, day-1 runs, or
+      # go.sum bumps) do not eat into the test-execution watchdog budget.
+      # `-exec true` compiles every test binary into GOCACHE without executing
+      # TestMain or caching test results.
+      - name: Prebuild test binaries
+        timeout-minutes: 15
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: make build-fast-ci-shard SHARD="$SHARD"
+
+      # Run Tests with the diagnostic hang watchdog (ptone/scion#3183).
+      # 900s (15m) deadline per shard, step timeout 18m as backstop.
+      - name: Run Tests
+        id: tests
+        timeout-minutes: 18
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          log="$RUNNER_TEMP/fast-test-${SHARD}.log"
+          start_ts=$(date +%s)
+          set +e
+          ./hack/ci/hangwatch.sh --deadline 900 --grace 30 --label "Run Tests ($SHARD)" -- make test-fast-ci-shard SHARD="$SHARD" 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          end_ts=$(date +%s)
+          {
+            echo "wall=$((end_ts - start_ts))"
+            echo "log=$log"
+          } >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
+      - name: Shard report
+        if: ${{ always() && steps.tests.outputs.wall != '' }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          WALL: ${{ steps.tests.outputs.wall }}
+          LOG: ${{ steps.tests.outputs.log }}
+          PARTS: ${{ steps.shard.outputs.parts }}
+        run: |
+          args=(--shard "$SHARD" --wall "$WALL" --deadline 900 --log "$LOG")
+          if [ "$PARTS" -gt 1 ]; then
+            args+=(--split)
+          fi
+          ./hack/fastshard/report.sh "${args[@]}"
+
+      - name: Save Go cache
+        if: ${{ steps.shard.outputs.save_cache == 'true' }}
+        uses: ./.github/actions/save-go-cache
+        with:
+          key: ${{ steps.go.outputs.cache-key }}
+          cache-hit: ${{ steps.go.outputs.cache-hit }}
+
+  # The single, stable check-run name ("Build & Test") that weekly preview
+  # selection (scripts/release/select-weekly-preview.sh) and branch protection
+  # depend on. Runs with always() so a failed changes job or failed shard
+  # still produces a reported, red Build & Test check (never a missing one).
+  build-and-test:
+    name: Build & Test
+    needs: [build-and-lint, fast-test]
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (always()) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Build & Lint and fast-test shard results
+        env:
+          BUILD_LINT: ${{ needs.build-and-lint.result }}
+          FAST_TEST: ${{ needs.fast-test.result }}
+        run: |
+          if [ "$BUILD_LINT" != success ] || [ "$FAST_TEST" != success ]; then
+            echo "::error title=Build & Test::Build & Lint (result: $BUILD_LINT) or one or more Go tests (fast) shard jobs (result: $FAST_TEST) did not succeed; see the individual jobs."
+            exit 1
+          fi
 
   # The Windows CLI must keep compiling. This is its own ubuntu job rather
   # than a step in Build & Test: in Build & Test the step measured 9m05s
@@ -1063,7 +1175,7 @@ jobs:
   windows-cross-build:
     name: Windows cross-build (guard)
     if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -1082,11 +1194,27 @@ jobs:
           GOTOOLCHAIN: local
           GOGC: '50'
         run: |
+          set -euo pipefail
           GOOS=windows GOARCH=amd64 go build -buildvcs=false -o /dev/null ./cmd/scion
           GOOS=windows GOARCH=arm64 go build -buildvcs=false -o /dev/null ./cmd/scion
-          # pkg/hub/maintenance and pkg/runtimebroker: unix-only code and tests
-          # must keep the packages (tests included) compiling for Windows.
-          GOOS=windows GOARCH=amd64 go vet ./pkg/util/privatefs/... ./pkg/util/pathcanon/... ./pkg/util/filelock/... ./pkg/tunnelclient/... ./pkg/hub/maintenance/... ./pkg/runtimebroker/...
+          # Vet every module package in ./cmd/scion's GOOS=windows import graph
+          # (tests included) so Unix-only APIs in test files fail CI on Windows.
+          # One explicit exclusion list; every other imported package is vetted.
+          mod=github.com/GoogleCloudPlatform/scion
+          exclude=(
+            "${mod}/pkg/hub"           # unsharded test compile needs ~12 GiB (OOMs hosted runners)
+            "${mod}/pkg/harness"       # test graph imports container-only pkg/sciontool/supervisor (docs-repo/agents/windows-platform-seams.md)
+            "${mod}/pkg/agentplugin"   # pre-existing Unix-only test (ptone/scion#10099)
+            "${mod}/pkg/brokerconvert" # pre-existing Unix-only test (ptone/scion#10099)
+            "${mod}/pkg/hubsync"       # pre-existing Unix-only test (ptone/scion#10099)
+            "${mod}/pkg/provision"     # pre-existing Unix-only test (ptone/scion#10099)
+          )
+          pkgs=$(GOOS=windows GOARCH=amd64 go list -deps ./cmd/scion \
+            | grep "^${mod}/" \
+            | grep -vxF -f <(printf '%s\n' "${exclude[@]}") \
+            | sort -u)
+          test -n "$pkgs"
+          GOOS=windows GOARCH=amd64 go vet -buildvcs=false $pkgs
 
       - name: Save Go cache
         uses: ./.github/actions/save-go-cache
@@ -1122,7 +1250,8 @@ jobs:
           fi
           tmux -V
 
-      # `make test-fast-ci` (Build & Test, above) uses -tags no_sqlite, which
+      # The `Go tests (fast)` shards above run `make test-fast-ci-shard`
+      # (whose union is `make test-fast-ci`), which uses -tags no_sqlite and
       # leaves out every test file that carries `//go:build !no_sqlite`
       # because it needs a real SQLite-backed store (ptone/scion#1118). This
       # job runs those packages untagged, so they are compiled and run
@@ -1132,7 +1261,7 @@ jobs:
       # SQLite-backed registry store), pkg/artifacts, and pkg/brokerownership,
       # pkg/brokerregistration, pkg/ent/entc, pkg/secret, pkg/store/storetest
       # and pkg/testinfra (ptone/scion#1088); the list is SQLITE_NONHUB_PKGS
-      # in the Makefile, and Build & Test's Check SQLite Test Coverage step
+      # in the Makefile, and Build & Lint's Check SQLite Test Coverage step
       # fails if a package with !no_sqlite tests is missing from it. The
       # pkg/hub package itself runs in the pkg/hub shard jobs below. The 60m
       # go test timeout is kept from when pkg/hub ran here; the 70m job
@@ -1152,9 +1281,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: make test-fixture-coverage
 
-      # 41 cmd test files carry `//go:build !no_sqlite`; before this step
-      # they ran only in the non-blocking Full Test Suite
-      # (ptone/scion#1088). This runs the whole cmd package untagged.
+      # Cmd test files carrying `//go:build !no_sqlite` previously ran only
+      # in the non-blocking Full Test Suite (ptone/scion#1088). This runs
+      # the whole cmd package untagged.
       - name: Run cmd tests (SQLite)
         if: ${{ !cancelled() }}
         run: make test-cmd-sqlite
@@ -1176,7 +1305,7 @@ jobs:
   # hack/hubshard (hub-shard-plan), so the shard count lives in one place.
   hub-shard-plan:
     name: pkg/hub shard plan
-    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
@@ -1232,7 +1361,7 @@ jobs:
 
   hub-shard:
     name: pkg/hub shard ${{ matrix.shard }}/${{ needs.hub-shard-plan.outputs.count }}
-    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     needs: hub-shard-plan
     # The runner label comes from hub-shard-plan (outputs.runner), the
     # single place to change it for every pkg/hub shard job.
@@ -1293,17 +1422,18 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: make test-hub-shard SHARD="$SHARD"
 
-      # The no_sqlite build of the same shard (Build & Test's test-fast-ci
-      # leaves pkg/hub out).
+      # The no_sqlite build of the same shard (the `Go tests (fast)` shards
+      # run `make test-fast-ci-shard`, whose union is `test-fast-ci`, leaving
+      # pkg/hub out).
       - name: Run pkg/hub shard tests (no_sqlite)
         if: ${{ !cancelled() }}
         env:
           SHARD: ${{ matrix.shard }}
         run: make test-hub-shard SHARD="$SHARD" NOSQLITE=1
 
-      # go vet with -tags no_sqlite and -tags 'integration volume_test
-      # tzcontract': the shards together cover every pkg/hub file the
-      # module-wide make lint and make vet-integration covered.
+      # go vet with -tags no_sqlite and -tags 'integration tzcontract':
+      # the shards together cover every pkg/hub file the module-wide
+      # make lint and make vet-integration covered.
       - name: Vet pkg/hub shard
         if: ${{ !cancelled() }}
         env:
@@ -1353,7 +1483,7 @@ jobs:
   # one, so this job always has at least one shard.
   hub-shard-postgres-integration:
     name: pkg/hub shard ${{ matrix.shard }}/${{ needs.hub-shard-plan.outputs.count }} Postgres (integration)
-    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     needs: hub-shard-plan
     runs-on: ${{ needs.hub-shard-plan.outputs.runner }}
     timeout-minutes: 45
@@ -1416,7 +1546,7 @@ jobs:
   hub-sqlite-tests:
     name: pkg/hub SQLite Tests
     needs: [hub-shard-plan, hub-shard, hub-shard-postgres-integration]
-    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (always()) }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && ((always()) && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))) }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -1450,7 +1580,7 @@ jobs:
   # be 1..N in order (the run step checks part == job-index + 1).
   launch-store-postgres-entadapter:
     name: T1 Launch Store PostgreSQL Tests (entadapter ${{ matrix.part }}/${{ strategy.job-total }})
-    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     runs-on: ubuntu-latest
     # 90m: the whole entadapter suite took ~29-39m of the old single job on
     # main, but ~57m on a runner 2-3x slower than usual
@@ -1536,7 +1666,7 @@ jobs:
   # The T1 Postgres packages other than pkg/store/entadapter.
   launch-store-postgres-others:
     name: T1 Launch Store PostgreSQL Tests (other packages)
-    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     runs-on: ubuntu-latest
     # The old single job took ~20m, of which ~7m was this job's part; 45m
     # leaves room for a runner 2-3x slower than usual.
@@ -1601,6 +1731,14 @@ jobs:
           SCION_TEST_POSTGRES_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
         run: make test-artifacts-postgres
 
+      # The pkg/hub/webchat store has its own Postgres SQL (webchat_* tables
+      # created at Init), moved out of pkg/hub (ptone/scion#4269).
+      - name: Run webchat store tests (Postgres)
+        if: ${{ !cancelled() }}
+        env:
+          SCION_TEST_POSTGRES_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: make test-webchat-pkg-postgres
+
       # tz-refactor design §2.2 / AC1: the real-binary timestamp contract
       # test. It runs the SQLite and Postgres cases (about 2-3 minutes,
       # including the binary build) and runs
@@ -1624,7 +1762,7 @@ jobs:
   launch-store-postgres-tests:
     name: T1 Launch Store PostgreSQL Tests
     needs: [launch-store-postgres-entadapter, launch-store-postgres-others]
-    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (always()) }}
+    if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && ((always()) && (github.event_name != 'pull_request' || vars.SCION_HEAVY_CI_GATE != 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))) }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -1831,8 +1969,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cr-ci runner image has no sudo and ships Ubuntu 24.04's shellcheck,
-      # the version apt installs here; install only when it is missing.
+      # The cr-ci runner image has no sudo and ships a pinned shellcheck matching
+      # ubuntu-latest; install via apt only when it is missing.
       - name: Install shellcheck
         run: |
           if ! command -v shellcheck >/dev/null; then
@@ -2081,14 +2219,15 @@ jobs:
   # only when web/** or this workflow changed, and always on push to main.
   # Fails open: if the changes job did not succeed, the suite runs anyway.
   #
-  # Sharded in two with Playwright's --shard: the config pins workers: 1
-  # (the CDP touch-gesture tests are timing sensitive), and the full
-  # four-project pass takes ~20 minutes in one job. --shard=N/2 splits it
-  # ~9.5m / ~11m of test time today, and new tests and projects join a
-  # shard automatically. Two shards cost less runner time than one job per
-  # project (each job pays ~2m of setup; desktop-1440 alone is ~1m of tests).
+  # Sharded in three with Playwright's --shard: the config pins workers: 1
+  # (the CDP touch-gesture tests are timing sensitive), and as the suite
+  # grew shard 2/2 reached ~19m avg against the 20m CI globalTimeout.
+  # --shard=N/3 restores headroom below globalTimeout, and new tests and
+  # projects join a shard automatically. Three shards still cost less runner
+  # time than one job per project (each job pays ~2-4m of setup; desktop-1440
+  # alone is much smaller than the mobile projects).
   chat-mobile-e2e:
-    name: Chat mobile E2E (shard ${{ matrix.shard }}/2)
+    name: Chat mobile E2E (shard ${{ matrix.shard }}/3)
     needs: changes
     if: ${{ ((github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion') && (!cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true')) }}
     runs-on: ubuntu-latest
@@ -2100,7 +2239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2130,7 +2269,7 @@ jobs:
         working-directory: ./web
         env:
           SHARD: ${{ matrix.shard }}
-        run: npm run test:e2e:chat-mobile -- --shard="${SHARD}/2"
+        run: npm run test:e2e:chat-mobile -- --shard="${SHARD}/3"
 
       # Whenever the suite ran, not only on failure: with one CI retry, a
       # flaky test passes the shard, and its retry trace is only in here.

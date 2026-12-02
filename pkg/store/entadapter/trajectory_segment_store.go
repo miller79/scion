@@ -53,6 +53,19 @@ func entTrajectorySegmentToStore(row *ent.TrajectorySegment) *store.TrajectorySe
 		t := row.CommittedAt.UTC()
 		committedAt = &t
 	}
+	var artifactSize *int64
+	if row.ArtifactSize != nil {
+		v := *row.ArtifactSize
+		artifactSize = &v
+	}
+	var artifactSHA256 string
+	if row.ArtifactSha256 != nil {
+		artifactSHA256 = *row.ArtifactSha256
+	}
+	var snapshotMethod string
+	if row.SnapshotMethod != nil {
+		snapshotMethod = *row.SnapshotMethod
+	}
 	return &store.TrajectorySegment{
 		ID:                 row.ID,
 		HubID:              row.HubID,
@@ -68,9 +81,14 @@ func entTrajectorySegmentToStore(row *ent.TrajectorySegment) *store.TrajectorySe
 		ByteEnd:            row.ByteEnd,
 		RawSHA256:          row.RawSha256,
 		CompressedSize:     row.CompressedSize,
+		ChargedBytes:       row.ChargedBytes,
 		CompressedSHA256:   row.CompressedSha256,
 		IncompleteTail:     row.IncompleteTail,
 		SessionID:          row.SessionID,
+		ArtifactSize:       artifactSize,
+		ArtifactSHA256:     artifactSHA256,
+		SnapshotMethod:     snapshotMethod,
+		UploadSource:       row.UploadSource,
 		ObjectPath:         row.ObjectPath,
 		ManifestPath:       row.ManifestPath,
 		Status:             row.Status,
@@ -119,6 +137,15 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 	if normStatus == "" {
 		normStatus = telemetrycontract.TrajectoryNormalizeStatusPending
 	}
+	uploadSource := seg.UploadSource
+	if uploadSource == "" {
+		uploadSource = telemetrycontract.TrajectoryUploadSourceAgent
+	}
+
+	reqCharged := max(seg.ByteEnd-seg.ByteStart, seg.CompressedSize)
+	if seg.ChargedBytes > reqCharged {
+		reqCharged = seg.ChargedBytes
+	}
 
 	drv := s.client.Driver()
 	query, args := entsql.Dialect(drv.Dialect()).
@@ -138,9 +165,14 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 			trajectorysegment.FieldByteEnd,
 			trajectorysegment.FieldRawSha256,
 			trajectorysegment.FieldCompressedSize,
+			trajectorysegment.FieldChargedBytes,
 			trajectorysegment.FieldCompressedSha256,
 			trajectorysegment.FieldIncompleteTail,
 			trajectorysegment.FieldSessionID,
+			trajectorysegment.FieldArtifactSize,
+			trajectorysegment.FieldArtifactSha256,
+			trajectorysegment.FieldSnapshotMethod,
+			trajectorysegment.FieldUploadSource,
 			trajectorysegment.FieldObjectPath,
 			trajectorysegment.FieldManifestPath,
 			trajectorysegment.FieldStatus,
@@ -163,9 +195,14 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 			seg.ByteEnd,
 			seg.RawSHA256,
 			seg.CompressedSize,
+			reqCharged,
 			seg.CompressedSHA256,
 			seg.IncompleteTail,
 			seg.SessionID,
+			nullableTrajectoryInt64(seg.ArtifactSize),
+			nullableTrajectoryString(seg.ArtifactSHA256),
+			nullableTrajectoryString(seg.SnapshotMethod),
+			uploadSource,
 			seg.ObjectPath,
 			"",
 			status,
@@ -197,6 +234,8 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 	if affected > 0 {
 		out := *seg
 		out.ID = id
+		out.ChargedBytes = reqCharged
+		out.UploadSource = uploadSource
 		out.Status = status
 		out.NormalizeStatus = normStatus
 		out.CreatedAt = now
@@ -220,7 +259,11 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 	}
 
 	if existing.Status == telemetrycontract.TrajectorySegmentStatusCommitted {
-		if existing.RawSHA256 == seg.RawSHA256 && existing.ByteEnd == seg.ByteEnd {
+		if existing.RawSHA256 == seg.RawSHA256 &&
+			existing.ByteEnd == seg.ByteEnd &&
+			equalOptionalInt64Ptr(existing.ArtifactSize, seg.ArtifactSize) &&
+			existing.ArtifactSHA256 == seg.ArtifactSHA256 &&
+			existing.SnapshotMethod == seg.SnapshotMethod {
 			return existing, nil
 		}
 		return nil, store.ErrTrajectorySegmentConflict
@@ -228,7 +271,10 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 
 	// Existing row is still pending: refresh pending metadata & TTL only while
 	// status remains pending so we never overwrite a concurrent commit.
-	n, err := s.client.TrajectorySegment.Update().
+	// charged_bytes is strictly monotonic (high-water mark) so a pending
+	// refresh can never shrink a row's contribution to the per-run cap.
+	highWater := max(existing.ChargedBytes, max(existing.ByteEnd-existing.ByteStart, existing.CompressedSize), reqCharged)
+	upd := s.client.TrajectorySegment.Update().
 		Where(
 			trajectorysegment.IDEQ(existing.ID),
 			trajectorysegment.StatusEQ(telemetrycontract.TrajectorySegmentStatusPending),
@@ -236,12 +282,29 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 		SetByteEnd(seg.ByteEnd).
 		SetRawSha256(seg.RawSHA256).
 		SetCompressedSize(seg.CompressedSize).
+		SetChargedBytes(highWater).
 		SetCompressedSha256(seg.CompressedSHA256).
 		SetIncompleteTail(seg.IncompleteTail).
 		SetSessionID(seg.SessionID).
+		SetUploadSource(uploadSource).
 		SetOriginHubID(seg.OriginHubID).
-		SetPrepareExpiresAt(expiresAt).
-		Save(ctx)
+		SetPrepareExpiresAt(expiresAt)
+	if seg.ArtifactSize != nil {
+		upd.SetArtifactSize(*seg.ArtifactSize)
+	} else {
+		upd.ClearArtifactSize()
+	}
+	if seg.ArtifactSHA256 != "" {
+		upd.SetArtifactSha256(seg.ArtifactSHA256)
+	} else {
+		upd.ClearArtifactSha256()
+	}
+	if seg.SnapshotMethod != "" {
+		upd.SetSnapshotMethod(seg.SnapshotMethod)
+	} else {
+		upd.ClearSnapshotMethod()
+	}
+	n, err := upd.Save(ctx)
 	if err != nil {
 		return nil, mapError(err)
 	}
@@ -251,7 +314,11 @@ func (s *TrajectorySegmentStore) PrepareTrajectorySegment(ctx context.Context, s
 	}
 	if n == 0 && refreshed.Status == telemetrycontract.TrajectorySegmentStatusCommitted {
 		// Committed concurrently between read and update.
-		if refreshed.RawSHA256 == seg.RawSHA256 && refreshed.ByteEnd == seg.ByteEnd {
+		if refreshed.RawSHA256 == seg.RawSHA256 &&
+			refreshed.ByteEnd == seg.ByteEnd &&
+			equalOptionalInt64Ptr(refreshed.ArtifactSize, seg.ArtifactSize) &&
+			refreshed.ArtifactSHA256 == seg.ArtifactSHA256 &&
+			refreshed.SnapshotMethod == seg.SnapshotMethod {
 			return refreshed, nil
 		}
 		return nil, store.ErrTrajectorySegmentConflict
@@ -291,6 +358,28 @@ func (s *TrajectorySegmentStore) GetTrajectorySegmentByIdentity(ctx context.Cont
 	return entTrajectorySegmentToStore(row), nil
 }
 
+// GetTrajectorySegmentForGeneration implements store.TrajectorySegmentStore.
+func (s *TrajectorySegmentStore) GetTrajectorySegmentForGeneration(ctx context.Context, agentID, runID, harness, nativeRelativePath string, generation int) (*store.TrajectorySegment, error) {
+	row, err := s.client.TrajectorySegment.Query().
+		Where(
+			trajectorysegment.AgentIDEQ(agentID),
+			trajectorysegment.RunIDEQ(runID),
+			trajectorysegment.HarnessEQ(harness),
+			trajectorysegment.NativeRelativePathEQ(nativeRelativePath),
+			trajectorysegment.GenerationEQ(generation),
+		).
+		Order(
+			ent.Asc(trajectorysegment.FieldStatus), // "committed" < "pending"
+			ent.Asc(trajectorysegment.FieldByteStart),
+			ent.Asc(trajectorysegment.FieldID),
+		).
+		First(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return entTrajectorySegmentToStore(row), nil
+}
+
 // CommitTrajectorySegment implements store.TrajectorySegmentStore.
 func (s *TrajectorySegmentStore) CommitTrajectorySegment(ctx context.Context, segmentID, manifestPath string, committedAt time.Time, expect store.TrajectorySegmentCommitExpectation) (*store.TrajectorySegment, error) {
 	if segmentID == "" {
@@ -301,7 +390,7 @@ func (s *TrajectorySegmentStore) CommitTrajectorySegment(ctx context.Context, se
 	}
 	committedAt = committedAt.UTC().Truncate(time.Microsecond)
 
-	n, err := s.client.TrajectorySegment.Update().
+	upd := s.client.TrajectorySegment.Update().
 		Where(
 			trajectorysegment.IDEQ(segmentID),
 			trajectorysegment.StatusEQ(telemetrycontract.TrajectorySegmentStatusPending),
@@ -309,7 +398,25 @@ func (s *TrajectorySegmentStore) CommitTrajectorySegment(ctx context.Context, se
 			trajectorysegment.RawSha256EQ(expect.RawSHA256),
 			trajectorysegment.CompressedSizeEQ(expect.CompressedSize),
 			trajectorysegment.CompressedSha256EQ(expect.CompressedSHA256),
-		).
+			trajectorysegment.IncompleteTailEQ(expect.IncompleteTail),
+			trajectorysegment.SessionIDEQ(expect.SessionID),
+		)
+	if expect.ArtifactSize != nil {
+		upd.Where(trajectorysegment.ArtifactSizeEQ(*expect.ArtifactSize))
+	} else {
+		upd.Where(trajectorysegment.ArtifactSizeIsNil())
+	}
+	if expect.ArtifactSHA256 != "" {
+		upd.Where(trajectorysegment.ArtifactSha256EQ(expect.ArtifactSHA256))
+	} else {
+		upd.Where(trajectorysegment.ArtifactSha256IsNil())
+	}
+	if expect.SnapshotMethod != "" {
+		upd.Where(trajectorysegment.SnapshotMethodEQ(expect.SnapshotMethod))
+	} else {
+		upd.Where(trajectorysegment.SnapshotMethodIsNil())
+	}
+	n, err := upd.
 		SetStatus(telemetrycontract.TrajectorySegmentStatusCommitted).
 		SetManifestPath(manifestPath).
 		SetCommittedAt(committedAt).
@@ -327,7 +434,12 @@ func (s *TrajectorySegmentStore) CommitTrajectorySegment(ctx context.Context, se
 			if row.ByteEnd == expect.ByteEnd &&
 				row.RawSHA256 == expect.RawSHA256 &&
 				row.CompressedSize == expect.CompressedSize &&
-				row.CompressedSHA256 == expect.CompressedSHA256 {
+				row.CompressedSHA256 == expect.CompressedSHA256 &&
+				row.IncompleteTail == expect.IncompleteTail &&
+				row.SessionID == expect.SessionID &&
+				equalOptionalInt64Ptr(row.ArtifactSize, expect.ArtifactSize) &&
+				row.ArtifactSHA256 == expect.ArtifactSHA256 &&
+				row.SnapshotMethod == expect.SnapshotMethod {
 				return row, nil
 			}
 			return nil, store.ErrTrajectorySegmentConflict
@@ -340,28 +452,62 @@ func (s *TrajectorySegmentStore) CommitTrajectorySegment(ctx context.Context, se
 	return row, nil
 }
 
+func nullableTrajectoryInt64(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func nullableTrajectoryString(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+func equalOptionalInt64Ptr(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 // SumTrajectoryRunRawBytes implements store.TrajectorySegmentStore using a
-// single SQL SUM(byte_end - byte_start) aggregate over committed and unexpired
-// pending segments.
-func (s *TrajectorySegmentStore) SumTrajectoryRunRawBytes(ctx context.Context, agentID, runID, excludeID string, now time.Time) (int64, error) {
+// single SQL aggregate of MAX(charged_bytes, byte_end - byte_start,
+// compressed_size) over all committed and pending segments (including expired
+// pending rows) so orphaned uncommitted uploads cannot bypass the per-run
+// storage cap by declaring a tiny raw range with a large compressed_size or by
+// shrinking a pending row after upload. Uses ANSI CASE WHEN for SQLite and
+// Postgres parity. Re-prepares of the same identity reuse the existing row and
+// exclude it via excludeID.
+func (s *TrajectorySegmentStore) SumTrajectoryRunRawBytes(ctx context.Context, agentID, runID, excludeID string) (int64, error) {
 	if agentID == "" || runID == "" {
 		return 0, nil
 	}
-	now = now.UTC().Truncate(time.Microsecond)
+
+	rawExpr := "(" + trajectorysegment.FieldByteEnd + " - " + trajectorysegment.FieldByteStart + ")"
+	cb := trajectorysegment.FieldChargedBytes
+	cs := trajectorysegment.FieldCompressedSize
+	chargedExpr := "CASE WHEN " + cb + " >= " + rawExpr + " AND " + cb + " >= " + cs +
+		" THEN " + cb +
+		" WHEN " + rawExpr + " >= " + cs +
+		" THEN " + rawExpr +
+		" ELSE " + cs + " END"
 
 	drv := s.client.Driver()
 	sb := entsql.Dialect(drv.Dialect()).
-		Select("COALESCE(SUM(" + trajectorysegment.FieldByteEnd + " - " + trajectorysegment.FieldByteStart + "), 0)").
+		Select("COALESCE(SUM(" + chargedExpr + "), 0)").
 		From(entsql.Table(trajectorysegment.Table)).
 		Where(entsql.And(
 			entsql.EQ(trajectorysegment.FieldAgentID, agentID),
 			entsql.EQ(trajectorysegment.FieldRunID, runID),
-			entsql.Or(
-				entsql.EQ(trajectorysegment.FieldStatus, telemetrycontract.TrajectorySegmentStatusCommitted),
-				entsql.And(
-					entsql.EQ(trajectorysegment.FieldStatus, telemetrycontract.TrajectorySegmentStatusPending),
-					entsql.GTE(trajectorysegment.FieldPrepareExpiresAt, now),
-				),
+			entsql.In(trajectorysegment.FieldStatus,
+				telemetrycontract.TrajectorySegmentStatusCommitted,
+				telemetrycontract.TrajectorySegmentStatusPending,
 			),
 		))
 	if excludeID != "" {
@@ -388,4 +534,185 @@ func (s *TrajectorySegmentStore) SumTrajectoryRunRawBytes(ctx context.Context, a
 		return 0, mapError(err)
 	}
 	return total, nil
+}
+
+// CountTrajectoryRunSegments implements store.TrajectorySegmentStore using a
+// single SQL COUNT(*) over all committed and pending segments (including
+// expired pending rows) for (agentID, runID), excluding excludeID if non-empty.
+func (s *TrajectorySegmentStore) CountTrajectoryRunSegments(ctx context.Context, agentID, runID, excludeID string) (int64, error) {
+	if agentID == "" || runID == "" {
+		return 0, nil
+	}
+
+	drv := s.client.Driver()
+	sb := entsql.Dialect(drv.Dialect()).
+		Select("COUNT(*)").
+		From(entsql.Table(trajectorysegment.Table)).
+		Where(entsql.And(
+			entsql.EQ(trajectorysegment.FieldAgentID, agentID),
+			entsql.EQ(trajectorysegment.FieldRunID, runID),
+			entsql.In(trajectorysegment.FieldStatus,
+				telemetrycontract.TrajectorySegmentStatusCommitted,
+				telemetrycontract.TrajectorySegmentStatusPending,
+			),
+		))
+	if excludeID != "" {
+		sb.Where(entsql.NEQ(trajectorysegment.FieldID, excludeID))
+	}
+	query, args := sb.Query()
+
+	var rows entsql.Rows
+	if err := drv.Query(ctx, query, args, &rows); err != nil {
+		if errors.Is(mapError(err), store.ErrNotFound) {
+			return 0, nil
+		}
+		return 0, mapError(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var count int64
+	if rows.Next() {
+		if err := rows.Scan(&count); err != nil {
+			return 0, mapError(err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, mapError(err)
+	}
+	return count, nil
+}
+
+// ListCommittedTrajectorySegments implements store.TrajectorySegmentStore.
+func (s *TrajectorySegmentStore) ListCommittedTrajectorySegments(ctx context.Context, filter store.TrajectorySegmentListFilter) ([]*store.TrajectorySegment, bool, error) {
+	if filter.AgentID == "" {
+		return nil, false, fmt.Errorf("%w: agent_id is required", store.ErrInvalidInput)
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	q := s.client.TrajectorySegment.Query().
+		Where(
+			trajectorysegment.AgentIDEQ(filter.AgentID),
+			trajectorysegment.StatusEQ(telemetrycontract.TrajectorySegmentStatusCommitted),
+		)
+	if filter.ProjectID != "" {
+		q = q.Where(trajectorysegment.ProjectIDEQ(filter.ProjectID))
+	}
+	if filter.RunID != "" {
+		q = q.Where(trajectorysegment.RunIDEQ(filter.RunID))
+	}
+	if filter.Generation != nil {
+		q = q.Where(trajectorysegment.GenerationEQ(*filter.Generation))
+	}
+	if filter.NativeRelativePath != "" {
+		q = q.Where(trajectorysegment.NativeRelativePathEQ(filter.NativeRelativePath))
+	}
+
+	rows, err := q.
+		Order(
+			ent.Asc(trajectorysegment.FieldRunID),
+			ent.Asc(trajectorysegment.FieldNativeRelativePath),
+			ent.Asc(trajectorysegment.FieldGeneration),
+			ent.Asc(trajectorysegment.FieldByteStart),
+			ent.Asc(trajectorysegment.FieldID),
+		).
+		Offset(offset).
+		Limit(limit + 1).
+		All(ctx)
+	if err != nil {
+		return nil, false, mapError(err)
+	}
+
+	hasMore := false
+	if len(rows) > limit {
+		hasMore = true
+		rows = rows[:limit]
+	}
+
+	out := make([]*store.TrajectorySegment, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, entTrajectorySegmentToStore(row))
+	}
+	return out, hasMore, nil
+}
+
+// ListCommittedTrajectoryRuns implements store.TrajectorySegmentStore using a
+// single ANSI GROUP BY query over committed segments for (projectID, agentID)
+// ordered by run_id ASC with keyset pagination (afterRunID).
+func (s *TrajectorySegmentStore) ListCommittedTrajectoryRuns(ctx context.Context, projectID, agentID, afterRunID string, limit int) ([]*store.TrajectoryRunAggregate, bool, error) {
+	if agentID == "" {
+		return nil, false, fmt.Errorf("%w: agent_id is required", store.ErrInvalidInput)
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+
+	drv := s.client.Driver()
+	rawExpr := "(" + trajectorysegment.FieldByteEnd + " - " + trajectorysegment.FieldByteStart + ")"
+	sb := entsql.Dialect(drv.Dialect()).
+		Select(
+			trajectorysegment.FieldRunID,
+			"MIN("+trajectorysegment.FieldHarness+")",
+			"COUNT(*)",
+			sqlBigIntSumExpr(drv.Dialect(), rawExpr),
+			"MAX("+trajectorysegment.FieldCommittedAt+")",
+		).
+		From(entsql.Table(trajectorysegment.Table)).
+		Where(entsql.And(
+			entsql.EQ(trajectorysegment.FieldAgentID, agentID),
+			entsql.EQ(trajectorysegment.FieldStatus, telemetrycontract.TrajectorySegmentStatusCommitted),
+		)).
+		GroupBy(trajectorysegment.FieldRunID).
+		OrderBy(entsql.Asc(trajectorysegment.FieldRunID)).
+		Limit(limit + 1)
+	if projectID != "" {
+		sb.Where(entsql.EQ(trajectorysegment.FieldProjectID, projectID))
+	}
+	if afterRunID != "" {
+		sb.Where(entsql.GT(trajectorysegment.FieldRunID, afterRunID))
+	}
+
+	query, args := sb.Query()
+	var rows entsql.Rows
+	if err := drv.Query(ctx, query, args, &rows); err != nil {
+		if errors.Is(mapError(err), store.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, mapError(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]*store.TrajectoryRunAggregate, 0)
+	for rows.Next() {
+		var (
+			agg             store.TrajectoryRunAggregate
+			lastCommittedAt sql.NullString
+		)
+		if err := rows.Scan(&agg.RunID, &agg.Harness, &agg.SegmentCount, &agg.RawBytes, &lastCommittedAt); err != nil {
+			return nil, false, mapError(err)
+		}
+		if lastCommittedAt.Valid && lastCommittedAt.String != "" {
+			if t := parseAggregateTime(lastCommittedAt.String); !t.IsZero() {
+				utc := t.UTC()
+				agg.LastCommittedAt = &utc
+			}
+		}
+		out = append(out, &agg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, mapError(err)
+	}
+
+	hasMore := false
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+	}
+	return out, hasMore, nil
 }

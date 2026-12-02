@@ -36,6 +36,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/trajectory/l1"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -88,6 +89,8 @@ type idFixtures struct {
 	limitUD                 string
 	entitlement             string
 	entitlementUD           string
+	projectBudgetState      string
+	userBudgetState         string
 	gcpSA                   string
 	gcpSADel                string
 	accessConstraint        string
@@ -104,6 +107,7 @@ type idFixtures struct {
 	githubInstallationID    string
 	roleDefinition          string
 	roleDefinitionDel       string
+	roleDefinitionDup       string
 	roleBindingDel          string
 	projectMembership       string
 	projectMembershipUpdate string
@@ -126,6 +130,7 @@ type idFixtures struct {
 	agentRestore            string
 	agentRestoreProject     string
 	agentProvisioning       string
+	agentSessionMetrics     string
 	artifact                string
 	projectEnvKey           string
 	projectSecretKey        string
@@ -166,6 +171,8 @@ type idFixtures struct {
 	// disposable twin grant for the revoke entry, and an active delegated
 	// credential of the first grant (seedLiveInventoryDelegation).
 	delegation liveInventoryDelegation
+	// trajectorySegment is a committed Track 2 raw trajectory segment for agent.
+	trajectorySegment string
 	// testIdentity is a live hub test identity (handlers_test_identities.go).
 	testIdentity string
 	// testIdentityDel is a disposable live test identity for the delete
@@ -205,6 +212,9 @@ type chatRecords struct {
 	topicMessageEdit   string
 	topicMessageDelete string
 	dmMessage          string
+	scheduledCancel    string
+	scheduledSendNow   string
+	scheduledDismiss   string
 }
 
 // seedChatRecords creates chatRecords for userID: topicID is the fixture
@@ -246,6 +256,30 @@ func seedChatRecords(t *testing.T, ctx context.Context, s store.Store, wcs WebCh
 	r.topicMessageDelete = message(topicID, topicConvID, projectID, 2*time.Second)
 	r.topicMessage = message(topicID, topicConvID, projectID, 3*time.Second)
 	r.dmMessage = message(r.dmAgent, dmAgentConvID, projectID, 4*time.Second)
+
+	if sms := scheduledMessageStoreFrom(wcs); sms != nil {
+		seedScheduled := func(status, failureReason string, fireAt time.Time) string {
+			id := uuid.NewString()
+			_, _, err := sms.CreateScheduledMessage(ctx, &ScheduledChatMessage{
+				ID:              id,
+				SenderUserID:    userID,
+				ConversationKey: topicID,
+				ProjectID:       projectID,
+				Content:         "scheduled " + id[:8],
+				IdempotencyKey:  "idem-" + id,
+				FireAt:          fireAt,
+				Status:          status,
+				FailureReason:   failureReason,
+				CreatedAt:       at,
+				UpdatedAt:       at,
+			})
+			require.NoError(t, err)
+			return id
+		}
+		r.scheduledCancel = seedScheduled(ScheduledMessagePending, "", at.Add(time.Hour))
+		r.scheduledSendNow = seedScheduled(ScheduledMessageFailed, ScheduledFailureMissed, at.Add(-2*time.Hour))
+		r.scheduledDismiss = seedScheduled(ScheduledMessageFailed, ScheduledFailureMissed, at.Add(-2*time.Hour))
+	}
 	return r
 }
 
@@ -407,6 +441,7 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 		githubInstallationID: "900000001",
 		roleDefinition:       tid("li-role"),
 		roleDefinitionDel:    tid("li-role-del"),
+		roleDefinitionDup:    tid("li-role-dup"),
 		roleBindingDel:       tid("li-role-binding-del"),
 		integrationName:      "telegram",
 		lifecycleHook:        tid("li-lifecycle-hook"),
@@ -527,6 +562,20 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 		require.NoError(t, sErr)
 		require.NoError(t, s.CreateSecret(ctx, secretRow))
 	}
+	liSessMetrics := &store.AgentSessionMetrics{
+		AgentID:      f.agent,
+		ProjectID:    f.project,
+		SessionID:    "li-session-metrics",
+		StartedAt:    now.Add(-time.Minute),
+		Status:       "completed",
+		TurnCount:    1,
+		Model:        "li-model",
+		TokensInput:  100,
+		TokensOutput: 50,
+	}
+	require.NoError(t, s.CreateAgentSessionMetrics(ctx, liSessMetrics))
+	f.agentSessionMetrics = liSessMetrics.ID
+
 	liTriggerPayload := `{"agentId":"` + f.agent + `","agentName":"li-agent","message":"li-trigger-msg","wake":true}`
 	for _, trSeed := range []struct {
 		id     string
@@ -613,7 +662,7 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 	// reads address a real job. Preview jobs live in the preview service's
 	// memory, not in the store.
 	require.NotNil(t, srv.previewService, "the test server wires the preview service")
-	srv.previewService.asyncJobs.Store(f.previewJob, &PreviewJob{JobID: f.previewJob, Status: JobStatusSucceeded, Operation: "create", Result: &PreviewResult{}})
+	srv.previewService.StoreAsyncJob(f.previewJob, &PreviewJob{JobID: f.previewJob, Status: JobStatusSucceeded, Operation: "create", Result: &PreviewResult{}})
 
 	require.NoError(t, s.CreateInviteCode(ctx, &store.InviteCode{ID: f.invite, CodeHash: "li-invite-hash", CodePrefix: "li-invite", MaxUses: 1, ExpiresAt: now.Add(24 * time.Hour), CreatedBy: f.user, Created: now}))
 
@@ -648,6 +697,11 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 	_, err = s.CreateRoleDefinition(ctx, &store.RoleDefinition{ID: f.roleDefinition, Name: "li-role", Description: "live inventory test role", ScopeType: store.RoleScopeSystem, Permissions: []string{"agent.read"}, CreatedAt: now, UpdatedAt: now})
 	require.NoError(t, err)
 	rdDel, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{ID: f.roleDefinitionDel, Name: "li-role-del", Description: "live inventory test role (delete)", ScopeType: store.RoleScopeSystem, Permissions: []string{"agent.read"}, CreatedAt: now, UpdatedAt: now})
+	require.NoError(t, err)
+	// A project-scoped custom role with empty permissions so a hub-scoped UAT
+	// carrying only role:create passes CanDelegate when probing duplicate
+	// (system-scoped grants are forbidden to scoped credentials).
+	_, err = s.CreateRoleDefinition(ctx, &store.RoleDefinition{ID: f.roleDefinitionDup, Name: "li-role-dup", Description: "live inventory test role (duplicate)", ScopeType: store.RoleScopeProject, Permissions: []string{}, CreatedAt: now, UpdatedAt: now})
 	require.NoError(t, err)
 	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{ID: f.roleBindingDel, RoleDefinitionID: rdDel.ID, PrincipalType: store.RoleBindingPrincipalUser, PrincipalID: f.userDel, ScopeType: store.RoleScopeSystem, CreatedBy: f.user, CreatedAt: now})
 	require.NoError(t, err)
@@ -849,8 +903,10 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 			e.Name == experiments.ArtifactsTransfer || e.Name == experiments.ArtifactsReviewRequests ||
 			e.Name == experiments.ProjectSelfLeave || e.Name == experiments.RuntimeOrphanReconcile ||
 			e.Name == experiments.Triggers || e.Name == experiments.TokenomicsUsageLedger ||
+			e.Name == experiments.TokenomicsTokenBudgets ||
 			e.Name == experiments.TokenomicsTrajectoryCapture ||
-			e.Name == experiments.AccessConstraints {
+			e.Name == experiments.AccessConstraints ||
+			e.Name == experiments.JiraIntegration {
 			e.Default = true
 		}
 		active = append(active, e)
@@ -873,6 +929,42 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 	require.True(t, srv.experimentEnabled(experiments.RuntimeOrphanReconcile))
 	require.True(t, srv.experimentEnabled(experiments.Triggers))
 	require.True(t, srv.experimentEnabled(experiments.TokenomicsUsageLedger))
+	require.True(t, srv.experimentEnabled(experiments.TokenomicsTokenBudgets))
+	srv.reconcileTokenBudgets(ctx)
+	projDef, err := s.GetLimitDefinitionByName(ctx, store.LimitLLMTokensPerProjectDay)
+	require.NoError(t, err)
+	require.NotNil(t, projDef)
+	winStart, winEnd := utcDayWindow(time.Now().UTC())
+	projBudgetRow, err := s.CreateUsageBudgetState(ctx, &store.UsageBudgetState{
+		LimitDefinitionID: projDef.ID,
+		ScopeKind:         store.UsageScopeKindProject,
+		ScopeID:           f.project,
+		WindowStartUTC:    winStart,
+		WindowEndUTC:      winEnd,
+		State:             store.UsageBudgetStateExhausted,
+		ConsumedAtEval:    1000,
+		CapAtEval:         1000,
+		StateVersion:      1,
+	})
+	require.NoError(t, err)
+	f.projectBudgetState = projBudgetRow.ID
+
+	userDef, err := s.GetLimitDefinitionByName(ctx, store.LimitLLMTokensPerUserDay)
+	require.NoError(t, err)
+	require.NotNil(t, userDef)
+	userBudgetRow, err := s.CreateUsageBudgetState(ctx, &store.UsageBudgetState{
+		LimitDefinitionID: userDef.ID,
+		ScopeKind:         store.UsageScopeKindUser,
+		ScopeID:           f.user,
+		WindowStartUTC:    winStart,
+		WindowEndUTC:      winEnd,
+		State:             store.UsageBudgetStateExhausted,
+		ConsumedAtEval:    1000,
+		CapAtEval:         1000,
+		StateVersion:      1,
+	})
+	require.NoError(t, err)
+	f.userBudgetState = userBudgetRow.ID
 	require.True(t, srv.experimentEnabled(experiments.TokenomicsTrajectoryCapture))
 	require.True(t, srv.experimentEnabled(experiments.AccessConstraints))
 	// POST /api/v1/auth/federation-token also answers 404 while the OIDC
@@ -897,6 +989,66 @@ func seedLiveInventoryFixtures(t *testing.T, ctx context.Context, srv *Server, s
 			Scope: store.HarnessConfigScopeUser, ScopeID: DevUserID, OwnerID: DevUserID, CreatedBy: DevUserID, Status: store.HarnessConfigStatusActive, Created: now, Updated: now}))
 	}
 	f.delegation = seedLiveInventoryDelegation(t, ctx, s, f.agent, f.project)
+
+	// Seed one committed Track 2 raw trajectory segment for f.agent so the
+	// signed-download entry point reaches 200 for admitting bearer tokens.
+	trajObjPath := "li-hub/trajectories/v1/raw/project=" + f.project + "/agent=" + f.agent + "/run=li-run/claude/.claude/projects/-workspace/sess.jsonl/g0-0000000000000000.seg.gz"
+	trajSeg, err := s.PrepareTrajectorySegment(ctx, &store.TrajectorySegment{
+		HubID:              "li-hub",
+		OriginHubID:        "li-hub",
+		ProjectID:          f.project,
+		AgentID:            f.agent,
+		RunID:              "li-run",
+		Harness:            "claude",
+		NativeRelativePath: ".claude/projects/-workspace/sess.jsonl",
+		ArtifactKind:       "jsonl_append",
+		Generation:         0,
+		ByteStart:          0,
+		ByteEnd:            16,
+		RawSHA256:          strings.Repeat("a", 64),
+		CompressedSize:     32,
+		CompressedSHA256:   strings.Repeat("b", 64),
+		ObjectPath:         trajObjPath,
+		CreatedAt:          now,
+		PrepareExpiresAt:   now.Add(15 * time.Minute),
+	})
+	require.NoError(t, err)
+	trajCommitted, err := s.CommitTrajectorySegment(ctx, trajSeg.ID, trajObjPath+".manifest.json", now, store.TrajectorySegmentCommitExpectation{
+		ByteEnd:          16,
+		RawSHA256:        strings.Repeat("a", 64),
+		CompressedSize:   32,
+		CompressedSHA256: strings.Repeat("b", 64),
+	})
+	require.NoError(t, err)
+	f.trajectorySegment = trajCommitted.ID
+
+	// Seed one converted ATIF session index and object for f.agent/li-run so
+	// the trajectory runs/sessions/download entry points reach 200 for
+	// admitting bearer tokens.
+	if stor := srv.GetStorage(); stor != nil {
+		liHubID := srv.usageLedgerHubID()
+		liATIFPath := l1.ATIFObjectPath(liHubID, f.project, f.agent, "li-run", l1.SessionKey(".claude/projects/-workspace/sess.jsonl"), "claude-1", 1, "json", "gzip")
+		_, err := stor.Upload(ctx, liATIFPath, bytes.NewReader([]byte("li-atif-bytes")), storage.UploadOptions{ContentType: "application/gzip"})
+		require.NoError(t, err)
+		idxBytes, err := json.Marshal(l1.SessionIndex{
+			SchemaVersion:     l1.SessionIndexSchemaVersion,
+			RunID:             "li-run",
+			ParserVersion:     "claude-1",
+			InventorySeq:      1,
+			ATIFSchemaVersion: "ATIF-v1.8",
+			FileFormat:        "json",
+			Sessions: []l1.SessionIndexEntry{{
+				SessionID:          "li-sess",
+				NativeRelativePath: ".claude/projects/-workspace/sess.jsonl",
+				ATIFObject:         &liATIFPath,
+				StepCount:          1,
+				NormalizeStatus:    "ok",
+			}},
+		})
+		require.NoError(t, err)
+		_, err = stor.Upload(ctx, l1.CompletionMarkerObjectPath(liHubID, f.project, f.agent, "li-run", "claude-1", 1), bytes.NewReader(idxBytes), storage.UploadOptions{ContentType: "application/json"})
+		require.NoError(t, err)
+	}
 
 	// Hub test identities: turn the feature on (--test-mode=member)
 	// and seed one live identity. Its issuer is the bearer matrix's
@@ -1068,6 +1220,7 @@ func opPatternOverrides(f idFixtures) map[overrideKey]map[string]string {
 		{"broker.delete", "/api/v1/runtime-brokers/{id}"}:                         {"id": f.runtimeBrokerDel},
 		{"gcp.identity.delete", "/api/v1/gcp-service-accounts/{id}"}:              {"id": f.gcpSADel},
 		{"role.definition.delete", "/api/v1/admin/roles/{id}"}:                    {"id": f.roleDefinitionDel},
+		{"role.definition.create", "/api/v1/admin/roles/{id}/duplicate"}:          {"id": f.roleDefinitionDup},
 		{"quota.update", "/api/v1/admin/limits/{id}"}:                             {"id": f.limitUD},
 		{"quota.delete", "/api/v1/admin/limits/{id}"}:                             {"id": f.limitUD},
 		{"quota.update", "/api/v1/admin/entitlements/{id}"}:                       {"id": f.entitlementUD},
@@ -1186,16 +1339,22 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/projects/{projectId}/agents/{id}/message":                     {"projectId": f.project, "id": f.agent},
 
 		// --- agent self-access family (agent JWT routes) ---
-		"/api/v1/agents/{id}/token/refresh":                           {"id": f.agent},
-		"/api/v1/agents/{id}/refresh-token":                           {"id": f.agent},
-		"/api/v1/agents/{id}/outbound-message":                        {"id": f.agent},
-		"/api/v1/agents/{id}/metrics":                                 {"id": f.agent},
-		"/api/v1/agents/{id}/usage/events":                            {"id": f.agent},
-		"/api/v1/agents/{id}/usage/capabilities":                      {"id": f.agent},
-		"/api/v1/agents/{id}/trajectory/segments:prepare":             {"id": f.agent},
-		"/api/v1/agents/{id}/trajectory/segments:commit":              {"id": f.agent},
-		"/api/v1/agents/{id}/trajectory/segments/{segmentId}/content": {"id": f.agent, "segmentId": "seg-1"},
-		"/api/v1/projects/{projectId}/agents/{id}/outbound-message":   {"projectId": f.project, "id": f.agent},
+		"/api/v1/agents/{id}/token/refresh":                                         {"id": f.agent},
+		"/api/v1/agents/{id}/refresh-token":                                         {"id": f.agent},
+		"/api/v1/agents/{id}/outbound-message":                                      {"id": f.agent},
+		"/api/v1/agents/{id}/metrics":                                               {"id": f.agent},
+		"/api/v1/agents/{id}/usage/events":                                          {"id": f.agent},
+		"/api/v1/agents/{id}/usage/capabilities":                                    {"id": f.agent},
+		"/api/v1/agents/{id}/trajectory/segments:prepare":                           {"id": f.agent},
+		"/api/v1/agents/{id}/trajectory/segments:commit":                            {"id": f.agent},
+		"/api/v1/agents/{id}/trajectory/segments":                                   {"id": f.agent},
+		"/api/v1/agents/{id}/trajectory/segments/{segmentId}/download":              {"id": f.agent, "segmentId": f.trajectorySegment},
+		"/api/v1/agents/{id}/trajectory/segments/{segmentId}/content":               {"id": f.agent, "segmentId": f.trajectorySegment},
+		"/api/v1/agents/{id}/trajectory/runs":                                       {"id": f.agent},
+		"/api/v1/agents/{id}/trajectory/runs/{runId}/sessions":                      {"id": f.agent, "runId": "li-run"},
+		"/api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download": {"id": f.agent, "runId": "li-run", "sessionId": "li-sess"},
+		"/api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/content":  {"id": f.agent, "runId": "li-run", "sessionId": "li-sess"},
+		"/api/v1/projects/{projectId}/agents/{id}/outbound-message":                 {"projectId": f.project, "id": f.agent},
 
 		// --- agent lifecycle family ---
 		"/api/v1/agents/{id}/start":                            {"id": f.agentLifecycle},
@@ -1235,64 +1394,77 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/projects/{id}/members/principals/{type}/{principalId}": {"id": f.project, "type": "user", "principalId": f.memberPrincipalDel},
 
 		// --- project-route operations family ---
-		"/api/v1/projects/{id}/env":                               {"id": f.project},
-		"/api/v1/projects/{id}/env/{key}":                         {"id": f.project, "key": f.projectEnvKey},
-		"/api/v1/projects/{id}/secrets":                           {"id": f.project},
-		"/api/v1/projects/{id}/secrets/{key}":                     {"id": f.project, "key": f.projectSecretKey},
-		"/api/v1/projects/{id}/providers":                         {"id": f.project},
-		"/api/v1/projects/{id}/shared-dirs":                       {"id": f.project},
-		"/api/v1/projects/{id}/shared-dirs/{name}":                {"id": f.project, "name": f.projectSharedDir},
-		"/api/v1/projects/{id}/shared-dirs/{name}/archive":        {"id": f.project, "name": f.projectSharedDir},
-		"/api/v1/projects/{id}/shared-dirs/{name}/files":          {"id": f.project, "name": f.projectSharedDir},
-		"/api/v1/projects/{id}/shared-dirs/{name}/files/{path}":   {"id": f.project, "name": f.projectSharedDir, "path": "li.txt"},
-		"/api/v1/projects/{id}/injected-skills":                   {"id": f.project},
-		"/api/v1/projects/{id}/injected-skills/{entryId}":         {"id": f.project, "entryId": f.projectSkillInjection},
-		"/api/v1/users/me/injected-skills/{id}":                   {"id": f.userSkillInjection},
-		"/api/v1/users/me/templates/{id}":                         {"id": f.userTemplate},
-		"/api/v1/users/me/templates/{id}/upload":                  {"id": f.userTemplate},
-		"/api/v1/users/me/templates/{id}/finalize":                {"id": f.userTemplate},
-		"/api/v1/users/me/templates/{id}/download":                {"id": f.userTemplate},
-		"/api/v1/projects/{id}/gcp-service-accounts":              {"id": f.project},
-		"/api/v1/projects/{id}/message-logs":                      {"id": f.project},
-		"/api/v1/projects/{id}/broadcast":                         {"id": f.project},
-		"/api/v1/projects/{id}/metrics-summary":                   {"id": f.project},
-		"/api/v1/projects/{id}/metrics/summary":                   {"id": f.project},
-		"/api/v1/projects/{id}/metrics":                           {"id": f.project},
-		"/api/v1/projects/{id}/usage":                             {"id": f.project},
-		"/api/v1/projects/{id}/pre-start-hooks":                   {"id": f.project},
-		"/api/v1/projects/{id}/pre-start-hooks/{hookId}":          {"id": f.project, "hookId": f.projectPreStartHook},
-		"/api/v1/projects/{id}/pre-start-hooks/{hookId}/activate": {"id": f.project, "hookId": f.projectPreStartHook},
-		"/api/v1/projects/{id}/settings":                          {"id": f.project},
-		"/api/v1/projects/{id}/settings/resolved":                 {"id": f.project},
-		"/api/v1/projects/{id}/messaging-policy":                  {"id": f.project},
-		"/api/v1/projects/{id}/set-template":                      {"id": f.project},
-		"/api/v1/projects/{id}/clone":                             {"id": f.project},
-		"/api/v1/projects/{id}/discover-templates":                {"id": f.project},
-		"/api/v1/projects/{id}/import-templates":                  {"id": f.project},
-		"/api/v1/projects/{id}/discover-harness-configs":          {"id": f.project},
-		"/api/v1/projects/{id}/import-harness-configs":            {"id": f.project},
-		"/api/v1/projects/{id}/workspace/archive":                 {"id": f.project},
-		"/api/v1/projects/{id}/workspace/files":                   {"id": f.project},
-		"/api/v1/projects/{id}/workspace/files/{path}":            {"id": f.project, "path": "li-files.txt"},
-		"/api/v1/projects/{id}/workspace/pull":                    {"id": f.project},
-		"/api/v1/projects/{id}/github-installation":               {"id": f.project},
-		"/api/v1/projects/{id}/github-status":                     {"id": f.project},
-		"/api/v1/projects/{id}/github-permissions":                {"id": f.project},
-		"/api/v1/projects/{id}/git-identity":                      {"id": f.project},
-		"/api/v1/projects/{id}/trigger-sources/github":            {"id": f.project},
-		"/api/v1/projects/{id}/members/assignable-roles":          {"id": f.project},
+		"/api/v1/projects/{id}/env":                                {"id": f.project},
+		"/api/v1/projects/{id}/env/{key}":                          {"id": f.project, "key": f.projectEnvKey},
+		"/api/v1/projects/{id}/secrets":                            {"id": f.project},
+		"/api/v1/projects/{id}/secrets/{key}":                      {"id": f.project, "key": f.projectSecretKey},
+		"/api/v1/projects/{id}/providers":                          {"id": f.project},
+		"/api/v1/projects/{id}/shared-dirs":                        {"id": f.project},
+		"/api/v1/projects/{id}/shared-dirs/{name}":                 {"id": f.project, "name": f.projectSharedDir},
+		"/api/v1/projects/{id}/shared-dirs/{name}/archive":         {"id": f.project, "name": f.projectSharedDir},
+		"/api/v1/projects/{id}/shared-dirs/{name}/files":           {"id": f.project, "name": f.projectSharedDir},
+		"/api/v1/projects/{id}/shared-dirs/{name}/files/{path}":    {"id": f.project, "name": f.projectSharedDir, "path": "li.txt"},
+		"/api/v1/projects/{id}/injected-skills":                    {"id": f.project},
+		"/api/v1/projects/{id}/injected-skills/{entryId}":          {"id": f.project, "entryId": f.projectSkillInjection},
+		"/api/v1/users/me/injected-skills/{id}":                    {"id": f.userSkillInjection},
+		"/api/v1/users/me/templates/{id}":                          {"id": f.userTemplate},
+		"/api/v1/users/me/templates/{id}/upload":                   {"id": f.userTemplate},
+		"/api/v1/users/me/templates/{id}/finalize":                 {"id": f.userTemplate},
+		"/api/v1/users/me/templates/{id}/download":                 {"id": f.userTemplate},
+		"/api/v1/projects/{id}/gcp-service-accounts":               {"id": f.project},
+		"/api/v1/projects/{id}/gcp-service-accounts/{saId}":        {"id": f.project, "saId": f.gcpSA},
+		"/api/v1/projects/{id}/gcp-service-accounts/{saId}/status": {"id": f.project, "saId": f.gcpSA},
+		"/api/v1/projects/{id}/message-logs":                       {"id": f.project},
+		"/api/v1/projects/{id}/broadcast":                          {"id": f.project},
+		"/api/v1/projects/{id}/metrics-summary":                    {"id": f.project},
+		"/api/v1/projects/{id}/metrics/summary":                    {"id": f.project},
+		"/api/v1/projects/{id}/metrics":                            {"id": f.project},
+		"/api/v1/projects/{id}/usage":                              {"id": f.project},
+		"/api/v1/projects/{id}/usage/budgets":                      {"id": f.project},
+		"/api/v1/projects/{id}/usage/budgets/{budgetId}:override":  {"id": f.project, "budgetId": f.projectBudgetState},
+		"/api/v1/projects/{id}/pre-start-hooks":                    {"id": f.project},
+		"/api/v1/projects/{id}/pre-start-hooks/{hookId}":           {"id": f.project, "hookId": f.projectPreStartHook},
+		"/api/v1/projects/{id}/pre-start-hooks/{hookId}/activate":  {"id": f.project, "hookId": f.projectPreStartHook},
+		"/api/v1/projects/{id}/settings":                           {"id": f.project},
+		"/api/v1/projects/{id}/settings/resolved":                  {"id": f.project},
+		"/api/v1/projects/{id}/messaging-policy":                   {"id": f.project},
+		"/api/v1/projects/{id}/set-template":                       {"id": f.project},
+		"/api/v1/projects/{id}/clone":                              {"id": f.project},
+		"/api/v1/projects/{id}/discover-templates":                 {"id": f.project},
+		"/api/v1/projects/{id}/import-templates":                   {"id": f.project},
+		"/api/v1/projects/{id}/discover-harness-configs":           {"id": f.project},
+		"/api/v1/projects/{id}/import-harness-configs":             {"id": f.project},
+		"/api/v1/projects/{id}/workspace/archive":                  {"id": f.project},
+		"/api/v1/projects/{id}/workspace/files":                    {"id": f.project},
+		"/api/v1/projects/{id}/workspace/files/{path}":             {"id": f.project, "path": "li-files.txt"},
+		"/api/v1/projects/{id}/workspace/pull":                     {"id": f.project},
+		"/api/v1/projects/{id}/github":                             {"id": f.project},
+		"/api/v1/projects/{id}/github/options":                     {"id": f.project},
+		"/api/v1/projects/{id}/github-installation":                {"id": f.project},
+		"/api/v1/projects/{id}/github-status":                      {"id": f.project},
+		"/api/v1/projects/{id}/github-permissions":                 {"id": f.project},
+		"/api/v1/projects/{id}/github-extra-repos":                 {"id": f.project},
+		"/api/v1/projects/{id}/git-identity":                       {"id": f.project},
+		"/api/v1/projects/{id}/git/ssh-key":                        {"id": f.project},
+		"/api/v1/projects/{id}/git/ssh-known-hosts":                {"id": f.project},
+		"/api/v1/projects/{id}/git/ssh-known-hosts/scan":           {"id": f.project},
+		"/api/v1/projects/{id}/trigger-sources/github":             {"id": f.project},
+		"/api/v1/projects/{id}/members/assignable-roles":           {"id": f.project},
 
 		// --- group family ---
 		"/api/v1/groups/{id}":                                 {"id": f.group},
+		"/api/v1/groups/{id}/usage/budgets":                   {"id": f.group},
 		"/api/v1/groups/{id}/members":                         {"id": f.group},
 		"/api/v1/groups/{id}/members/{memberType}/{memberId}": {"id": f.group, "memberType": "user", "memberId": f.member},
 
 		// --- user family ---
-		"/api/v1/users/{id}":                 {"id": f.user},
-		"/api/v1/users/{id}/revoke-sessions": {"id": f.user},
-		"/api/v1/users/{id}/delete-blockers": {"id": f.user},
-		"/api/v1/users/{id}/deletion":        {"id": f.userDeletion},
-		"/api/v1/users/{id}/usage":           {"id": f.user},
+		"/api/v1/users/{id}":                                   {"id": f.user},
+		"/api/v1/users/{id}/revoke-sessions":                   {"id": f.user},
+		"/api/v1/users/{id}/delete-blockers":                   {"id": f.user},
+		"/api/v1/users/{id}/deletion":                          {"id": f.userDeletion},
+		"/api/v1/users/{id}/usage":                             {"id": f.user},
+		"/api/v1/users/{id}/usage/budgets":                     {"id": f.user},
+		"/api/v1/users/{id}/usage/budgets/{budgetId}:override": {"id": f.user, "budgetId": f.userBudgetState},
 
 		// --- skill family ---
 		"/api/v1/skills/{id}":                          {"id": f.skill},
@@ -1353,6 +1525,7 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/projects/{projectId}/webhook-endpoints/{id}":               {"projectId": f.project, "id": f.webhookEndpoint},
 		"/api/v1/projects/{projectId}/webhook-endpoints/{id}/rotate-secret": {"projectId": f.project, "id": f.webhookEndpoint},
 		"/api/v1/projects/{projectId}/triggers":                             {"projectId": f.project},
+		"/api/v1/projects/{projectId}/triggers/dialects":                    {"projectId": f.project},
 		"/api/v1/projects/{projectId}/triggers/{id}":                        {"projectId": f.project, "id": f.trigger},
 		"/api/v1/projects/{projectId}/triggers/{id}/history":                {"projectId": f.project, "id": f.trigger},
 		"/api/v1/projects/{projectId}/triggers/{id}/render":                 {"projectId": f.project, "id": f.trigger},
@@ -1392,7 +1565,8 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/admin/allow-list/{email}":  {"email": f.allowListEmail},
 
 		// --- env var family ---
-		"/api/v1/env/{key}": {"key": f.envVarKey},
+		"/api/v1/env/{key}":            {"key": f.envVarKey},
+		"/api/v1/metrics/session/{id}": {"id": f.agentSessionMetrics},
 
 		// --- runtime broker family ---
 		"/api/v1/runtime-brokers/{id}":                                                  {"id": f.runtimeBroker},
@@ -1411,6 +1585,10 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/download-urls": {"id": f.runtimeBroker, "agentId": f.agent, "rid": "reincarnation-test"},
 		"/api/v1/runtime-brokers/{id}/agents/{agentId}/deliver":                         {"id": f.runtimeBroker, "agentId": f.agent},
 		"/api/v1/brokers/{id}/agents/{agentId}/usage/events":                            {"id": f.runtimeBroker, "agentId": f.agent},
+		"/api/v1/brokers/{id}/agents/{agentId}/trajectory/segments:prepare":             {"id": f.runtimeBroker, "agentId": f.agent},
+		"/api/v1/brokers/{id}/agents/{agentId}/trajectory/segments:commit":              {"id": f.runtimeBroker, "agentId": f.agent},
+		"/api/v1/brokers/{id}/agents/{agentId}/trajectory/segments/{segmentId}/content": {"id": f.runtimeBroker, "agentId": f.agent, "segmentId": f.trajectorySegment},
+		"/api/v1/brokers/{id}/agents/{agentId}/trajectory/harvests":                     {"id": f.runtimeBroker, "agentId": f.agent},
 
 		// --- github app family ---
 		"/api/v1/github-app/installations/{id}":          {"id": f.githubInstallationID},
@@ -1434,20 +1612,24 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/admin/maintenance/migrations/{id}/run": {"id": f.maintenanceOpKey},
 
 		// --- chat family ---
-		"/api/v1/chat/spaces/{id}/threads":                     {"id": f.project},
-		"/api/v1/chat/spaces/{id}/members":                     {"id": f.project},
-		"/api/v1/chat/spaces/{id}/read":                        {"id": f.project},
-		"/api/v1/chat/spaces/{id}/emoji":                       {"id": f.project},
-		"/api/v1/chat/topics/{id}":                             {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/messages":             {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/messages/{messageId}": {"id": f.chatTopic, "messageId": f.chat.topicMessageEdit},
-		"/api/v1/chat/conversations/{id}/read":                 {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/unread":               {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/mute":                 {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/pin":                  {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/typing":               {"id": f.chatTopic},
-		"/api/v1/chat/conversations/{id}/interagent":           {"id": f.chat.dmAgent},
-		"/api/v1/chat/conversations/{id}/promote":              {"id": f.chat.dmAgent},
+		"/api/v1/chat/spaces/{id}/threads":                                 {"id": f.project},
+		"/api/v1/chat/spaces/{id}/members":                                 {"id": f.project},
+		"/api/v1/chat/spaces/{id}/read":                                    {"id": f.project},
+		"/api/v1/chat/spaces/{id}/emoji":                                   {"id": f.project},
+		"/api/v1/chat/topics/{id}":                                         {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/messages":                         {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/messages/{messageId}":             {"id": f.chatTopic, "messageId": f.chat.topicMessageEdit},
+		"/api/v1/chat/conversations/{id}/read":                             {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/unread":                           {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/mute":                             {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/pin":                              {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/typing":                           {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/interagent":                       {"id": f.chat.dmAgent},
+		"/api/v1/chat/conversations/{id}/promote":                          {"id": f.chat.dmAgent},
+		"/api/v1/chat/conversations/{id}/scheduled":                        {"id": f.chatTopic},
+		"/api/v1/chat/conversations/{id}/scheduled/{scheduledId}":          {"id": f.chatTopic, "scheduledId": f.chat.scheduledCancel},
+		"/api/v1/chat/conversations/{id}/scheduled/{scheduledId}/send-now": {"id": f.chatTopic, "scheduledId": f.chat.scheduledSendNow},
+		"/api/v1/chat/conversations/{id}/scheduled/{scheduledId}/dismiss":  {"id": f.chatTopic, "scheduledId": f.chat.scheduledDismiss},
 		// Starred messages: the fixture thread's message (the PUT entry
 		// stars it before the read entries, the DELETE entry removes it).
 		"/api/v1/chat/stars/{messageId}": {"messageId": f.chat.topicMessage},
@@ -1471,6 +1653,8 @@ func patternOverrides(f idFixtures) map[string]map[string]string {
 		"/api/v1/conversations/{id}/default-agent": {"id": f.inbox.groupConversation},
 		"/api/v1/conversations/{id}/participants":  {"id": f.inbox.groupConversation},
 		"/api/v1/conversations/{id}/leave":         {"id": f.inbox.leaveConversation},
+		"/api/v1/conversations/{id}/archive":       {"id": f.inbox.groupConversation},
+		"/api/v1/conversations/{id}/unarchive":     {"id": f.inbox.groupConversation},
 
 		// --- chat thread group family ---
 		"/api/v1/thread-groups/{id}":                          {"id": f.inbox.threadGroup},

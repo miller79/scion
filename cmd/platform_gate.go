@@ -59,6 +59,9 @@ var windowsAllowed = map[string]bool{
 	"conversation.list":         true,
 	"conversation.messages":     true,
 	"conversation.create":       true,
+	"conversation.delete":       true,
+	"conversation.archive":      true,
+	"conversation.unarchive":    true,
 	"conversation.get":          true,
 	"conversation.get-message":  true,
 	"conversation.set-default":  true,
@@ -99,8 +102,17 @@ var windowsAllowed = map[string]bool{
 	"artifact.dismiss-review":  true,
 	"artifact.review-requests": true,
 
-	// Token usage summary (ptone/scion#9239, D10): pure Hub API calls, no local writes.
-	"usage": true,
+	// Token usage summary and budgets (ptone/scion#9239 D10, ptone/scion#9240):
+	// pure Hub API calls, no local writes.
+	"usage":                  true,
+	"usage.budgets":          true,
+	"usage.budgets.override": true,
+
+	// Track 2 trajectory read/export (ptone/scion#9954):
+	// Purely client-side Hub API calls; local exports use privatefs + pathcanon.
+	"trajectory":        true,
+	"trajectory.list":   true,
+	"trajectory.export": true,
 
 	// Event triggers and webhook endpoints (ptone/scion#8028): pure Hub API
 	// calls, no local writes.
@@ -113,6 +125,7 @@ var windowsAllowed = map[string]bool{
 	"trigger.pause":                 true,
 	"trigger.resume":                true,
 	"trigger.render":                true,
+	"trigger.simulate":              true,
 	"trigger.history":               true,
 	"trigger.event":                 true,
 	"trigger.event.list":            true,
@@ -152,6 +165,11 @@ var windowsAllowed = map[string]bool{
 	"message-policy.test":      true,
 	"message-policy.decisions": true,
 
+	// Standalone System One evaluation (ptone/scion#10138, D7(a)): pure Hub API
+	// call and read-only user input files (--spec, --input); no local writes.
+	"system-one":          true,
+	"system-one.evaluate": true,
+
 	// 'scion use' and its alias 'scion project use' run on Windows. Their
 	// local writes all go through the private-file primitives:
 	// ~/.scion/context.yaml with its directory and lock (Tree.MkdirAll
@@ -179,6 +197,27 @@ var windowsAllowed = map[string]bool{
 	// and the leave), no local writes. The parent 'project' stays gated, as
 	// for project.use.
 	"project.leave": true,
+	// Project GitHub App integration (ptone/scion#9327): pure Hub API calls,
+	// no local writes. The parent 'project' stays gated, as for project.use.
+	"project.github":                   true,
+	"project.github.status":            true,
+	"project.github.bind":              true,
+	"project.github.unbind":            true,
+	"project.github.permissions":       true,
+	"project.github.permissions.set":   true,
+	"project.github.permissions.reset": true,
+	"project.github.repos":             true,
+	"project.github.repos.list":        true,
+	"project.github.repos.add":         true,
+	"project.github.repos.remove":      true,
+
+	// Pure Hub API client commands for project Git SSH keys (no local writes).
+	"project.git-key":          true,
+	"project.git-key.show":     true,
+	"project.git-key.generate": true,
+	"project.git-key.set":      true,
+	"project.git-key.remove":   true,
+	"project.git-key.pin-host": true,
 
 	"config":            true,
 	"config.list":       true,
@@ -191,6 +230,11 @@ var windowsAllowed = map[string]bool{
 	"config.cd-config":  true,
 	"config.cd-project": true,
 	"config.schema":     true,
+
+	// Top-level alias of 'hub auth login' (ptone/scion#9744): client-side only;
+	// local writes go through pkg/credentials (credentials.json) and
+	// pkg/config/cli_context.go (context.yaml), both using privatefs.
+	"login": true,
 
 	"hub":                       true,
 	"hub.auth":                  true,
@@ -226,6 +270,12 @@ var windowsAllowed = map[string]bool{
 	"hub.experiments.enable":     true,
 	"hub.experiments.disable":    true,
 	"hub.experiments.reset":      true,
+	// Jira Cloud integration admin commands (ptone/scion#10054, Phase A1):
+	// pure Hub API calls, no local writes.
+	"hub.jira":                       true,
+	"hub.jira.show":                  true,
+	"hub.jira.set":                   true,
+	"hub.jira.rotate-webhook-secret": true,
 	// hub.secret.migrate and hub.secret.migrate-names are deliberately
 	// absent: they are hub-server-host admin tools that open the local hub
 	// database read-write (schema migration, WAL) and can write a foreign-key

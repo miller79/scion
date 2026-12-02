@@ -46,6 +46,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/managedagent"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
@@ -224,12 +225,25 @@ type deleteCountingEventPublisher struct {
 // releaseAgentQuotas calls and returns the counter.
 func countQuotaReleases(t *testing.T, srv *Server) func() int {
 	t.Helper()
-	cs := &quotaReleaseCountingStore{Store: srv.store}
+	var mu sync.Mutex
+	var count int
+	inner := srv.store
+	cs := &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetLimitDefinitionByName: func(ctx context.Context, name string) (*store.LimitDefinition, error) {
+			if name == "max_agents_per_project" {
+				mu.Lock()
+				count++
+				mu.Unlock()
+			}
+			return inner.GetLimitDefinitionByName(ctx, name)
+		},
+	}
 	srv.quotaService = &QuotaService{store: cs, logger: slog.Default()}
 	return func() int {
-		cs.mu.Lock()
-		defer cs.mu.Unlock()
-		return cs.count
+		mu.Lock()
+		defer mu.Unlock()
+		return count
 	}
 }
 
@@ -1430,10 +1444,49 @@ func grantUserActionOnResource(t *testing.T, s store.Store, userID, resourceType
 	t.Helper()
 	ctx := context.Background()
 
-	// CO1: Policies no longer work. Use system-scoped role bindings instead.
-	// This grants the permission hub-wide (not per-resource); callers that need
-	// per-resource isolation should use project-scoped bindings instead.
+	// CO1: Policies no longer work. Use role bindings instead.
+	// Catalog resource types (skill, template, harness_config) are contained
+	// to the global catalog for non-admin system roles (ptone/scion#10374), so
+	// project-scoped catalog grants must use a project-scoped role binding.
+	// Upsert a single per-(user, project) role definition so repeated calls
+	// for the same user and project (e.g. ActionCreate + ActionRead) do not
+	// collide on the D4 single-membership-binding-per-project index.
 	permissionID := resourceType + "." + string(action)
+	switch resourceType {
+	case "skill", "template", "harness_config":
+		if resourceID == "" {
+			t.Fatalf("grantUserActionOnResource: catalog resourceType %q requires a non-empty project resourceID", resourceType)
+		}
+		roleName := "test-grant-proj-" + userID + "-" + resourceID
+		existing, err := s.GetRoleDefinitionByName(ctx, roleName, store.RoleScopeProject)
+		if err == nil && existing != nil {
+			for _, p := range existing.Permissions {
+				if p == permissionID {
+					return
+				}
+			}
+			existing.Permissions = append(existing.Permissions, permissionID)
+			_, err = s.UpdateRoleDefinition(ctx, existing)
+			require.NoError(t, err)
+			return
+		}
+		rd, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{
+			Name:        roleName,
+			ScopeType:   store.RoleScopeProject,
+			Permissions: []string{permissionID},
+		})
+		require.NoError(t, err)
+		_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: rd.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      userID,
+			ScopeType:        store.RoleScopeProject,
+			ScopeID:          resourceID,
+			CreatedBy:        "test",
+		})
+		require.NoError(t, err)
+		return
+	}
 	roleName := "test-grant-" + userID + "-" + resourceType + "-" + resourceID + "-" + string(action)
 	rd, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{
 		Name:        roleName,
@@ -2149,18 +2202,27 @@ func noRecipientSetupProject(t *testing.T) (*Server, store.Store, string, *store
 // so a later reply can reference it via reply_to_id. Returns the message ID.
 func seedAgentMessage(t *testing.T, s store.Store, proj *store.Project, topicID string, agent *store.Agent, content string) string {
 	t.Helper()
+	var convID string
+	extRef := fmt.Sprintf("thread:%s:%s", proj.ID, topicID)
+	if strings.HasPrefix(topicID, "dm:") {
+		extRef = topicID
+	}
+	if conv, err := s.GetConversationByExternalRef(t.Context(), "native", extRef); err == nil && conv != nil {
+		convID = conv.ID
+	}
 	id := api.NewUUID()
 	if err := s.CreateMessage(t.Context(), &store.Message{
-		ID:        id,
-		ProjectID: proj.ID,
-		Sender:    "agent:" + agent.Slug,
-		SenderID:  agent.ID,
-		Recipient: "thread:" + topicID,
-		Msg:       content,
-		Type:      "chat",
-		AgentID:   agent.ID,
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC(),
+		ID:             id,
+		ProjectID:      proj.ID,
+		Sender:         "agent:" + agent.Slug,
+		SenderID:       agent.ID,
+		Recipient:      "thread:" + topicID,
+		Msg:            content,
+		Type:           "chat",
+		AgentID:        agent.ID,
+		ThreadID:       topicID,
+		ConversationID: convID,
+		CreatedAt:      time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seedAgentMessage: %v", err)
 	}
@@ -2171,17 +2233,26 @@ func seedAgentMessage(t *testing.T, s store.Store, proj *store.Project, topicID 
 // topicID, for the "reply to a human message" case.
 func seedHumanMessage(t *testing.T, s store.Store, proj *store.Project, topicID, senderID, content string) string {
 	t.Helper()
+	var convID string
+	extRef := fmt.Sprintf("thread:%s:%s", proj.ID, topicID)
+	if strings.HasPrefix(topicID, "dm:") {
+		extRef = topicID
+	}
+	if conv, err := s.GetConversationByExternalRef(t.Context(), "native", extRef); err == nil && conv != nil {
+		convID = conv.ID
+	}
 	id := api.NewUUID()
 	if err := s.CreateMessage(t.Context(), &store.Message{
-		ID:        id,
-		ProjectID: proj.ID,
-		Sender:    "user:" + senderID,
-		SenderID:  senderID,
-		Recipient: "thread:" + topicID,
-		Msg:       content,
-		Type:      "chat",
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC(),
+		ID:             id,
+		ProjectID:      proj.ID,
+		Sender:         "user:" + senderID,
+		SenderID:       senderID,
+		Recipient:      "thread:" + topicID,
+		Msg:            content,
+		Type:           "chat",
+		ThreadID:       topicID,
+		ConversationID: convID,
+		CreatedAt:      time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seedHumanMessage: %v", err)
 	}
@@ -2191,9 +2262,7 @@ func seedHumanMessage(t *testing.T, s store.Store, proj *store.Project, topicID,
 // spaceMembersStore wraps a real store to count ListAgents calls and to
 // inject failures and hooks into the members endpoint's store reads.
 type spaceMembersStore struct {
-	store.Store
-	// fault gates every override below; nil means always active.
-	fault              *storeFaultSwitch
+	hook               *hubstorefakes.HookStore
 	listAgentsCalls    int
 	getUserCalls       int
 	getUsersByIDsCalls int
@@ -2211,10 +2280,57 @@ type spaceMembersStore struct {
 	onEffectiveGroups func()
 }
 
+func (s *spaceMembersStore) asStore() store.Store { return s.hook }
+
 // newSpaceMembersStore is the installStoreFault wrap func for
 // spaceMembersStore. Set its knobs and hooks before arming.
 func newSpaceMembersStore(inner store.Store, fault *storeFaultSwitch) *spaceMembersStore {
-	return &spaceMembersStore{Store: inner, fault: fault}
+	s := &spaceMembersStore{}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		Fault: fault,
+		OnListAgents: func(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
+			s.listAgentsCalls++
+			if s.failListAgentsOnCall == s.listAgentsCalls {
+				return nil, errors.New("injected list agents failure")
+			}
+			page, err := inner.ListAgents(ctx, filter, opts)
+			if err == nil && s.onAgentPage != nil {
+				s.onAgentPage(s.listAgentsCalls, page.NextCursor == "")
+			}
+			return page, err
+		},
+		OnGetEffectiveGroups: func(ctx context.Context, userID string) ([]string, error) {
+			if s.onEffectiveGroups != nil {
+				s.onEffectiveGroups()
+			}
+			return inner.GetEffectiveGroups(ctx, userID)
+		},
+		OnListProjectMembers: func(ctx context.Context, projectID string) ([]*store.ProjectMembership, error) {
+			if s.failProjectMembers {
+				return nil, errors.New("injected list project members failure")
+			}
+			members, err := inner.ListProjectMembers(ctx, projectID)
+			if err == nil {
+				s.lastProjectMembers = members
+			}
+			return members, err
+		},
+		OnGetUser: func(ctx context.Context, id string) (*store.User, error) {
+			if s.lastProjectMembers != nil {
+				s.getUserCalls++
+			}
+			return inner.GetUser(ctx, id)
+		},
+		OnGetUsersByIDs: func(ctx context.Context, ids []string) (map[string]*store.User, error) {
+			s.getUsersByIDsCalls++
+			if s.failGetUsersByIDs {
+				return nil, errors.New("injected get users by IDs failure")
+			}
+			return inner.GetUsersByIDs(ctx, ids)
+		},
+	}
+	return s
 }
 
 // createSpaceMembersAgents creates n agents in projectID owned by ownerID.
@@ -2336,6 +2452,27 @@ func newTestWebChatStoreWithMessages(t *testing.T) (WebChatStore, *sql.DB) {
 	t.Helper()
 	db := openTestMemorySQLite(t, "sqlite")
 
+	// Create the Ent conversations table so SearchChatMessages can join it.
+	if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'group',
+    surface TEXT NOT NULL DEFAULT 'native',
+    external_ref TEXT NOT NULL DEFAULT '',
+    parent_ref TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    default_agent_id TEXT,
+    drift_state TEXT NOT NULL DEFAULT 'active',
+    last_activity_at DATETIME,
+    last_message_seq INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME,
+    deleted_at DATETIME
+);
+`); err != nil {
+		t.Fatalf("create conversations table: %v", err)
+	}
+
 	store := NewWebChatStore(db, "sqlite")
 	if err := store.Init(); err != nil {
 		t.Fatalf("init store: %v", err)
@@ -2355,6 +2492,7 @@ CREATE TABLE IF NOT EXISTS messages (
     type TEXT NOT NULL DEFAULT 'instruction',
     channel TEXT,
     thread_id TEXT,
+    conversation_id TEXT,
     created DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created);
@@ -2366,11 +2504,46 @@ CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created);
 	return store, db
 }
 
+// seedSearchConversation ensures a conversation (and webchat_topic for non-DM
+// keys) exists for threadID and returns its deterministic conversation UUID.
+func seedSearchConversation(t *testing.T, db *sql.DB, projectID, threadID string) string {
+	t.Helper()
+	if threadID == "" {
+		return ""
+	}
+	convID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("search-test:"+threadID)).String()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if strings.HasPrefix(threadID, "dm:") {
+		_, err := db.Exec(`INSERT INTO conversations (id, project_id, kind, surface, external_ref, created_at)
+			VALUES (?, ?, 'direct', 'native', ?, ?) ON CONFLICT (id) DO NOTHING`,
+			convID, projectID, threadID, now)
+		if err != nil {
+			t.Fatalf("seed search dm conversation: %v", err)
+		}
+		return convID
+	}
+	extRef := "thread:" + projectID + ":" + threadID
+	_, err := db.Exec(`INSERT INTO conversations (id, project_id, kind, surface, external_ref, created_at)
+		VALUES (?, ?, 'group', 'native', ?, ?) ON CONFLICT (id) DO NOTHING`,
+		convID, projectID, extRef, now)
+	if err != nil {
+		t.Fatalf("seed search group conversation: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO webchat_topic (id, project_id, name, created_by, created_at, conversation_id)
+		VALUES (?, ?, ?, 'test', ?, ?) ON CONFLICT (id) DO UPDATE SET conversation_id = COALESCE(webchat_topic.conversation_id, excluded.conversation_id)`,
+		threadID, projectID, "topic-"+threadID, now, convID)
+	if err != nil {
+		t.Fatalf("seed search topic: %v", err)
+	}
+	return convID
+}
+
 // insertTestMessage is a helper to insert a message row for search testing.
 func insertTestMessage(t *testing.T, db *sql.DB, id, projectID, threadID, sender, msg string, created time.Time) {
 	t.Helper()
-	const query = `INSERT INTO messages (id, project_id, thread_id, sender, msg, channel, created) VALUES (?, ?, ?, ?, ?, 'web', ?)`
-	_, err := db.Exec(query, id, projectID, threadID, sender, msg, created.UTC())
+	convID := seedSearchConversation(t, db, projectID, threadID)
+	const query = `INSERT INTO messages (id, project_id, thread_id, conversation_id, sender, msg, channel, created) VALUES (?, ?, ?, ?, ?, ?, 'web', ?)`
+	_, err := db.Exec(query, id, projectID, threadID, nullableString(convID), sender, msg, created.UTC())
 	if err != nil {
 		t.Fatalf("insert test message: %v", err)
 	}
@@ -2424,10 +2597,7 @@ func unreachableTestSetup(t *testing.T, phase string, deleted bool, disp AgentDi
 		t.Fatal(err)
 	}
 	if deleted {
-		a.DeletedAt = time.Now()
-		if err := s.UpdateAgent(ctx, a); err != nil {
-			t.Fatal(err)
-		}
+		markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now())
 	}
 	topicID := tid("unreachable-topic-" + phase)
 	if err := wcs.CreateTopic(ctx, WebChatTopic{ID: topicID, ProjectID: proj.ID, Name: "unreachable-" + phase,
@@ -2458,24 +2628,34 @@ func unreachableSend(t *testing.T, srv *Server, s store.Store, topicID, content 
 	return rec.Code, resp, m
 }
 
-// transientAgentLookupStore wraps a store and injects a non-ErrNotFound error
+// newTransientAgentLookupStore wraps a store and injects a non-ErrNotFound error
 // from GetAgentBySlug for a specific slug, to exercise the nit-1 fix: a
 // transient store error resolving a topic's default agent must not be
 // classified the same as "deleted".
-type transientAgentLookupStore struct {
-	store.Store
-	failSlug string
-	err      error
+func newTransientAgentLookupStore(inner store.Store, failSlug string, err error) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetAgentBySlug: func(ctx context.Context, projectID, slug string) (*store.Agent, error) {
+			if slug == failSlug {
+				return nil, err
+			}
+			return inner.GetAgentBySlug(ctx, projectID, slug)
+		},
+	}
 }
 
-// errListAgentsStore wraps a store and forces ListAgents to fail, which is
+// newErrListAgentsStore wraps a store and forces ListAgents to fail, which is
 // the seam resolveRoutingAgents (via listAllProjectAgents) uses to list
 // project agents for mention resolution. Injecting a failure there is the
 // cleanest way to force resolveRoutingAgents to return a non-nil error
 // without adding a hacky new seam to production code.
-type errListAgentsStore struct {
-	store.Store
-	err error
+func newErrListAgentsStore(inner store.Store, err error) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnListAgents: func(_ context.Context, _ store.AgentFilter, _ store.ListOptions) (*store.ListResult[store.Agent], error) {
+			return nil, err
+		},
+	}
 }
 
 func userIdentityFor(u *store.User) UserIdentity {
@@ -3152,11 +3332,19 @@ func mustJSON(t *testing.T, v interface{}) []byte {
 	return data
 }
 
-// failingParticipantStore wraps a real store.Store and makes both
+// newFailingParticipantStore wraps a real store.Store and makes both
 // AddParticipant and EnsureParticipant always fail, to exercise AC-12: a
 // participant-row insert failure must never fail or alter the send response.
-type failingParticipantStore struct {
-	store.Store
+func newFailingParticipantStore(inner store.Store) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnAddParticipant: func(_ context.Context, _ *store.ConversationParticipant) error {
+			return errors.New("injected AddParticipant failure")
+		},
+		OnEnsureParticipant: func(_ context.Context, _ *store.ConversationParticipant) error {
+			return errors.New("injected EnsureParticipant failure")
+		},
+	}
 }
 
 // getHealthSummaryBrokers fetches the health summary and returns both the
@@ -3195,11 +3383,16 @@ func createSummaryBroker(t *testing.T, s store.Store, b *store.RuntimeBroker) {
 	require.NoError(t, s.CreateRuntimeBroker(context.Background(), b))
 }
 
-// pingFailStore wraps a real store but reports the database as unreachable,
+// newPingFailStore wraps a real store but reports the database as unreachable,
 // so GetHealthInfo's critical database check fails while everything else
 // (stats queries, summary aggregation) still works.
-type pingFailStore struct {
-	store.Store
+func newPingFailStore(inner store.Store) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnPing: func(_ context.Context) error {
+			return errors.New("database is down")
+		},
+	}
 }
 
 type mockIntegrationManager struct {
@@ -3513,9 +3706,6 @@ func testOIDCServerWithRoutes(t *testing.T) *Server {
 	t.Helper()
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered (build with -tags sqlite to enable)")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 
@@ -3538,9 +3728,24 @@ func testOIDCServerWithRoutes(t *testing.T) *Server {
 // Shared by the raw conversation_id and conversation_ref with-thread cases
 // below (they differ only in which fields of OutboundMessageRequest are
 // set), so the two paths can't drift apart in how the request is built.
+// marshalTestOutboundRequest marshals r for HTTP outbound-message tests,
+// preserving any test-populated Channel or ThreadID on the wire even though
+// production OutboundMessageRequest marks both json:"-" (P5d R1).
+func marshalTestOutboundRequest(r OutboundMessageRequest) ([]byte, error) {
+	return json.Marshal(struct {
+		OutboundMessageRequest
+		Channel  string `json:"channel,omitempty"`
+		ThreadID string `json:"thread_id,omitempty"`
+	}{
+		OutboundMessageRequest: r,
+		Channel:                r.Channel,
+		ThreadID:               r.ThreadID,
+	})
+}
+
 func postOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, r OutboundMessageRequest) *httptest.ResponseRecorder {
 	t.Helper()
-	body, err := json.Marshal(r)
+	body, err := marshalTestOutboundRequest(r)
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+agentID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -3966,7 +4171,6 @@ func assertOnlyControlMessage(t *testing.T, srv *Server, s store.Store, project 
 	rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
 		Recipient: "user:" + user.Email,
 		Msg:       control,
-		Channel:   "web",
 	})
 	require.Equal(t, http.StatusOK, rr.Code, "control send: %s", rr.Body.String())
 	waitForSenderMessage(t, s, agent.ID, control)
@@ -4528,10 +4732,26 @@ func brokerAuthSetup(t *testing.T) *brokerAuthFixture {
 // getBrokerProjects' handling of a provider record whose project lookup
 // fails, without needing a real deleted-row or connection-failure fixture.
 type getProjectErrStore struct {
-	store.Store
-	fault     *storeFaultSwitch // nil: always active
+	hook      *hubstorefakes.HookStore
 	projectID string
 	err       error
+}
+
+func (g *getProjectErrStore) asStore() store.Store { return g.hook }
+
+func newGetProjectErrStore(inner store.Store, fault *storeFaultSwitch, projectID string, err error) *getProjectErrStore {
+	g := &getProjectErrStore{projectID: projectID, err: err}
+	g.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		Fault: fault,
+		OnGetProject: func(ctx context.Context, id string) (*store.Project, error) {
+			if id == g.projectID {
+				return nil, g.err
+			}
+			return inner.GetProject(ctx, id)
+		},
+	}
+	return g
 }
 
 // countingBrokerLoadStore wraps a store.Store and counts calls to
@@ -4544,10 +4764,42 @@ type getProjectErrStore struct {
 // updateRuntimeBrokerCalls counts broker row writes, so a test can prove the
 // heartbeat handler writes the row only when the refreshed state changed.
 type countingBrokerLoadStore struct {
-	store.Store
+	hook                     *hubstorefakes.HookStore
 	getRuntimeBrokerCalls    int
 	getRuntimeBrokerErr      error
 	updateRuntimeBrokerCalls int
+}
+
+func (s *countingBrokerLoadStore) asStore() store.Store { return s.hook }
+
+func newCountingBrokerLoadStore(inner store.Store, getErr error) *countingBrokerLoadStore {
+	s := &countingBrokerLoadStore{getRuntimeBrokerErr: getErr}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnUpdateRuntimeBroker: func(ctx context.Context, broker *store.RuntimeBroker) error {
+			s.updateRuntimeBrokerCalls++
+			return inner.UpdateRuntimeBroker(ctx, broker)
+		},
+		OnRefreshRuntimeBrokerState: func(ctx context.Context, id string, refresh func(*store.RuntimeBroker) bool) error {
+			wrote := false
+			err := inner.RefreshRuntimeBrokerState(ctx, id, func(b *store.RuntimeBroker) bool {
+				wrote = refresh(b)
+				return wrote
+			})
+			if err == nil && wrote {
+				s.updateRuntimeBrokerCalls++
+			}
+			return err
+		},
+		OnGetRuntimeBroker: func(ctx context.Context, id string) (*store.RuntimeBroker, error) {
+			s.getRuntimeBrokerCalls++
+			if s.getRuntimeBrokerErr != nil {
+				return nil, s.getRuntimeBrokerErr
+			}
+			return inner.GetRuntimeBroker(ctx, id)
+		},
+	}
+	return s
 }
 
 func setupScheduledEventTest(t *testing.T) (*Server, store.Store, string) {
@@ -4812,8 +5064,15 @@ func unwrapTestFixtureClamp(s store.Store) store.Store {
 	return s
 }
 
-// kindErrStore fails every user lookup with a store error.
-type kindErrStore struct{ store.Store }
+// newKindErrStore fails every user lookup with a store error.
+func newKindErrStore(inner store.Store) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetUser: func(_ context.Context, _ string) (*store.User, error) {
+			return nil, errors.New("store unavailable")
+		},
+	}
+}
 
 // enableTestIdentitiesForTest turns the feature on for a server built by a
 // shared helper (the effect of --test-mode=member).
@@ -4995,9 +5254,6 @@ func testServerNoDevAuth(t *testing.T) (*Server, store.Store) {
 	t.Helper()
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered (build with -tags sqlite to enable)")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(context.Background(), "migration_delegation_edge_backfill_v1")
@@ -5712,6 +5968,13 @@ func (f *brokerAssocFixture) link(t *testing.T, broker *store.RuntimeBroker) {
 
 func (f def135Fixture) sendBrokerInbound(t *testing.T, msg *messages.StructuredMessage, surface, externalRef, parentRef string) *httptest.ResponseRecorder {
 	t.Helper()
+	if surface == "" {
+		if msg != nil && msg.Channel != "" && msg.Channel != "web" && msg.Channel != "native" {
+			surface = msg.Channel
+		} else {
+			surface = "slack"
+		}
+	}
 	payload := inboundMessageRequest{
 		Topic:       f.topic,
 		Message:     msg,
@@ -5724,21 +5987,66 @@ func (f def135Fixture) sendBrokerInbound(t *testing.T, msg *messages.StructuredM
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, f.srv, surface)))
 
 	rec := httptest.NewRecorder()
 	f.srv.mux.ServeHTTP(rec, req)
 	return rec
 }
 
+// testPluginBrokerIdentity ensures a plugin-labelled RuntimeBroker row exists
+// in srv.store for surface (with Labels[pluginBrokerLabel] = surface) and
+// returns its BrokerIdentity. Used by broker-inbound tests under P5d C1(b).
+func testPluginBrokerIdentity(t testing.TB, srv *Server, surface string) BrokerIdentity {
+	t.Helper()
+	if surface == "" || surface == "web" || surface == "native" {
+		surface = "slack"
+	}
+	brokerID := tid("test-plugin-broker-" + surface)
+	if srv != nil && srv.store != nil {
+		ctx := context.Background()
+		if _, err := srv.store.GetRuntimeBroker(ctx, brokerID); errors.Is(err, store.ErrNotFound) {
+			err = srv.store.CreateRuntimeBroker(ctx, &store.RuntimeBroker{
+				ID:      brokerID,
+				Name:    "test-plugin-" + surface,
+				Slug:    "test-plugin-" + surface,
+				Status:  store.BrokerStatusOnline,
+				Labels:  map[string]string{pluginBrokerLabel: surface},
+				Created: time.Now(),
+				Updated: time.Now(),
+			})
+			if err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+				require.NoError(t, err)
+			}
+		}
+	}
+	return NewBrokerIdentity(brokerID)
+}
+
+func testPluginBrokerIdentityForJSON(t testing.TB, srv *Server, raw []byte) BrokerIdentity {
+	t.Helper()
+	var surf struct {
+		Surface string `json:"surface"`
+	}
+	_ = json.Unmarshal(raw, &surf)
+	return testPluginBrokerIdentity(t, srv, surf.Surface)
+}
+
 func (e routedTestEnv) doRoutedRequest(t *testing.T, req routedInboundRequest) *httptest.ResponseRecorder {
 	t.Helper()
+	if req.Surface == "" {
+		if req.Message != nil && req.Message.Channel != "" && req.Message.Channel != "web" && req.Message.Channel != "native" {
+			req.Surface = req.Message.Channel
+		} else {
+			req.Surface = "slack"
+		}
+	}
 	body, err := json.Marshal(req)
 	require.NoError(t, err)
 
 	httpReq := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound/routed", bytes.NewReader(body))
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq = httpReq.WithContext(contextWithBrokerIdentity(httpReq.Context(), NewBrokerIdentity("test-broker")))
+	httpReq = httpReq.WithContext(contextWithBrokerIdentity(httpReq.Context(), testPluginBrokerIdentity(t, e.srv, req.Surface)))
 
 	rec := httptest.NewRecorder()
 	e.srv.mux.ServeHTTP(rec, httpReq)
@@ -5813,56 +6121,6 @@ func sortedTo(to []string) []string {
 	return c
 }
 
-func (s *spaceMembersStore) ListAgents(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
-	if !s.fault.Active() {
-		return s.Store.ListAgents(ctx, filter, opts)
-	}
-	s.listAgentsCalls++
-	if s.failListAgentsOnCall == s.listAgentsCalls {
-		return nil, errors.New("injected list agents failure")
-	}
-	page, err := s.Store.ListAgents(ctx, filter, opts)
-	if err == nil && s.onAgentPage != nil {
-		s.onAgentPage(s.listAgentsCalls, page.NextCursor == "")
-	}
-	return page, err
-}
-
-func (s *spaceMembersStore) GetEffectiveGroups(ctx context.Context, userID string) ([]string, error) {
-	if s.onEffectiveGroups != nil && s.fault.Active() {
-		s.onEffectiveGroups()
-	}
-	return s.Store.GetEffectiveGroups(ctx, userID)
-}
-
-func (s *spaceMembersStore) ListProjectMembers(ctx context.Context, projectID string) ([]*store.ProjectMembership, error) {
-	if s.failProjectMembers && s.fault.Active() {
-		return nil, errors.New("injected list project members failure")
-	}
-	members, err := s.Store.ListProjectMembers(ctx, projectID)
-	if err == nil && s.fault.Active() {
-		s.lastProjectMembers = members
-	}
-	return members, err
-}
-
-func (s *spaceMembersStore) GetUser(ctx context.Context, id string) (*store.User, error) {
-	if s.fault.Active() && s.lastProjectMembers != nil {
-		s.getUserCalls++
-	}
-	return s.Store.GetUser(ctx, id)
-}
-
-func (s *spaceMembersStore) GetUsersByIDs(ctx context.Context, ids []string) (map[string]*store.User, error) {
-	if s.fault.Active() {
-		s.getUsersByIDsCalls++
-		if s.failGetUsersByIDs {
-			return nil, errors.New("injected get users by IDs failure")
-		}
-	}
-	return s.Store.GetUsersByIDs(ctx, ids)
-}
-
 func (p *readStateAtPublishSpy) PublishUserMessage(ctx context.Context, msg *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ ...ChatEventOption) {
 	p.called = true
 	p.messageID = msg.ID
@@ -5885,17 +6143,6 @@ func (p *readStateAtPublishSpy) PublishUserMessage(ctx context.Context, msg *sto
 		lastRead = p.readStateAtPublish.LastReadMessageID
 	}
 	p.hasUnreadAtPublish = p.lastMessageIDAtPublish != "" && p.lastMessageIDAtPublish != lastRead
-}
-
-func (t *transientAgentLookupStore) GetAgentBySlug(ctx context.Context, projectID, slug string) (*store.Agent, error) {
-	if slug == t.failSlug {
-		return nil, t.err
-	}
-	return t.Store.GetAgentBySlug(ctx, projectID, slug)
-}
-
-func (e *errListAgentsStore) ListAgents(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
-	return nil, e.err
 }
 
 func (r *deadlineRecorder) SetWriteDeadline(t time.Time) error {
@@ -6048,16 +6295,6 @@ func (m *mockGCPTokenGeneratorVerifyFail) ServiceAccountEmail() string {
 	return m.email
 }
 
-func (s *failingParticipantStore) AddParticipant(_ context.Context, _ *store.ConversationParticipant) error {
-	return errors.New("injected AddParticipant failure")
-}
-
-func (s *failingParticipantStore) EnsureParticipant(_ context.Context, _ *store.ConversationParticipant) error {
-	return errors.New("injected EnsureParticipant failure")
-}
-
-func (pingFailStore) Ping(context.Context) error { return errors.New("database is down") }
-
 func (m *mockIntegrationManager) ListPlugins() []string {
 	keys := make([]string, 0, len(m.plugins))
 	for name := range m.plugins {
@@ -6156,6 +6393,10 @@ func (m *mockIntegrationManager) BrokerInfo(name string) (string, string, []stri
 		return "", "", nil, m.infoErr
 	}
 	return "v0.8.2", "telegram", []string{"send", "receive"}, nil
+}
+
+func (m *mockIntegrationManager) GetPluginSurface(_, _ string) string {
+	return ""
 }
 
 func (m *mockIntegrationManager) UpdatePlugin(name string, repoPath string) (plugin.UpdateResult, error) {
@@ -6263,40 +6504,6 @@ const (
 	nonAdminUserEmail = "scoped-admin@test.local"
 )
 
-func (g *getProjectErrStore) GetProject(ctx context.Context, id string) (*store.Project, error) {
-	if g.fault.Active() && id == g.projectID {
-		return nil, g.err
-	}
-	return g.Store.GetProject(ctx, id)
-}
-
-func (s *countingBrokerLoadStore) UpdateRuntimeBroker(ctx context.Context, broker *store.RuntimeBroker) error {
-	s.updateRuntimeBrokerCalls++
-	return s.Store.UpdateRuntimeBroker(ctx, broker)
-}
-
-// RefreshRuntimeBrokerState is the heartbeat's broker write; a refresh that
-// reports a change and is stored counts as one broker row write.
-func (s *countingBrokerLoadStore) RefreshRuntimeBrokerState(ctx context.Context, id string, refresh func(*store.RuntimeBroker) bool) error {
-	wrote := false
-	err := s.Store.RefreshRuntimeBrokerState(ctx, id, func(b *store.RuntimeBroker) bool {
-		wrote = refresh(b)
-		return wrote
-	})
-	if err == nil && wrote {
-		s.updateRuntimeBrokerCalls++
-	}
-	return err
-}
-
-func (s *countingBrokerLoadStore) GetRuntimeBroker(ctx context.Context, id string) (*store.RuntimeBroker, error) {
-	s.getRuntimeBrokerCalls++
-	if s.getRuntimeBrokerErr != nil {
-		return nil, s.getRuntimeBrokerErr
-	}
-	return s.Store.GetRuntimeBroker(ctx, id)
-}
-
 // seedScheduleAuthorAgent stores the agent that authzHelperAgent names, in
 // projectID, so the agent can author schedules: a schedule revision records
 // the author's effect ceiling, which for an agent is computed from its
@@ -6350,10 +6557,6 @@ func (f *federatedTestIdentity) authzClassification() (PrincipalKind, Credential
 	return PrincipalKindFederatedUser, CredentialKindFederation
 }
 
-func (kindErrStore) GetUser(context.Context, string) (*store.User, error) {
-	return nil, errors.New("store unavailable")
-}
-
 // brokerLinkAuthzFixture extends the shared bypassAgents fixture with a
 // broker that is not yet a provider of f.proj, and a project member bound
 // via project-member (agent.create, but no project.update).
@@ -6364,14 +6567,6 @@ type brokerLinkAuthzFixture struct {
 	// member holds project-member on f.proj: can create agents, cannot
 	// update the project.
 	member *store.User
-}
-
-// quotaReleaseCountingStore counts project quota releases: every
-// releaseAgentQuotas call looks up max_agents_per_project once.
-type quotaReleaseCountingStore struct {
-	store.Store
-	mu    sync.Mutex
-	count int
 }
 
 const testSkillRef = "gh://owner/repo/my-skill@main"
@@ -6400,7 +6595,7 @@ type spyNoopSub struct{}
 // postAgentOutboundRequest sends an agent outbound message request as agentID.
 func postAgentOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, outbound OutboundMessageRequest) *httptest.ResponseRecorder {
 	t.Helper()
-	body, _ := json.Marshal(outbound)
+	body, _ := marshalTestOutboundRequest(outbound)
 	req := httptest.NewRequest(http.MethodPost,
 		"/api/v1/agents/"+agentID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -6565,15 +6760,6 @@ func (f *brokerLinkAuthzFixture) defaultBroker(t *testing.T, projectID string) s
 	p, err := f.store.GetProject(context.Background(), projectID)
 	require.NoError(t, err)
 	return p.DefaultRuntimeBrokerID
-}
-
-func (c *quotaReleaseCountingStore) GetLimitDefinitionByName(ctx context.Context, name string) (*store.LimitDefinition, error) {
-	if name == "max_agents_per_project" {
-		c.mu.Lock()
-		c.count++
-		c.mu.Unlock()
-	}
-	return c.Store.GetLimitDefinitionByName(ctx, name)
 }
 
 func (d *def135Dispatcher) DispatchAgentMessage(_ context.Context, agent *store.Agent, message string, interrupt bool, structuredMsg *messages.StructuredMessage) error {

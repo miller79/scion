@@ -32,6 +32,13 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+// defaultAgentPidsLimit caps the processes and threads one agent container
+// may hold (docker run --pids-limit). Without it a container inherits the
+// host's limit (about 200k), so a runaway agent can exhaust the host: one
+// spawning keyring daemons reached 44k threads (#210). Busy agents use a
+// few hundred.
+const defaultAgentPidsLimit = 4096
+
 type DockerRuntime struct {
 	Command string
 	Host    string
@@ -53,6 +60,14 @@ func NewDockerRuntime() *DockerRuntime {
 func (r *DockerRuntime) Name() string {
 	return "docker"
 }
+
+// HomeReadableByBroker implements BrokerReadableHomeRuntime: Docker bind-mounts
+// the broker-local agent home into the container.
+func (r *DockerRuntime) HomeReadableByBroker() bool {
+	return true
+}
+
+var _ BrokerReadableHomeRuntime = (*DockerRuntime)(nil)
 
 func (r *DockerRuntime) ExecUser() string {
 	return "scion"
@@ -100,6 +115,8 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 	if err != nil {
 		return "", err
 	}
+	newArgs = appendContainerGoRuntimeEnvArgs(newArgs, config.Resources, args)
+	newArgs = append(newArgs, "--pids-limit", strconv.Itoa(defaultAgentPidsLimit))
 
 	newArgs = appendSharedDirGroupArgs(newArgs, config, "docker", true)
 
@@ -302,6 +319,7 @@ func (r *DockerRuntime) List(ctx context.Context, labelFilter map[string]string)
 				agentName = d.Names
 			}
 			info := api.AgentInfo{
+				ID:              labels[api.LabelAgentID],
 				ContainerID:     d.ID,
 				RunID:           labels[api.LabelRunID],
 				Name:            agentName,

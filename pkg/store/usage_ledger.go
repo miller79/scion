@@ -86,12 +86,19 @@ func ResolveRunAttributionHarness(ac *AgentAppliedConfig, ec *AgentEffectiveConf
 	return ""
 }
 
-// Usage ledger scope kinds for usage_scope_counters_daily.
+// Usage ledger scope kinds for usage_scope_counters_daily and usage_budget_state.
 const (
 	UsageScopeKindProject     = "project"
 	UsageScopeKindUser        = "user"
 	UsageScopeKindUserProject = "user_project"
+	UsageScopeKindGroup       = "group"
 	UsageScopeKindGlobal      = "global"
+)
+
+// Usage group rollup origins for usage_group_rollups_daily (§4.2 item 5, §4.3).
+const (
+	UsageGroupRollupOriginIngest = "ingest"
+	UsageGroupRollupOriginSeed   = "seed"
 )
 
 // UsageRollupHourlyCoverageSection is the system hub_settings section that
@@ -305,6 +312,8 @@ type MeterHealth struct {
 	SupportedSignals     []string   `json:"supportedSignals,omitempty"`
 	AnomalousCount       int64      `json:"anomalousCount"`
 	SchemaDriftDetected  bool       `json:"schemaDriftDetected"`
+	RelocatedUndelivered int64      `json:"relocatedUndelivered"`
+	RelocatedHubCount    int64      `json:"relocatedHubCount"`
 	FinalState           string     `json:"finalState"`
 	UpdatedAt            time.Time  `json:"updatedAt"`
 }
@@ -338,6 +347,13 @@ func (m *MeterHealth) RejectedRangesCoalesced() bool {
 	return span > m.RejectedCount
 }
 
+// TrajectoryCaptureStateFunc reports whether Track 2 trajectory capture is
+// currently enabled and whether projects are allowed to opt out below "full".
+// Called inside run_attribution creation transactions (must read in-memory Hub
+// state only — never issue DB queries — to avoid nested pool deadlocks on
+// single-writer SQLite).
+type TrajectoryCaptureStateFunc func() (enabled bool, allowProjectOptOut bool)
+
 // RunAttributionConfig configures atomic run_attribution writes on the store
 // (installed by the Hub when tokenomics.usage_ledger is enabled, cleared when
 // disabled).
@@ -360,6 +376,8 @@ type UsageMeterHealthUpdate struct {
 	LastSourceActivityAt *time.Time
 	SupportedSignals     []string
 	SchemaDriftDetected  bool
+	RelocatedUndelivered int64
+	RelocatedHubCount    int64
 	FinalState           string
 }
 
@@ -523,7 +541,6 @@ type UsageCoverageFilter struct {
 // (deriveMeasurementStatus) without per-agent queries.
 type UsageCoverageBucket struct {
 	HarnessConfig       string
-	Harness             string
 	CapabilityProjectID string
 	IsRunning           bool
 	HasMeterHealth      bool
@@ -602,6 +619,12 @@ type UsageLedgerStore interface {
 	// ErrRunAttributionDigestConflict if any requested column already holds a
 	// different non-empty value, or ErrNotFound if runID does not exist.
 	FillRunAttributionDigests(ctx context.Context, runID string, upd RunAttributionDigestUpdate) error
+
+	// SetRunAttributionHarnessBuildIfUnset writes harness_build on run_attribution
+	// first-writer-wins via a conditional update (WHERE run_id = ? AND
+	// (harness_build IS NULL OR harness_build = '')). It is a no-op if
+	// harness_build is already populated, or if runID or harnessBuild is empty.
+	SetRunAttributionHarnessBuildIfUnset(ctx context.Context, runID, harnessBuild string) error
 
 	// ResolveBillingUserID resolves the immutable billing_user_id for an agent
 	// per Tokenomics design §3.2:
@@ -704,6 +727,7 @@ type UsageLedgerStore interface {
 	CountStaleMetersByProject(ctx context.Context, staleBefore time.Time) (map[string]int64, error)
 
 	UsageRetentionStore
+	UsageBudgetStore
 }
 
 // UsageExportCursor is the analytics export watermark for usage_events (P8).
@@ -777,4 +801,13 @@ type UsageRetentionStore interface {
 	// live (non-deleted) agent, and with no remaining usage_events or
 	// meter_health rows referencing the run (D8a rule).
 	SweepRunAttributionBatch(ctx context.Context, cutoff time.Time, batchSize int) (int64, error)
+
+	// SweepUsageBudgetStateBatch deletes up to batchSize closed
+	// usage_budget_state rows with window_end_utc < cutoff (never touching
+	// active windows).
+	SweepUsageBudgetStateBatch(ctx context.Context, cutoff time.Time, batchSize int) (int64, error)
+
+	// SweepUsageGroupRollupsDailyBatch deletes up to batchSize
+	// usage_group_rollups_daily rows with day_utc < cutoff.
+	SweepUsageGroupRollupsDailyBatch(ctx context.Context, cutoff time.Time, batchSize int) (int64, error)
 }

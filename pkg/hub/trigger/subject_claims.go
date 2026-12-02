@@ -49,10 +49,24 @@ type SubjectClaims interface {
 	Live(ctx context.Context, triggerID string, actionIndex int, subject string) (*Claim, error)
 }
 
+// ReadOnlySubjectClaims is an optional capability implemented by SubjectClaims
+// implementations to inspect live bound claims without lazily releasing
+// terminal or deleted claims. Evaluate(EvalDryRun) uses PeekLive so dry-run
+// simulation never writes to trigger_subject_claims.
+type ReadOnlySubjectClaims interface {
+	PeekLive(ctx context.Context, triggerID string, actionIndex int, subject string) (*Claim, error)
+}
+
 // AgentLookup is the narrow read-only interface SubjectClaims uses to check
 // whether a bound claim's agent still exists and is non-terminal.
 type AgentLookup interface {
 	GetAgent(ctx context.Context, id string) (*store.Agent, error)
+}
+
+// SubjectClaimsMetrics observes trigger subject claim state transitions with
+// bounded closed-set state labels ("active", "released").
+type SubjectClaimsMetrics interface {
+	RecordSubjectClaim(state string, delta int64)
 }
 
 // StoreSubjectClaims implements SubjectClaims over store.TriggerStore and AgentLookup.
@@ -60,9 +74,13 @@ type StoreSubjectClaims struct {
 	triggers store.TriggerStore
 	agents   AgentLookup
 	now      func() time.Time
+	metrics  SubjectClaimsMetrics
 }
 
-var _ SubjectClaims = (*StoreSubjectClaims)(nil)
+var (
+	_ SubjectClaims         = (*StoreSubjectClaims)(nil)
+	_ ReadOnlySubjectClaims = (*StoreSubjectClaims)(nil)
+)
 
 // NewSubjectClaims constructs a StoreSubjectClaims backed by triggers and agents.
 // If now is nil, time.Now is used.
@@ -77,6 +95,14 @@ func NewSubjectClaims(triggers store.TriggerStore, agents AgentLookup, now func(
 	}
 }
 
+// WithMetrics attaches an optional SubjectClaimsMetrics observer and returns s.
+func (s *StoreSubjectClaims) WithMetrics(m SubjectClaimsMetrics) *StoreSubjectClaims {
+	if s != nil {
+		s.metrics = m
+	}
+	return s
+}
+
 // Claim atomically acquires (triggerID, actionIndex, subject) or returns the existing active claim.
 func (s *StoreSubjectClaims) Claim(ctx context.Context, triggerID string, actionIndex int, subject, eventID, fireID string) (Claim, *Claim, error) {
 	if s == nil || s.triggers == nil {
@@ -88,6 +114,9 @@ func (s *StoreSubjectClaims) Claim(ctx context.Context, triggerID string, action
 		return Claim{}, nil, err
 	}
 	if claimed != nil {
+		if s.metrics != nil {
+			s.metrics.RecordSubjectClaim("active", 1)
+		}
 		return *claimed, nil, nil
 	}
 	return Claim{}, existing, nil
@@ -116,7 +145,11 @@ func (s *StoreSubjectClaims) Release(ctx context.Context, c Claim) error {
 	if s == nil || s.triggers == nil {
 		return fmt.Errorf("%w: subject claims store is nil", store.ErrInvalidInput)
 	}
-	_, err := s.triggers.ReleaseTriggerSubjectClaim(ctx, c.ID, c.FireID, s.now().UTC())
+	released, err := s.triggers.ReleaseTriggerSubjectClaim(ctx, c.ID, c.FireID, s.now().UTC())
+	if err == nil && released && s.metrics != nil {
+		s.metrics.RecordSubjectClaim("active", -1)
+		s.metrics.RecordSubjectClaim("released", 1)
+	}
 	return err
 }
 
@@ -144,17 +177,59 @@ func (s *StoreSubjectClaims) Live(ctx context.Context, triggerID string, actionI
 	ag, err := s.agents.GetAgent(ctx, claim.AgentID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			if _, rErr := s.triggers.ReleaseTriggerSubjectClaimsForAgent(ctx, claim.AgentID, s.now().UTC()); rErr != nil {
+			n, rErr := s.triggers.ReleaseTriggerSubjectClaimsForAgent(ctx, claim.AgentID, s.now().UTC())
+			if rErr != nil {
 				return nil, rErr
+			}
+			if n > 0 && s.metrics != nil {
+				s.metrics.RecordSubjectClaim("active", -int64(n))
+				s.metrics.RecordSubjectClaim("released", int64(n))
 			}
 			return nil, nil
 		}
 		return nil, err
 	}
 	if ag == nil || !ag.DeletedAt.IsZero() || isTerminalClaimAgentPhase(ag.Phase) {
-		if _, rErr := s.triggers.ReleaseTriggerSubjectClaimsForAgent(ctx, claim.AgentID, s.now().UTC()); rErr != nil {
+		n, rErr := s.triggers.ReleaseTriggerSubjectClaimsForAgent(ctx, claim.AgentID, s.now().UTC())
+		if rErr != nil {
 			return nil, rErr
 		}
+		if n > 0 && s.metrics != nil {
+			s.metrics.RecordSubjectClaim("active", -int64(n))
+			s.metrics.RecordSubjectClaim("released", int64(n))
+		}
+		return nil, nil
+	}
+	claim.Agent = ag
+	return claim, nil
+}
+
+// PeekLive returns the active bound claim for (triggerID, actionIndex, subject)
+// whose bound agent exists, is not soft-deleted, and is not in a terminal phase,
+// without performing any lazy-release writes. Used by dry-run evaluation.
+func (s *StoreSubjectClaims) PeekLive(ctx context.Context, triggerID string, actionIndex int, subject string) (*Claim, error) {
+	if s == nil || s.triggers == nil || s.agents == nil {
+		return nil, fmt.Errorf("%w: subject claims store is nil", store.ErrInvalidInput)
+	}
+	claim, err := s.triggers.GetActiveTriggerSubjectClaim(ctx, triggerID, actionIndex, subject)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if claim.AgentID == "" {
+		return nil, nil
+	}
+
+	ag, err := s.agents.GetAgent(ctx, claim.AgentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if ag == nil || !ag.DeletedAt.IsZero() || isTerminalClaimAgentPhase(ag.Phase) {
 		return nil, nil
 	}
 	claim.Agent = ag

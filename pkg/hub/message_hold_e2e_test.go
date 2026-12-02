@@ -460,10 +460,10 @@ func newHoldE2EFixture(t *testing.T) *holdE2EFixture {
 	pf := newPTYConduitFixtureServer(t, func(srv *Server) {
 		srvPtr.Store(srv)
 		fs, _ = installStoreFault(t, srv, func(inner store.Store, _ *storeFaultSwitch) *conduitFaultStore {
-			return &conduitFaultStore{Store: inner}
+			return newConduitFaultStore(inner)
 		})
 		if srv.authzService != nil {
-			srv.authzService.store = fs
+			srv.authzService.store = fs.asStore()
 		}
 	}, func(o *ConduitRelayOptions) {
 		o.InternalEndpoint = internalA.URL
@@ -895,7 +895,8 @@ func TestHoldA2_3_ActiveHoldQueuesAllWritersAndDemotesInterrupt(t *testing.T) {
 	ownerUser, err := f.store.GetUser(ctx, f.launched.OwnerID)
 	require.NoError(t, err)
 	inboundBody, _ := json.Marshal(inboundMessageRequest{
-		Topic: "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
+		Surface: "slack",
+		Topic:   "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Sender:    "user:" + ownerUser.Email,
@@ -907,7 +908,7 @@ func TestHoldA2_3_ActiveHoldQueuesAllWritersAndDemotesInterrupt(t *testing.T) {
 		},
 	})
 	inReq := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(inboundBody))
-	inReq = inReq.WithContext(contextWithBrokerIdentity(ctx, NewBrokerIdentity(f.broker)))
+	inReq = inReq.WithContext(contextWithBrokerIdentity(ctx, testPluginBrokerIdentity(t, f.srv, "slack")))
 	inRR := httptest.NewRecorder()
 	f.srv.handleBrokerInbound(inRR, inReq)
 	require.Equal(t, http.StatusOK, inRR.Code, inRR.Body.String())
@@ -1862,7 +1863,11 @@ func postHoldBrokerJSON(t *testing.T, srv *Server, path string, payload any) *ht
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Scion-Plugin-Name", "test-plugin")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	var surf struct {
+		Surface string `json:"surface"`
+	}
+	_ = json.Unmarshal(raw, &surf)
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, srv, surf.Surface)))
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
 	return rec
@@ -1925,11 +1930,12 @@ func TestHoldA2_Round1_REQ1_SchedulerChannelRejectedAndSpoofBlocked(t *testing.T
 
 		// 5. Broker legacy inbound.
 		recLegacy := postHoldBrokerJSON(t, f.srv, "/api/v1/broker/inbound", inboundMessageRequest{
-			Topic: "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
+			Surface: "scheduler",
+			Topic:   "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
 			Message: &messages.StructuredMessage{
 				Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
-				Channel: "scheduler", ThreadID: evtID,
-				Sender: "user:" + owner.Email, Recipient: "agent:" + f.launched.Slug,
+				Channel: "scheduler",
+				Sender:  "user:" + owner.Email, Recipient: "agent:" + f.launched.Slug,
 				Msg: "spoof-broker-inbound", Type: messages.TypeInstruction,
 			},
 		})
@@ -1937,9 +1943,10 @@ func TestHoldA2_Round1_REQ1_SchedulerChannelRejectedAndSpoofBlocked(t *testing.T
 
 		// 6. Broker routed inbound.
 		recRouted := postHoldBrokerJSON(t, f.srv, "/api/v1/broker/inbound/routed", routedInboundRequest{
+			Surface:   "scheduler",
 			ProjectID: f.launched.ProjectID, DefaultAgent: f.launched.Slug,
 			Message: &messages.StructuredMessage{
-				Version: messages.Version, Channel: "scheduler", ThreadID: evtID,
+				Version: messages.Version, Channel: "scheduler",
 				Sender: "user:" + owner.Email, Msg: "spoof-broker-routed", Type: messages.TypeInstruction,
 			},
 		})
@@ -2111,16 +2118,71 @@ func runHoldA2CrossReplicaOrdering150(t *testing.T, sameProcessSecondPass bool) 
 	assert.Equal(t, expected, got, "1..151 must arrive strictly in creation order across replicas")
 }
 
+type admissionHoldProbe struct {
+	agentID string
+	once    sync.Once
+	checked chan struct{}
+}
+
+func newAdmissionHoldProbe(agentID string) *admissionHoldProbe {
+	return &admissionHoldProbe{agentID: agentID, checked: make(chan struct{})}
+}
+
+func (p *admissionHoldProbe) note(agentID string) {
+	if p != nil && agentID == p.agentID && p.checked != nil {
+		p.once.Do(func() { close(p.checked) })
+	}
+}
+
+// connectDeliverSessionAndWaitIdle connects a Conduit session advertising
+// deliver-message when no rows are held and waits until Relay.Serve's
+// post-admission revalidation and the initial no-op held-message re-drive pass
+// triggered by OnAgentSessionAdmitted have completed.
+//
+// connectDeliverSession returns as soon as the client receives Welcome, which
+// races Relay.Serve's subsequent revalidate + OnAgentSessionAdmitted ->
+// scheduleHeldMessageRedrive goroutine. Tests that seed held rows or arm store
+// faults after connecting must wait for that initial pass to settle so it
+// cannot claim newly seeded rows or hold the per-agent re-drive lease
+// concurrently with an explicit redriveAgentHeldMessagesOnce call.
+func (f *holdE2EFixture) connectDeliverSessionAndWaitIdle(t *testing.T, hubURL string, probe *admissionHoldProbe) *connectableControlAgent {
+	t.Helper()
+	ca := f.connectDeliverSession(t, hubURL, true, nil)
+	select {
+	case <-probe.checked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for admission held-message re-drive check")
+	}
+	rt := f.srv.holdRuntime()
+	if !assert.Eventually(t, func() bool {
+		rt.mu.Lock()
+		inFlight := rt.inFlight[f.launched.ID]
+		rt.mu.Unlock()
+		return !inFlight
+	}, 5*time.Second, time.Millisecond) {
+		t.Fatal("timed out waiting for admission held-message re-drive worker to settle")
+	}
+	return ca
+}
+
 type stopOnGetUserHoldStore struct {
 	store.Store
+	fault   *storeFaultSwitch
+	probe   *admissionHoldProbe
 	inner   store.Store
 	agentID string
 	userID  string
 	once    sync.Once
 }
 
+func (s *stopOnGetUserHoldStore) HasAgentDeliveryHold(ctx context.Context, agentID string) (bool, error) {
+	hasHold, err := s.Store.HasAgentDeliveryHold(ctx, agentID)
+	s.probe.note(agentID)
+	return hasHold, err
+}
+
 func (s *stopOnGetUserHoldStore) GetUser(ctx context.Context, id string) (*store.User, error) {
-	if id == s.userID {
+	if s.fault.Active() && id == s.userID {
 		var fired bool
 		s.once.Do(func() {
 			fired = true
@@ -2139,13 +2201,21 @@ func (s *stopOnGetUserHoldStore) GetUser(ctx context.Context, id string) (*store
 
 type cancelAfterClaimHoldStore struct {
 	store.Store
+	fault  *storeFaultSwitch
+	probe  *admissionHoldProbe
 	cancel context.CancelFunc
 	once   sync.Once
 }
 
-func (s *cancelAfterClaimHoldStore) ClaimHeldMessages(ctx context.Context, agentID string, limit int) ([]store.Message, error) {
-	claimed, err := s.Store.ClaimHeldMessages(ctx, agentID, limit)
-	if err == nil && len(claimed) > 0 {
+func (s *cancelAfterClaimHoldStore) HasAgentDeliveryHold(ctx context.Context, agentID string) (bool, error) {
+	hasHold, err := s.Store.HasAgentDeliveryHold(ctx, agentID)
+	s.probe.note(agentID)
+	return hasHold, err
+}
+
+func (s *cancelAfterClaimHoldStore) ClaimHeldMessages(ctx context.Context, agentID string, limit int, holdKinds ...string) ([]store.Message, error) {
+	claimed, err := s.Store.ClaimHeldMessages(ctx, agentID, limit, holdKinds...)
+	if s.fault.Active() && err == nil && len(claimed) > 0 {
 		s.once.Do(func() {
 			if s.cancel != nil {
 				s.cancel()
@@ -2158,16 +2228,25 @@ func (s *cancelAfterClaimHoldStore) ClaimHeldMessages(ctx context.Context, agent
 func TestHoldA2_Round1_REQ3_OPT6_RefusedReholdAndTimeoutNeverOrphan(t *testing.T) {
 	t.Run("refused_rehold_on_stopped_agent_fails_all_claimed_rows_with_notices", func(t *testing.T) {
 		f := newHoldE2EFixture(t)
-		// Connect session first when no rows are held so conduit admission's
-		// delegation-standing GetUser check succeeds before arming the fault.
-		f.connectDeliverSession(t, f.public.URL, true, nil)
+		wrapper, fault := installStoreFault(t, f.srv, func(inner store.Store, sw *storeFaultSwitch) *stopOnGetUserHoldStore {
+			return &stopOnGetUserHoldStore{
+				Store:   inner,
+				fault:   sw,
+				probe:   newAdmissionHoldProbe(f.launched.ID),
+				inner:   f.store,
+				agentID: f.launched.ID,
+				userID:  f.launched.OwnerID,
+			}
+		})
+		// Connect session first when no rows are held and wait for admission's
+		// revalidation (GetUser) and initial no-op re-drive pass to finish
+		// before seeding held rows and arming the fault.
+		f.connectDeliverSessionAndWaitIdle(t, f.public.URL, wrapper.probe)
 
 		m1 := f.seedHeldMessage(t, "user:"+f.launched.OwnerID, f.launched.OwnerID, "orphan-1-user", time.Now().Add(10*time.Minute))
 		m2 := f.seedHeldMessage(t, "agent:"+f.agent.Slug, f.agent.ID, "orphan-2-agent", time.Now().Add(10*time.Minute))
 
-		installStoreFault(t, f.srv, func(inner store.Store, _ *storeFaultSwitch) *stopOnGetUserHoldStore {
-			return &stopOnGetUserHoldStore{Store: inner, inner: f.store, agentID: f.launched.ID, userID: f.launched.OwnerID}
-		})
+		fault.Arm()
 		f.srv.redriveAgentHeldMessagesOnce(context.Background(), f.launched.ID)
 
 		got1 := f.waitMessageState(t, m1.ID, store.MessageDispatchFailed)
@@ -2185,18 +2264,26 @@ func TestHoldA2_Round1_REQ3_OPT6_RefusedReholdAndTimeoutNeverOrphan(t *testing.T
 		f := newHoldE2EFixture(t)
 		ctx := context.Background()
 
-		// Connect session first when no rows are held, then seed held rows so we
+		passCtx, passCancel := context.WithCancel(ctx)
+		defer passCancel()
+		wrapper, fault := installStoreFault(t, f.srv, func(inner store.Store, sw *storeFaultSwitch) *cancelAfterClaimHoldStore {
+			return &cancelAfterClaimHoldStore{
+				Store:  inner,
+				fault:  sw,
+				probe:  newAdmissionHoldProbe(f.launched.ID),
+				cancel: passCancel,
+			}
+		})
+
+		// Connect session first when no rows are held and wait for admission's
+		// initial no-op re-drive pass to finish before seeding held rows, so we
 		// drive one explicit pass whose context cancels right after ClaimHeldMessages.
-		ca := f.connectDeliverSession(t, f.public.URL, true, nil)
+		ca := f.connectDeliverSessionAndWaitIdle(t, f.public.URL, wrapper.probe)
 		m1 := f.seedHeldMessage(t, "agent:"+f.agent.Slug, f.agent.ID, "timeout-rehold-1", time.Now().Add(10*time.Minute))
 		m2 := f.seedHeldMessage(t, "agent:"+f.agent.Slug, f.agent.ID, "timeout-rehold-2", time.Now().Add(10*time.Minute))
 
-		passCtx, passCancel := context.WithCancel(ctx)
-		wrapper, _ := installStoreFault(t, f.srv, func(inner store.Store, _ *storeFaultSwitch) *cancelAfterClaimHoldStore {
-			return &cancelAfterClaimHoldStore{Store: inner, cancel: passCancel}
-		})
+		fault.Arm()
 		f.srv.redriveAgentHeldMessagesOnce(passCtx, f.launched.ID)
-		wrapper.cancel = nil
 
 		for _, id := range []string{m1.ID, m2.ID} {
 			got, err := f.store.GetMessage(ctx, id)
@@ -2271,7 +2358,8 @@ func TestHoldA2_Round1_REQ4_FlagOffMatchesPhaseAForSchedulerAndBrokerInbound(t *
 		f.srv.SetDispatcher(recDisp)
 
 		recLegacy := postHoldBrokerJSON(t, f.srv, "/api/v1/broker/inbound", inboundMessageRequest{
-			Topic: "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
+			Surface: "telegram",
+			Topic:   "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
 			Message: &messages.StructuredMessage{
 				Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel: "telegram", Sender: "user:" + owner.Email, Recipient: "agent:" + f.launched.Slug,
@@ -2281,6 +2369,7 @@ func TestHoldA2_Round1_REQ4_FlagOffMatchesPhaseAForSchedulerAndBrokerInbound(t *
 		assert.Equal(t, http.StatusBadGateway, recLegacy.Code)
 
 		recRouted := postHoldBrokerJSON(t, f.srv, "/api/v1/broker/inbound/routed", routedInboundRequest{
+			Surface:   "telegram",
 			ProjectID: f.launched.ProjectID, DefaultAgent: f.launched.Slug,
 			Message: &messages.StructuredMessage{
 				Version: messages.Version, Channel: "telegram", Sender: "user:" + owner.Email,
@@ -2303,7 +2392,8 @@ func TestHoldA2_Round1_REQ4_FlagOffMatchesPhaseAForSchedulerAndBrokerInbound(t *
 		recDisp.mu.Unlock()
 
 		okLegacy := postHoldBrokerJSON(t, f.srv, "/api/v1/broker/inbound", inboundMessageRequest{
-			Topic: "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
+			Surface: "telegram",
+			Topic:   "scion.project." + f.launched.ProjectID + ".agent." + f.launched.Slug + ".messages",
 			Message: &messages.StructuredMessage{
 				Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Channel: "telegram", Sender: "user:" + owner.Email, Recipient: "agent:" + f.launched.Slug,
@@ -2313,6 +2403,7 @@ func TestHoldA2_Round1_REQ4_FlagOffMatchesPhaseAForSchedulerAndBrokerInbound(t *
 		require.Equal(t, http.StatusOK, okLegacy.Code, okLegacy.Body.String())
 
 		okRouted := postHoldBrokerJSON(t, f.srv, "/api/v1/broker/inbound/routed", routedInboundRequest{
+			Surface:   "telegram",
 			ProjectID: f.launched.ProjectID, DefaultAgent: f.launched.Slug,
 			Message: &messages.StructuredMessage{
 				Version: messages.Version, Channel: "telegram", Sender: "user:" + owner.Email,
@@ -2509,10 +2600,54 @@ func TestHoldA2_Round1_OPT1_DecisionResponsePreservesAgentLineAndMetadata(t *tes
 	require.NoError(t, json.Unmarshal(setBytes, &setAnsOut))
 	f.waitMessageState(t, setAnsOut.ResponseMessageID, store.MessageDispatchAwaitingSession)
 
-	// Connect Conduit session and verify both re-driven decision-response envelopes.
+	// 3. Single decision interpreted as "no" (choice 2), then confirmed WITH a
+	//    comment while f.launched is held in awaiting_session (ptone/scion#9834).
+	confirmOut := sendDecisionPromptFromLaunched(`[{"id":"D11","question":"Keep staging warm?","choices":["yes","no"]}]`)
+	require.Len(t, confirmOut.Decisions, 1)
+	confirmRowID := confirmOut.Decisions[0].RowID
+	confirmInterpResp := &store.Message{
+		ID: uuid.NewString(), ProjectID: f.launched.ProjectID, AgentID: f.launched.ID,
+		Sender: "agent:" + f.launched.Slug, SenderID: f.launched.ID,
+		Recipient: "user:" + owner.Email, RecipientID: owner.ID,
+		Msg: "recorded interpreted no for D11", Type: messages.TypeDecisionResponse,
+		DispatchState: store.MessageDispatchDelivered, CreatedAt: time.Now().UTC(),
+	}
+	_, _, err = f.store.RecordAnswer(ctx, &store.RecordAnswerInput{
+		DecisionRowID:        confirmRowID,
+		ChoiceID:             "2",
+		AnsweredByUserID:     owner.ID,
+		AnsweredByName:       owner.DisplayName,
+		AnsweredByEmail:      owner.Email,
+		Provenance:           store.DecisionProvenanceAgentInterpreted,
+		InterpretedByAgentID: f.launched.ID,
+		SourceMessageID:      srcMsg.ID,
+		Surface:              store.DecisionSurfaceNative,
+		ResponseMessage:      confirmInterpResp,
+	})
+	require.NoError(t, err)
+
+	confirmBody, _ := json.Marshal(map[string]any{
+		"choice_id": "2",
+		"comment":   "Page me when staging is green.",
+	})
+	confirmReq, err := http.NewRequest(http.MethodPost, f.public.URL+"/api/v1/decisions/"+confirmRowID+"/answer", bytes.NewReader(confirmBody))
+	require.NoError(t, err)
+	confirmReq.Header.Set("Authorization", "Bearer "+f.userToken)
+	confirmReq.Header.Set("Content-Type", "application/json")
+	confirmResp, err := http.DefaultClient.Do(confirmReq)
+	require.NoError(t, err)
+	confirmBytes, _ := io.ReadAll(confirmResp.Body)
+	_ = confirmResp.Body.Close()
+	require.Equal(t, http.StatusOK, confirmResp.StatusCode, string(confirmBytes))
+	var confirmAnsOut DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(confirmBytes, &confirmAnsOut))
+	f.waitMessageState(t, confirmAnsOut.ResponseMessageID, store.MessageDispatchAwaitingSession)
+
+	// Connect Conduit session and verify all three re-driven decision-response envelopes.
 	ca := f.connectDeliverSession(t, f.public.URL, true, nil)
 	f.waitMessageState(t, singleAnsOut.ResponseMessageID, store.MessageDispatchDelivered)
 	f.waitMessageState(t, setAnsOut.ResponseMessageID, store.MessageDispatchDelivered)
+	f.waitMessageState(t, confirmAnsOut.ResponseMessageID, store.MessageDispatchDelivered)
 
 	// Note: realBrokerDispatcher coalesces rapid re-driven messages in MessageBuffer,
 	// so extract all ---BEGIN SCION MESSAGE--- envelopes across pasted chunks.
@@ -2520,7 +2655,7 @@ func TestHoldA2_Round1_OPT1_DecisionResponsePreservesAgentLineAndMetadata(t *tes
 	for _, chunk := range ca.tmux.pastedTexts() {
 		pastedEnvs = append(pastedEnvs, decodeAllHoldTestEnvelopes(t, chunk)...)
 	}
-	require.Len(t, pastedEnvs, 2)
+	require.Len(t, pastedEnvs, 3)
 
 	assert.Equal(t, singleAnsOut.ResponseMessageID, pastedEnvs[0]["message_id"])
 	singleMsgText, _ := pastedEnvs[0]["msg"].(string)
@@ -2531,6 +2666,7 @@ func TestHoldA2_Round1_OPT1_DecisionResponsePreservesAgentLineAndMetadata(t *tes
 	assert.Equal(t, "1", singleMeta[messages.MetadataDecisionVersion])
 	assert.Equal(t, "1", singleMeta[messages.MetadataChoiceID])
 	assert.Equal(t, store.DecisionProvenanceDirect, singleMeta[messages.MetadataDecisionProvenance])
+	assert.NotContains(t, singleMeta, messages.MetadataDecisionComment)
 
 	assert.Equal(t, setAnsOut.ResponseMessageID, pastedEnvs[1]["message_id"])
 	setMsgText, _ := pastedEnvs[1]["msg"].(string)
@@ -2543,6 +2679,19 @@ func TestHoldA2_Round1_OPT1_DecisionResponsePreservesAgentLineAndMetadata(t *tes
 	assert.Equal(t, setAnsOut.BatchID, setMeta[messages.MetadataDecisionBatch])
 	assert.Equal(t, "D234@1=1,1@1=a,ship-now@1=1", setMeta[messages.MetadataDecisionAnswers])
 	assert.Empty(t, setMeta[messages.MetadataDecisionKey])
+
+	assert.Equal(t, confirmAnsOut.ResponseMessageID, pastedEnvs[2]["message_id"])
+	confirmMsgText, _ := pastedEnvs[2]["msg"].(string)
+	assert.Equal(t,
+		`[decision-response] D11 v1 ("Keep staging warm?") answer=no (choice 2, confirmed) by `+owner.Email+"\n"+`comment="Page me when staging is green."`,
+		confirmMsgText)
+	confirmMeta, _ := pastedEnvs[2]["metadata"].(map[string]any)
+	require.NotNil(t, confirmMeta)
+	assert.Equal(t, "D11", confirmMeta[messages.MetadataDecisionKey])
+	assert.Equal(t, "1", confirmMeta[messages.MetadataDecisionVersion])
+	assert.Equal(t, "2", confirmMeta[messages.MetadataChoiceID])
+	assert.Equal(t, store.DecisionProvenanceDirect, confirmMeta[messages.MetadataDecisionProvenance])
+	assert.Equal(t, "Page me when staging is green.", confirmMeta[messages.MetadataDecisionComment])
 }
 
 // TestHoldDecisionDismissResponseRedriveRebuildsAgentLineAndMetadata pins the
@@ -2732,9 +2881,9 @@ type rv3CountingHoldStore struct {
 	failAgentExpiry atomic.Bool
 }
 
-func (s *rv3CountingHoldStore) ClaimHeldMessages(ctx context.Context, agentID string, limit int) ([]store.Message, error) {
+func (s *rv3CountingHoldStore) ClaimHeldMessages(ctx context.Context, agentID string, limit int, holdKinds ...string) ([]store.Message, error) {
 	s.claims.Add(1)
-	return s.Store.ClaimHeldMessages(ctx, agentID, limit)
+	return s.Store.ClaimHeldMessages(ctx, agentID, limit, holdKinds...)
 }
 
 func (s *rv3CountingHoldStore) AcquireAgentRedriveLease(ctx context.Context, agentID, ownerID string, ttl time.Duration) (bool, error) {
@@ -2881,7 +3030,7 @@ type failPrepareHoldStore struct {
 	store.Store
 }
 
-func (s *failPrepareHoldStore) PrepareOrHoldMessage(_ context.Context, _, _ string, _ int) (store.PrepareOrHoldResult, error) {
+func (s *failPrepareHoldStore) PrepareOrHoldMessage(_ context.Context, _, _ string, _ int, _ store.HoldQueueMode) (store.PrepareOrHoldResult, error) {
 	return store.PrepareOrHoldResult{}, errors.New("raw sqlite internal constraint detail xyz")
 }
 
@@ -3652,5 +3801,198 @@ func TestHoldA2_SessionClosedAfterRequestTakenStaysPartialNeverHeld(t *testing.T
 		require.Len(t, pasted, 1)
 		assert.Contains(t, pasted[0], "control-after-reconnect")
 		assert.NotContains(t, pasted[0], "drop-after-taken-redrive")
+	})
+}
+
+// TestMessageHold_E2E_UnsupportedSessionCrossKindIsolation verifies that
+// Conduit session capability handling never crosses hold kinds:
+//   - A kind=ready hold survives an unsupported Conduit session (no
+//     deliver-message route) while the agent is still initializing across
+//     admission, sweeper, and redrive paths.
+//   - A kind=session hold still fails fast with
+//     holdFailReasonCannotReceiveConduit on sweeper and redrive paths even when
+//     the agent already AcceptsInput() (idle/working).
+func TestMessageHold_E2E_UnsupportedSessionCrossKindIsolation(t *testing.T) {
+	t.Run("ready_row_survives_unsupported_session_while_initializing", func(t *testing.T) {
+		f := newHoldE2EFixture(t)
+		ctx := context.Background()
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityInitializing),
+		}))
+
+		// Seed a pending message and hold it with hold_kind=ready.
+		mReady := &store.Message{
+			ID:            uuid.NewString(),
+			ProjectID:     f.launched.ProjectID,
+			Sender:        "agent:" + f.agent.Slug,
+			SenderID:      f.agent.ID,
+			Recipient:     "agent:" + f.launched.Slug,
+			RecipientID:   f.launched.ID,
+			AgentID:       f.launched.ID,
+			Msg:           "ready-hold-must-survive-unsupported-session",
+			Type:          messages.TypeInstruction,
+			DispatchState: store.MessageDispatchPending,
+			CreatedAt:     time.Now().UTC(),
+		}
+		require.NoError(t, f.store.CreateMessage(ctx, mReady))
+		held, err := f.store.HoldMessageAwaitingSession(ctx, store.HoldMessageParams{
+			MessageID: mReady.ID,
+			AgentID:   f.launched.ID,
+			HoldTTL:   5 * time.Minute,
+			MaxHeld:   100,
+			HoldKind:  store.MessageHoldKindReady,
+		})
+		require.NoError(t, err)
+		require.True(t, held)
+
+		// Connect a Conduit session without deliver-message (triggers admission callback).
+		f.connectDeliverSession(t, f.public.URL, false, nil)
+		// Also explicitly exercise sweeper and redrive while still initializing.
+		f.srv.sweepHeldMessages(ctx)
+		f.srv.redriveAgentHeldMessagesOnce(ctx, f.launched.ID)
+
+		got, err := f.store.GetMessage(ctx, mReady.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, got.DispatchState,
+			"kind=ready row must not be expired by an unsupported Conduit session while initializing")
+		assert.Equal(t, store.MessageHoldKindReady, got.HoldKind)
+		assert.Nil(t, got.DispatchFailureReason)
+	})
+
+	t.Run("session_row_fast_fails_when_agent_ready", func(t *testing.T) {
+		for _, mode := range []string{"sweeper", "redrive"} {
+			t.Run(mode, func(t *testing.T) {
+				f := newHoldE2EFixture(t)
+				ctx := context.Background()
+				require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+					Phase:    string(state.PhaseRunning),
+					Activity: string(state.ActivityIdle),
+				}))
+
+				// Connect an unsupported Conduit session first so admission runs before
+				// the session hold is seeded, isolating the sweeper/redrive path.
+				f.connectDeliverSession(t, f.public.URL, false, nil)
+
+				mSess := f.seedHeldMessage(t, "agent:"+f.agent.Slug, f.agent.ID, "session-must-fast-fail-"+mode, time.Now().Add(10*time.Minute))
+
+				switch mode {
+				case "sweeper":
+					f.srv.sweepHeldMessages(ctx)
+				case "redrive":
+					f.srv.redriveAgentHeldMessagesOnce(ctx, f.launched.ID)
+				}
+
+				got := f.waitMessageState(t, mSess.ID, store.MessageDispatchFailed)
+				require.NotNil(t, got.DispatchFailureReason)
+				assert.Equal(t, holdFailReasonCannotReceiveConduit, *got.DispatchFailureReason)
+			})
+		}
+	})
+}
+
+// TestMessageHold_E2E_RedriveKindSelectionIsolation verifies hub-level redrive
+// kind selection when an agent holds both a session row (hold_kind="") and a
+// ready row (hold_kind="ready"):
+//   - AcceptsInput with no Conduit session → one pass dispatches only the ready row;
+//     the session row stays awaiting_session.
+//   - Conduit session connected while still initializing → one pass dispatches only
+//     the session row; the ready row stays awaiting_session.
+func TestMessageHold_E2E_RedriveKindSelectionIsolation(t *testing.T) {
+	t.Run("accepts_input_without_conduit_session_dispatches_only_ready", func(t *testing.T) {
+		f := newHoldE2EFixture(t)
+		ctx := context.Background()
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityIdle),
+		}))
+
+		mSess := f.seedHeldMessage(t, "agent:"+f.agent.Slug, f.agent.ID, "session-stays-held", time.Now().Add(10*time.Minute))
+
+		mReady := &store.Message{
+			ID:            api.NewUUID(),
+			ProjectID:     f.launched.ProjectID,
+			Sender:        "agent:" + f.agent.Slug,
+			SenderID:      f.agent.ID,
+			Recipient:     "agent:" + f.launched.Slug,
+			RecipientID:   f.launched.ID,
+			AgentID:       f.launched.ID,
+			Msg:           "ready-dispatches-only",
+			Type:          messages.TypeInstruction,
+			DispatchState: store.MessageDispatchPending,
+			CreatedAt:     time.Now().UTC().Add(time.Millisecond),
+		}
+		require.NoError(t, f.store.CreateMessage(ctx, mReady))
+		heldReady, err := f.store.HoldMessageAwaitingSession(ctx, store.HoldMessageParams{
+			MessageID: mReady.ID,
+			AgentID:   f.launched.ID,
+			HoldTTL:   5 * time.Minute,
+			MaxHeld:   100,
+			HoldKind:  store.MessageHoldKindReady,
+		})
+		require.NoError(t, err)
+		require.True(t, heldReady)
+
+		// No Conduit session connected; agent accepts input → redrive claims only ready.
+		f.srv.redriveAgentHeldMessagesOnce(ctx, f.launched.ID)
+
+		gotReady, err := f.store.GetMessage(ctx, mReady.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDispatched, gotReady.DispatchState, "ready row must be dispatched when agent accepts input")
+
+		gotSess, err := f.store.GetMessage(ctx, mSess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, gotSess.DispatchState, "session row must stay held when no Conduit session is connected")
+	})
+
+	t.Run("conduit_session_connected_while_initializing_dispatches_only_session", func(t *testing.T) {
+		f := newHoldE2EFixture(t)
+		ctx := context.Background()
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityInitializing),
+		}))
+
+		// Connect a capable Conduit session first, then seed both rows so we isolate
+		// the single redriveAgentHeldMessagesOnce pass below.
+		f.connectDeliverSession(t, f.public.URL, true, nil)
+
+		mSess := f.seedHeldMessage(t, "agent:"+f.agent.Slug, f.agent.ID, "session-dispatches-only", time.Now().Add(10*time.Minute))
+
+		mReady := &store.Message{
+			ID:            api.NewUUID(),
+			ProjectID:     f.launched.ProjectID,
+			Sender:        "agent:" + f.agent.Slug,
+			SenderID:      f.agent.ID,
+			Recipient:     "agent:" + f.launched.Slug,
+			RecipientID:   f.launched.ID,
+			AgentID:       f.launched.ID,
+			Msg:           "ready-stays-held",
+			Type:          messages.TypeInstruction,
+			DispatchState: store.MessageDispatchPending,
+			CreatedAt:     time.Now().UTC().Add(time.Millisecond),
+		}
+		require.NoError(t, f.store.CreateMessage(ctx, mReady))
+		heldReady, err := f.store.HoldMessageAwaitingSession(ctx, store.HoldMessageParams{
+			MessageID: mReady.ID,
+			AgentID:   f.launched.ID,
+			HoldTTL:   5 * time.Minute,
+			MaxHeld:   100,
+			HoldKind:  store.MessageHoldKindReady,
+		})
+		require.NoError(t, err)
+		require.True(t, heldReady)
+
+		// Conduit session connected, agent still initializing → redrive claims only session.
+		f.srv.redriveAgentHeldMessagesOnce(ctx, f.launched.ID)
+
+		gotSess, err := f.store.GetMessage(ctx, mSess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDispatched, gotSess.DispatchState, "session row must be dispatched when Conduit session is connected")
+
+		gotReady, err := f.store.GetMessage(ctx, mReady.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, gotReady.DispatchState, "ready row must stay held while agent is still initializing")
+		assert.Equal(t, store.MessageHoldKindReady, gotReady.HoldKind)
 	})
 }

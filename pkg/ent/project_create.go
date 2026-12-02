@@ -14,6 +14,7 @@ import (
 	"entgo.io/ent/schema/field"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/google/uuid"
 )
 
@@ -217,6 +218,20 @@ func (_c *ProjectCreate) SetNillableGithubAppStatus(v *string) *ProjectCreate {
 	return _c
 }
 
+// SetGithubExtraRepos sets the "github_extra_repos" field.
+func (_c *ProjectCreate) SetGithubExtraRepos(v string) *ProjectCreate {
+	_c.mutation.SetGithubExtraRepos(v)
+	return _c
+}
+
+// SetNillableGithubExtraRepos sets the "github_extra_repos" field if the given value is not nil.
+func (_c *ProjectCreate) SetNillableGithubExtraRepos(v *string) *ProjectCreate {
+	if v != nil {
+		_c.SetGithubExtraRepos(*v)
+	}
+	return _c
+}
+
 // SetGitIdentity sets the "git_identity" field.
 func (_c *ProjectCreate) SetGitIdentity(v string) *ProjectCreate {
 	_c.mutation.SetGitIdentity(v)
@@ -259,6 +274,20 @@ func (_c *ProjectCreate) SetNillableCrossProjectInboundRevision(v *int64) *Proje
 	return _c
 }
 
+// SetSettingsRevision sets the "settings_revision" field.
+func (_c *ProjectCreate) SetSettingsRevision(v int64) *ProjectCreate {
+	_c.mutation.SetSettingsRevision(v)
+	return _c
+}
+
+// SetNillableSettingsRevision sets the "settings_revision" field if the given value is not nil.
+func (_c *ProjectCreate) SetNillableSettingsRevision(v *int64) *ProjectCreate {
+	if v != nil {
+		_c.SetSettingsRevision(*v)
+	}
+	return _c
+}
+
 // SetSystemOneAllowedInstances sets the "system_one_allowed_instances" field.
 func (_c *ProjectCreate) SetSystemOneAllowedInstances(v []string) *ProjectCreate {
 	_c.mutation.SetSystemOneAllowedInstances(v)
@@ -292,6 +321,25 @@ func (_c *ProjectCreate) AddAgents(v ...*Agent) *ProjectCreate {
 		ids[i] = v[i].ID
 	}
 	return _c.AddAgentIDs(ids...)
+}
+
+// SetGitSSHKeyID sets the "git_ssh_key" edge to the ProjectGitSSHKey entity by ID.
+func (_c *ProjectCreate) SetGitSSHKeyID(id uuid.UUID) *ProjectCreate {
+	_c.mutation.SetGitSSHKeyID(id)
+	return _c
+}
+
+// SetNillableGitSSHKeyID sets the "git_ssh_key" edge to the ProjectGitSSHKey entity by ID if the given value is not nil.
+func (_c *ProjectCreate) SetNillableGitSSHKeyID(id *uuid.UUID) *ProjectCreate {
+	if id != nil {
+		_c = _c.SetGitSSHKeyID(*id)
+	}
+	return _c
+}
+
+// SetGitSSHKey sets the "git_ssh_key" edge to the ProjectGitSSHKey entity.
+func (_c *ProjectCreate) SetGitSSHKey(v *ProjectGitSSHKey) *ProjectCreate {
+	return _c.SetGitSSHKeyID(v.ID)
 }
 
 // Mutation returns the ProjectMutation object of the builder.
@@ -345,6 +393,10 @@ func (_c *ProjectCreate) defaults() {
 		v := project.DefaultCrossProjectInboundRevision
 		_c.mutation.SetCrossProjectInboundRevision(v)
 	}
+	if _, ok := _c.mutation.SettingsRevision(); !ok {
+		v := project.DefaultSettingsRevision
+		_c.mutation.SetSettingsRevision(v)
+	}
 	if _, ok := _c.mutation.ID(); !ok {
 		v := project.DefaultID()
 		_c.mutation.SetID(v)
@@ -385,6 +437,9 @@ func (_c *ProjectCreate) check() error {
 	}
 	if _, ok := _c.mutation.CrossProjectInboundRevision(); !ok {
 		return &ValidationError{Name: "cross_project_inbound_revision", err: errors.New(`ent: missing required field "Project.cross_project_inbound_revision"`)}
+	}
+	if _, ok := _c.mutation.SettingsRevision(); !ok {
+		return &ValidationError{Name: "settings_revision", err: errors.New(`ent: missing required field "Project.settings_revision"`)}
 	}
 	return nil
 }
@@ -486,6 +541,10 @@ func (_c *ProjectCreate) createSpec() (*Project, *sqlgraph.CreateSpec) {
 		_spec.SetField(project.FieldGithubAppStatus, field.TypeString, value)
 		_node.GithubAppStatus = value
 	}
+	if value, ok := _c.mutation.GithubExtraRepos(); ok {
+		_spec.SetField(project.FieldGithubExtraRepos, field.TypeString, value)
+		_node.GithubExtraRepos = value
+	}
 	if value, ok := _c.mutation.GitIdentity(); ok {
 		_spec.SetField(project.FieldGitIdentity, field.TypeString, value)
 		_node.GitIdentity = value
@@ -497,6 +556,10 @@ func (_c *ProjectCreate) createSpec() (*Project, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.CrossProjectInboundRevision(); ok {
 		_spec.SetField(project.FieldCrossProjectInboundRevision, field.TypeInt64, value)
 		_node.CrossProjectInboundRevision = value
+	}
+	if value, ok := _c.mutation.SettingsRevision(); ok {
+		_spec.SetField(project.FieldSettingsRevision, field.TypeInt64, value)
+		_node.SettingsRevision = value
 	}
 	if value, ok := _c.mutation.SystemOneAllowedInstances(); ok {
 		_spec.SetField(project.FieldSystemOneAllowedInstances, field.TypeJSON, value)
@@ -511,6 +574,22 @@ func (_c *ProjectCreate) createSpec() (*Project, *sqlgraph.CreateSpec) {
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(agent.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges = append(_spec.Edges, edge)
+	}
+	if nodes := _c.mutation.GitSSHKeyIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.GitSSHKeyTable,
+			Columns: []string{project.GitSSHKeyColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectgitsshkey.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {
@@ -774,6 +853,24 @@ func (u *ProjectUpsert) ClearGithubAppStatus() *ProjectUpsert {
 	return u
 }
 
+// SetGithubExtraRepos sets the "github_extra_repos" field.
+func (u *ProjectUpsert) SetGithubExtraRepos(v string) *ProjectUpsert {
+	u.Set(project.FieldGithubExtraRepos, v)
+	return u
+}
+
+// UpdateGithubExtraRepos sets the "github_extra_repos" field to the value that was provided on create.
+func (u *ProjectUpsert) UpdateGithubExtraRepos() *ProjectUpsert {
+	u.SetExcluded(project.FieldGithubExtraRepos)
+	return u
+}
+
+// ClearGithubExtraRepos clears the value of the "github_extra_repos" field.
+func (u *ProjectUpsert) ClearGithubExtraRepos() *ProjectUpsert {
+	u.SetNull(project.FieldGithubExtraRepos)
+	return u
+}
+
 // SetGitIdentity sets the "git_identity" field.
 func (u *ProjectUpsert) SetGitIdentity(v string) *ProjectUpsert {
 	u.Set(project.FieldGitIdentity, v)
@@ -819,6 +916,24 @@ func (u *ProjectUpsert) UpdateCrossProjectInboundRevision() *ProjectUpsert {
 // AddCrossProjectInboundRevision adds v to the "cross_project_inbound_revision" field.
 func (u *ProjectUpsert) AddCrossProjectInboundRevision(v int64) *ProjectUpsert {
 	u.Add(project.FieldCrossProjectInboundRevision, v)
+	return u
+}
+
+// SetSettingsRevision sets the "settings_revision" field.
+func (u *ProjectUpsert) SetSettingsRevision(v int64) *ProjectUpsert {
+	u.Set(project.FieldSettingsRevision, v)
+	return u
+}
+
+// UpdateSettingsRevision sets the "settings_revision" field to the value that was provided on create.
+func (u *ProjectUpsert) UpdateSettingsRevision() *ProjectUpsert {
+	u.SetExcluded(project.FieldSettingsRevision)
+	return u
+}
+
+// AddSettingsRevision adds v to the "settings_revision" field.
+func (u *ProjectUpsert) AddSettingsRevision(v int64) *ProjectUpsert {
+	u.Add(project.FieldSettingsRevision, v)
 	return u
 }
 
@@ -1138,6 +1253,27 @@ func (u *ProjectUpsertOne) ClearGithubAppStatus() *ProjectUpsertOne {
 	})
 }
 
+// SetGithubExtraRepos sets the "github_extra_repos" field.
+func (u *ProjectUpsertOne) SetGithubExtraRepos(v string) *ProjectUpsertOne {
+	return u.Update(func(s *ProjectUpsert) {
+		s.SetGithubExtraRepos(v)
+	})
+}
+
+// UpdateGithubExtraRepos sets the "github_extra_repos" field to the value that was provided on create.
+func (u *ProjectUpsertOne) UpdateGithubExtraRepos() *ProjectUpsertOne {
+	return u.Update(func(s *ProjectUpsert) {
+		s.UpdateGithubExtraRepos()
+	})
+}
+
+// ClearGithubExtraRepos clears the value of the "github_extra_repos" field.
+func (u *ProjectUpsertOne) ClearGithubExtraRepos() *ProjectUpsertOne {
+	return u.Update(func(s *ProjectUpsert) {
+		s.ClearGithubExtraRepos()
+	})
+}
+
 // SetGitIdentity sets the "git_identity" field.
 func (u *ProjectUpsertOne) SetGitIdentity(v string) *ProjectUpsertOne {
 	return u.Update(func(s *ProjectUpsert) {
@@ -1191,6 +1327,27 @@ func (u *ProjectUpsertOne) AddCrossProjectInboundRevision(v int64) *ProjectUpser
 func (u *ProjectUpsertOne) UpdateCrossProjectInboundRevision() *ProjectUpsertOne {
 	return u.Update(func(s *ProjectUpsert) {
 		s.UpdateCrossProjectInboundRevision()
+	})
+}
+
+// SetSettingsRevision sets the "settings_revision" field.
+func (u *ProjectUpsertOne) SetSettingsRevision(v int64) *ProjectUpsertOne {
+	return u.Update(func(s *ProjectUpsert) {
+		s.SetSettingsRevision(v)
+	})
+}
+
+// AddSettingsRevision adds v to the "settings_revision" field.
+func (u *ProjectUpsertOne) AddSettingsRevision(v int64) *ProjectUpsertOne {
+	return u.Update(func(s *ProjectUpsert) {
+		s.AddSettingsRevision(v)
+	})
+}
+
+// UpdateSettingsRevision sets the "settings_revision" field to the value that was provided on create.
+func (u *ProjectUpsertOne) UpdateSettingsRevision() *ProjectUpsertOne {
+	return u.Update(func(s *ProjectUpsert) {
+		s.UpdateSettingsRevision()
 	})
 }
 
@@ -1680,6 +1837,27 @@ func (u *ProjectUpsertBulk) ClearGithubAppStatus() *ProjectUpsertBulk {
 	})
 }
 
+// SetGithubExtraRepos sets the "github_extra_repos" field.
+func (u *ProjectUpsertBulk) SetGithubExtraRepos(v string) *ProjectUpsertBulk {
+	return u.Update(func(s *ProjectUpsert) {
+		s.SetGithubExtraRepos(v)
+	})
+}
+
+// UpdateGithubExtraRepos sets the "github_extra_repos" field to the value that was provided on create.
+func (u *ProjectUpsertBulk) UpdateGithubExtraRepos() *ProjectUpsertBulk {
+	return u.Update(func(s *ProjectUpsert) {
+		s.UpdateGithubExtraRepos()
+	})
+}
+
+// ClearGithubExtraRepos clears the value of the "github_extra_repos" field.
+func (u *ProjectUpsertBulk) ClearGithubExtraRepos() *ProjectUpsertBulk {
+	return u.Update(func(s *ProjectUpsert) {
+		s.ClearGithubExtraRepos()
+	})
+}
+
 // SetGitIdentity sets the "git_identity" field.
 func (u *ProjectUpsertBulk) SetGitIdentity(v string) *ProjectUpsertBulk {
 	return u.Update(func(s *ProjectUpsert) {
@@ -1733,6 +1911,27 @@ func (u *ProjectUpsertBulk) AddCrossProjectInboundRevision(v int64) *ProjectUpse
 func (u *ProjectUpsertBulk) UpdateCrossProjectInboundRevision() *ProjectUpsertBulk {
 	return u.Update(func(s *ProjectUpsert) {
 		s.UpdateCrossProjectInboundRevision()
+	})
+}
+
+// SetSettingsRevision sets the "settings_revision" field.
+func (u *ProjectUpsertBulk) SetSettingsRevision(v int64) *ProjectUpsertBulk {
+	return u.Update(func(s *ProjectUpsert) {
+		s.SetSettingsRevision(v)
+	})
+}
+
+// AddSettingsRevision adds v to the "settings_revision" field.
+func (u *ProjectUpsertBulk) AddSettingsRevision(v int64) *ProjectUpsertBulk {
+	return u.Update(func(s *ProjectUpsert) {
+		s.AddSettingsRevision(v)
+	})
+}
+
+// UpdateSettingsRevision sets the "settings_revision" field to the value that was provided on create.
+func (u *ProjectUpsertBulk) UpdateSettingsRevision() *ProjectUpsertBulk {
+	return u.Update(func(s *ProjectUpsert) {
+		s.UpdateSettingsRevision()
 	})
 }
 

@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -801,6 +803,16 @@ func (e *deletionEngine) run() deletionOutcome {
 		return out
 	}
 
+	// Pass the deleted agent's live project artifacts to its nearest live
+	// eligible ancestor agent so parents can immediately request reviews and
+	// publish new versions without waiting for the maintenance pass
+	// (ptone/scion#9846).
+	e.tailStep("artifact succession", func() {
+		ctx, cancel := context.WithTimeout(e.base, artifactSuccessionTimeout)
+		defer cancel()
+		s.succeedAgentArtifacts(ctx, agent, artifacts.SuccessionTriggerAgentDelete)
+	})
+
 	// A hard delete that deletes the agent's files also removes the
 	// agent's storage the hub owns (its agents/<slug> directory on the
 	// shared project storage and its object-storage prefix), in the
@@ -874,9 +886,13 @@ func (e *deletionEngine) run() deletionOutcome {
 	e.tailStep("release trigger subject claims", func() {
 		ctx, cancel := context.WithTimeout(e.base, deleteStepTimeout)
 		defer cancel()
-		if _, err := s.store.ReleaseTriggerSubjectClaimsForAgent(ctx, agent.ID, time.Now().UTC()); err != nil {
+		if n, err := s.store.ReleaseTriggerSubjectClaimsForAgent(ctx, agent.ID, time.Now().UTC()); err != nil {
 			s.agentLifecycleLog.Warn("Failed to release trigger subject claims for deleted agent",
 				"agent_id", agent.ID, "error", err)
+		} else if n > 0 {
+			m := serverTriggerMetrics{srv: s}
+			m.RecordSubjectClaim(SubjectClaimStateActive, -int64(n))
+			m.RecordSubjectClaim(SubjectClaimStateReleased, int64(n))
 		}
 	})
 
@@ -990,6 +1006,9 @@ func (e *deletionEngine) dispatch() (out deletionOutcome, ok bool) {
 	now := deleteClock()
 	notAfter := deleteNotAfter(now, e.currentLease())
 	ctx = withDeleteDispatchFence(ctx, deleteDispatchFence{claim: e.plan.claim, notAfter: notAfter})
+	if req.Force {
+		ctx = api.ContextWithForceDelete(ctx)
+	}
 	s.agentLifecycleLog.Debug("delete engine: dispatching fenced delete",
 		"agent_id", agent.ID, "claim", e.plan.claim, "not_after", notAfter.UTC().Format(time.RFC3339))
 	err := dispatcher.DispatchAgentDelete(ctx, agent, req.DeleteFiles, req.RemoveBranch, req.Soft, startedAt)
@@ -1222,6 +1241,9 @@ func (e *deletionEngine) retryReportedRunDelete(ctx context.Context, first *Dele
 	s.agentLifecycleLog.Warn("delete engine: broker holds a different run than the hub recorded; deleting the run it holds",
 		"agent_id", agent.ID, "claim", e.plan.claim, "hub_run_id", first.RequestedRunID,
 		"broker_run_id", first.CurrentRunID, "reason", why, "force", req.Force, "best_effort", bestEffort)
+	if req.Force {
+		ctx = api.ContextWithForceDelete(ctx)
+	}
 	err := s.GetDispatcher().DispatchAgentDelete(ctx, &retry, req.DeleteFiles, req.RemoveBranch, req.Soft, startedAt)
 	if err == nil {
 		e.teardownConfirmed = true
@@ -1325,6 +1347,13 @@ func (e *deletionEngine) classifyDispatchFailure(dispatchErr error, since time.T
 		// not a gateway failure.
 		code = store.DeletionCodeConflict
 		msg = "Failed to delete agent on runtime broker: " + se.brokerErrorMessage()
+	} else if errors.As(dispatchErr, &se) && se.StatusCode == http.StatusInternalServerError &&
+		se.brokerErrorCode() == ErrCodeRuntimeError &&
+		se.brokerErrorDetails()["cause"] == api.BrokerRuntimeCauseFileOwnershipMismatch {
+		// The broker could not delete the agent directory because it contains
+		// files owned by a different host UID (ptone/scion#10032). Relay a
+		// fixed, path-free remediation message rather than an opaque 500.
+		msg = "Failed to delete agent on runtime broker: agent directory contains files not owned by the broker user; fix ownership of the agent directory on the broker host and retry"
 	} else if isBrokerRuntimeUnavailable(dispatchErr) {
 		// The broker does not have the agent's recorded runtime available
 		// (ptone/scion#2748): nothing ran there and the agent may still be

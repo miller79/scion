@@ -124,9 +124,10 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 				var info api.AgentInfo
 				if err := json.Unmarshal(data, &info); err == nil {
 					parsedInfo = &info
-					if terminalPhase == "" {
+					if terminalPhase == "" && runtimePhases[agents[i].Name] != string(state.PhaseSuspended) {
 						agents[i].Phase = info.Phase
 						agents[i].Activity = info.Activity
+						agents[i].InitRunID = info.InitRunID
 					}
 					if agents[i].Template == "" {
 						agents[i].Template = info.Template
@@ -140,6 +141,7 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 			if terminalPhase != "" {
 				agents[i].Phase = terminalPhase
 				agents[i].Activity = ""
+				agents[i].InitRunID = ""
 				// Best-effort convergence: only persist if on-disk state
 				// differs from the terminal phase we want to record.
 				// An owned manager writes only under a trusted project path.
@@ -222,7 +224,7 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 		isContainerRunning := runtimePhase == string(state.PhaseRunning)
 		isContainerStopped := runtimePhase == string(state.PhaseStopped) || runtimePhase == string(state.PhaseError)
 
-		if isContainerRunning && agents[i].Phase == string(state.PhaseStopped) {
+		if isContainerRunning && (agents[i].Phase == string(state.PhaseStopped) || agents[i].Phase == string(state.PhaseSuspended)) {
 			agents[i].Phase = string(state.PhaseRunning)
 		}
 		if isContainerStopped {
@@ -265,6 +267,14 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 		// (ptone/scion#5373).
 		if runtimePhase == string(state.PhaseStarting) && !startFailed {
 			agents[i].Phase = string(state.PhaseStarting)
+			agents[i].Activity = ""
+		}
+		// A runtime that reports "suspended" (e.g. a natively checkpointed
+		// Substrate microVM) is authoritative over a stale "running" phase or
+		// activity in host-side agent-info.json, without mutating agent-info.json
+		// on disk while the checkpointed entry lives.
+		if runtimePhase == string(state.PhaseSuspended) && !startFailed {
+			agents[i].Phase = string(state.PhaseSuspended)
 			agents[i].Activity = ""
 		}
 	}
@@ -483,7 +493,7 @@ func terminalRuntimePhase(agent api.AgentInfo) string {
 	case state.PhaseStopped, state.PhaseError, state.PhaseHalted:
 		return agent.Phase
 	case state.PhaseCreated, state.PhaseProvisioning, state.PhaseCloning,
-		state.PhaseStarting, state.PhaseRunning, state.PhaseStopping:
+		state.PhaseStarting, state.PhaseRunning, state.PhaseStopping, state.PhaseSuspended:
 		return ""
 	}
 	if agent.Phase != scionruntime.LegacyAgentPhaseEnded {

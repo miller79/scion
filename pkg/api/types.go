@@ -25,16 +25,23 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 )
 
-// ParseDuration parses a duration string, returning 0 for empty or invalid input.
-func ParseDuration(s string) time.Duration {
+// ParseDuration strictly parses a non-negative Go duration string with no
+// silent whitespace trimming. An empty string returns (0, nil) meaning
+// unset/no limit; "0" and zero-valued durations (e.g. "0s") also return
+// (0, nil) meaning an explicit no-limit. Negative, whitespace-padded,
+// whitespace-only, and malformed strings return a non-nil error.
+func ParseDuration(s string) (time.Duration, error) {
 	if s == "" {
-		return 0
+		return 0, nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("invalid duration %q: %w", s, err)
 	}
-	return d
+	if d < 0 {
+		return 0, fmt.Errorf("invalid duration %q: must be non-negative", s)
+	}
+	return d, nil
 }
 
 // ServiceSpec defines a sidecar process to run alongside the main harness.
@@ -462,6 +469,8 @@ type TelemetryRetentionConfig struct {
 	HourlyRollupsDays *int   `json:"hourly_rollups_days,omitempty" yaml:"hourly_rollups_days,omitempty"`
 	DailyRollupsDays  *int   `json:"daily_rollups_days,omitempty" yaml:"daily_rollups_days,omitempty"`
 	ScopeCountersDays *int   `json:"scope_counters_days,omitempty" yaml:"scope_counters_days,omitempty"`
+	GroupRollupsDays  *int   `json:"group_rollups_days,omitempty" yaml:"group_rollups_days,omitempty"`
+	BudgetStateDays   *int   `json:"budget_state_days,omitempty" yaml:"budget_state_days,omitempty"`
 	MeterHealthDays   *int   `json:"meter_health_days,omitempty" yaml:"meter_health_days,omitempty"`
 	SweepInterval     string `json:"sweep_interval,omitempty" yaml:"sweep_interval,omitempty"`
 	BatchSize         *int   `json:"batch_size,omitempty" yaml:"batch_size,omitempty"`
@@ -658,8 +667,14 @@ type ScionConfig struct {
 	Info *AgentInfo `json:"-" yaml:"-"`
 }
 
-// ParseMaxDuration returns the parsed max duration, or 0 for empty/invalid values.
-func (c *ScionConfig) ParseMaxDuration() time.Duration {
+// ParseMaxDuration strictly parses c.MaxDuration via ParseDuration. It returns
+// (0, nil) when c is nil or c.MaxDuration is empty ("") or zero ("0", "0s"),
+// (d, nil) for a positive duration, and a non-nil error for negative,
+// whitespace-padded, whitespace-only, or malformed values.
+func (c *ScionConfig) ParseMaxDuration() (time.Duration, error) {
+	if c == nil {
+		return 0, nil
+	}
 	return ParseDuration(c.MaxDuration)
 }
 
@@ -777,6 +792,7 @@ type AgentInfo struct {
 	ContainerStatus string       `json:"containerStatus,omitempty"` // Container status (e.g., Up 2 hours)
 	Phase           string       `json:"phase,omitempty"`           // Lifecycle phase (created, provisioning, running, stopped, error)
 	Activity        string       `json:"activity,omitempty"`        // Runtime activity (working, thinking, executing, waiting_for_input, completed)
+	InitRunID       string       `json:"initRunId,omitempty"`       // Per-run nonce written by sciontool init alongside Activity (ptone/scion#10319)
 	ExitCode        *int         `json:"exitCode,omitempty"`        // Structured exit code from runtime (nil = unknown)
 	ExitReason      string       `json:"exitReason,omitempty"`      // Terminal reason (see state.ExitReason), e.g. "crashed", "preempted", "oom_killed"; "signaled" is agent-reported
 	SuspendReason   string       `json:"suspendReason,omitempty"`   // Why a suspended agent was suspended (see state.SuspendReason): user, idle or stalled
@@ -790,12 +806,13 @@ type AgentInfo struct {
 	Launch *AgentLaunch `json:"launch,omitempty"`
 
 	// Runtime configuration
-	Image      string            `json:"image,omitempty"`
-	Generation int               `json:"generation,omitempty"` // Reincarnation generation (starts at 1; 0 when unknown)
-	Detached   bool              `json:"detached,omitempty"`
-	Runtime    string            `json:"runtime,omitempty"`
-	Profile    string            `json:"profile,omitempty"`
-	Kubernetes *AgentK8sMetadata `json:"kubernetes,omitempty"`
+	Image              string            `json:"image,omitempty"`
+	Generation         int               `json:"generation,omitempty"`         // Reincarnation generation (starts at 1; 0 when unknown)
+	LastReincarnatedAt *time.Time        `json:"lastReincarnatedAt,omitempty"` // Most recent completed reincarnation timestamp (Hub agents only)
+	Detached           bool              `json:"detached,omitempty"`
+	Runtime            string            `json:"runtime,omitempty"`
+	Profile            string            `json:"profile,omitempty"`
+	Kubernetes         *AgentK8sMetadata `json:"kubernetes,omitempty"`
 	// VanishedPodReport marks an entry a Kubernetes runtime List() reports
 	// for an agent pod already removed by a preemption or eviction, rather
 	// than for a pod that still exists (see runtime.IsVanishedPodReport).
@@ -1212,6 +1229,19 @@ func HubProjectIDFromContext(ctx context.Context) string {
 	return v
 }
 
+type forceDeleteContextKey struct{}
+
+// ContextWithForceDelete marks ctx as a forced agent delete (ptone/scion#5597).
+func ContextWithForceDelete(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forceDeleteContextKey{}, true)
+}
+
+// IsForceDeleteFromContext reports whether ctx was marked by ContextWithForceDelete.
+func IsForceDeleteFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(forceDeleteContextKey{}).(bool)
+	return v
+}
+
 type emptyPerAgentWorkspaceContextKey struct{}
 
 // ContextWithEmptyPerAgentWorkspace returns a new context marking the agent's
@@ -1567,23 +1597,25 @@ type PriorStatus struct {
 }
 
 type StartOptions struct {
-	Name              string
-	Task              string
-	PriorStatus       *PriorStatus
-	WakeForMessage    bool                          // start was triggered by a waking message
-	OnDeferredResume  func(wake, standalone string) `json:"-"` // broker hook; nil outside the broker
-	Template          string
-	TemplateName      string // Human-friendly template slug (overrides Template for labels when hydration replaces Template with a cache path)
-	Profile           string
-	HarnessConfig     string
-	HarnessConfigPath string // Resolved local dir for the harness-config (set when hydrated from the Hub); bypasses on-disk FindHarnessConfigDir lookup
-	HarnessConfigID   string // Hub harness-config record ID of the hydrated HarnessConfigPath (set with it by the broker); empty otherwise
-	HarnessAuth       string // Late-binding override for auth_selected_type (api-key, oauth-token, auth-file, vertex-ai)
-	Image             string
-	ProjectPath       string
-	Env               map[string]string
-	ResolvedSecrets   []ResolvedSecret
-	BrokerMode        bool // When true, auth gathering skips local sources (broker env + filesystem)
+	Name                    string
+	Task                    string
+	PriorStatus             *PriorStatus
+	WakeForMessage          bool                                           // start was triggered by a waking message
+	OnDeferredResumePrepare func(wake, standalone string, ready ReadySpec) `json:"-"` // broker hook: register unarmed entry before Runtime.Run; nil outside the broker
+	OnDeferredResume        func(wake, standalone string)                  `json:"-"` // broker hook: arm TTL timer after Runtime.Run succeeds; nil outside the broker
+	OnDeferredResumeCancel  func()                                         `json:"-"` // broker hook: drop pending entry on Run failure or memory restore; nil outside the broker
+	Template                string
+	TemplateName            string // Human-friendly template slug (overrides Template for labels when hydration replaces Template with a cache path)
+	Profile                 string
+	HarnessConfig           string
+	HarnessConfigPath       string // Resolved local dir for the harness-config (set when hydrated from the Hub); bypasses on-disk FindHarnessConfigDir lookup
+	HarnessConfigID         string // Hub harness-config record ID of the hydrated HarnessConfigPath (set with it by the broker); empty otherwise
+	HarnessAuth             string // Late-binding override for auth_selected_type (api-key, oauth-token, auth-file, vertex-ai)
+	Image                   string
+	ProjectPath             string
+	Env                     map[string]string
+	ResolvedSecrets         []ResolvedSecret
+	BrokerMode              bool // When true, auth gathering skips local sources (broker env + filesystem)
 	// HostedMode is true when the Runtime Broker serving this start runs
 	// on a hosted server (not workstation mode). Member-written config is
 	// then checked by pkg/hostedguard. Unlike BrokerMode, which is true for

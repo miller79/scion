@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/imagecheck"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -283,8 +285,7 @@ func (s *Server) createHarnessConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	var req CreateHarnessConfigRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -434,6 +435,10 @@ func (s *Server) handleHarnessConfigByID(w http.ResponseWriter, r *http.Request)
 	action := ""
 	if len(parts) > 1 {
 		action = parts[1]
+	}
+
+	if r.Method == http.MethodGet && !checkAgentReadScope(w, r) {
+		return
 	}
 
 	hc, err := s.store.GetHarnessConfig(r.Context(), hcID)
@@ -924,8 +929,7 @@ func (s *Server) handleHarnessConfigUpload(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req UploadRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -988,18 +992,40 @@ func validRecordedSourceURL(s string) bool {
 }
 
 // validReimportSourceURL reports whether a reimport sourceUrl override is
-// acceptable. It applies validRecordedSourceURL, and additionally accepts the
-// documented scheme-less "github.com/..." shorthand when its https:// form
-// passes the same check (NormalizeTemplateSourceURL adds the scheme).
+// acceptable with scm.multi_provider disabled. It applies validRecordedSourceURL,
+// and additionally accepts the documented scheme-less "github.com/..." shorthand
+// when its https:// form passes the same check (NormalizeTemplateSourceURL adds
+// the scheme).
 func validReimportSourceURL(s string) bool {
+	return validReimportSourceURLWithOptions(s, false)
+}
+
+// validReimportSourceURLWithOptions applies validReimportSourceURL and, when
+// multiProvider is true, also accepts scheme-less shorthands for any built-in
+// SCM web host (e.g. "gitlab.com/...").
+func validReimportSourceURLWithOptions(s string, multiProvider bool) bool {
 	if len(s) > maxRecordedSourceURLBytes {
 		return false
 	}
 	if validRecordedSourceURL(s) {
 		return true
 	}
-	if len(s) >= len("github.com/") && strings.EqualFold(s[:len("github.com/")], "github.com/") {
-		return validRecordedSourceURL("https://" + s)
+	if idx := strings.IndexByte(s, '/'); idx > 0 {
+		host := s[:idx]
+		// Only ASCII hostnames may match built-in SCM hosts so Unicode
+		// case-folding (e.g. 'İ' -> 'i') is refused.
+		ascii := true
+		for i := 0; i < len(host); i++ {
+			if host[i] >= 0x80 {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			if _, ok := config.DefaultAllowedSCMWebHost(host, multiProvider); ok {
+				return validRecordedSourceURL("https://" + s)
+			}
+		}
 	}
 	return false
 }
@@ -1031,8 +1057,7 @@ func (s *Server) handleHarnessConfigFinalize(w http.ResponseWriter, r *http.Requ
 		// (ptone/scion#4219).
 		UploadID string `json:"uploadId,omitempty"`
 	}
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -1531,32 +1556,6 @@ func (s *Server) handleHarnessConfigReimport(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	var req ReimportHarnessConfigRequest
-	if r.Body != nil && r.Body != http.NoBody {
-		if err := readJSON(r, &req); err != nil {
-			BadRequest(w, "Invalid request body: "+err.Error())
-			return
-		}
-	}
-
-	// A sourceUrl override gets the same validation as finalize, before it
-	// is normalized or fetched.
-	sourceURL := strings.TrimSpace(req.SourceURL)
-	if sourceURL != "" && !validReimportSourceURL(sourceURL) {
-		ValidationError(w, invalidSourceURLMessage, nil)
-		return
-	}
-	if sourceURL == "" {
-		sourceURL = hc.SourceURL
-	}
-	if sourceURL == "" {
-		writeError(w, http.StatusBadRequest, "no_source_url",
-			"No source URL stored and none provided. Use the sourceUrl field to specify one.", nil)
-		return
-	}
-
-	sourceURL = config.NormalizeTemplateSourceURL(sourceURL)
-
 	// Authorize: same as import — harness_config:create on the owning scope.
 	switch hc.Scope {
 	case store.HarnessConfigScopeGlobal:
@@ -1596,6 +1595,40 @@ func (s *Server) handleHarnessConfigReimport(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	var req ReimportHarnessConfigRequest
+	if r.Body != nil && r.Body != http.NoBody {
+		if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			BadRequest(w, "Invalid request body: "+err.Error())
+			return
+		}
+	}
+
+	// A sourceUrl override gets the same validation as finalize, before it
+	// is normalized or fetched.
+	sourceURL := strings.TrimSpace(req.SourceURL)
+	if sourceURL != "" {
+		var validOverride bool
+		if s.experimentEnabled(experiments.SCMMultiProvider) {
+			validOverride = validReimportSourceURLWithOptions(sourceURL, true)
+		} else {
+			validOverride = validReimportSourceURL(sourceURL)
+		}
+		if !validOverride {
+			ValidationError(w, invalidSourceURLMessage, nil)
+			return
+		}
+	}
+	if sourceURL == "" {
+		sourceURL = hc.SourceURL
+	}
+	if sourceURL == "" {
+		writeError(w, http.StatusBadRequest, "no_source_url",
+			"No source URL stored and none provided. Use the sourceUrl field to specify one.", nil)
+		return
+	}
+
+	sourceURL = config.NormalizeTemplateSourceURL(sourceURL)
+
 	if s.GetStorage() == nil {
 		writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "Storage is not configured", nil)
 		return
@@ -1630,7 +1663,10 @@ func (s *Server) handleHarnessConfigReimport(w http.ResponseWriter, r *http.Requ
 		if writeImportContentRefusal(w, err) {
 			return
 		}
-		writeError(w, http.StatusBadRequest, "reimport_failed", err.Error(), nil)
+		if writeImportRateLimitError(w, err) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, "reimport_failed", importFetchErrorMessage(err), nil)
 		return
 	}
 

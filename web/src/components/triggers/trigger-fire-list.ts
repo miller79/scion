@@ -33,8 +33,19 @@ import {
   fireStatusBadgeVariant,
   type ListTriggerFiresResponse,
   type TriggerDefinition,
+  type TriggerEventSummary,
   type TriggerFire,
 } from './types.js';
+import {
+  ensureExtensionLoaded,
+  getEventColumns,
+  getEventColumnsRegistration,
+  renderEventColumnCell,
+  type EventColumnDef,
+} from './source-extensions.js';
+
+const FIRE_PAGE_LIMIT = 50;
+const MAX_CONCURRENT_EVENT_FETCHES = 6;
 
 const ALL_FIRE_STATUSES = [
   'fired',
@@ -58,6 +69,14 @@ export class ScionTriggerFireList extends LitElement {
   @property({ type: Array })
   triggers: TriggerDefinition[] = [];
 
+  /**
+   * Whether the History tab is currently visible. Event-summary fetches for
+   * per-source extension columns are deferred until `active` is true so
+   * hidden tab panels do not issue background requests on other tabs.
+   */
+  @property({ type: Boolean })
+  active = true;
+
   @state() private fires: TriggerFire[] = [];
   @state() private nextCursor = '';
   @state() private totalCount = 0;
@@ -72,6 +91,14 @@ export class ScionTriggerFireList extends LitElement {
   @state() private filterReason = '';
 
   private loadSeq = 0;
+  private firesFetchController: AbortController | null = null;
+  private loadedColumnRegistrations = new WeakSet<object>();
+  private eventCache = new Map<string, TriggerEventSummary | null>();
+  private inflightEventIds = new Set<string>();
+  private pendingEventIds: string[] = [];
+  private activeEventFetches = 0;
+  private eventFetchGen = 0;
+  private eventFetchController: AbortController | null = null;
 
   static override styles = [
     resourceStyles,
@@ -142,10 +169,47 @@ export class ScionTriggerFireList extends LitElement {
     }
   }
 
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this.cancelFiresFetch();
+    this.cancelEventFetches();
+  }
+
   override updated(changed: Map<string, unknown>): void {
-    if (changed.has('projectId') && this.projectId) {
-      void this.loadFires(false);
+    if (changed.has('projectId')) {
+      this.cancelFiresFetch();
+      this.cancelEventFetches();
+      this.eventCache.clear();
+      if (this.projectId) {
+        void this.loadFires(false);
+      }
+      return;
     }
+    if (changed.has('active') && !this.active) {
+      this.cancelEventFetches();
+      return;
+    }
+    if (
+      this.active &&
+      (changed.has('active') || changed.has('triggers')) &&
+      this.fires.length > 0
+    ) {
+      this.fetchMissingEventSummaries(this.filteredFires());
+    }
+  }
+
+  private cancelFiresFetch(): void {
+    this.firesFetchController?.abort();
+    this.firesFetchController = null;
+  }
+
+  private cancelEventFetches(): void {
+    this.eventFetchController?.abort();
+    this.eventFetchController = null;
+    this.inflightEventIds.clear();
+    this.pendingEventIds = [];
+    this.activeEventFetches = 0;
+    this.eventFetchGen++;
   }
 
   private computeSinceIso(): string {
@@ -166,6 +230,9 @@ export class ScionTriggerFireList extends LitElement {
   async loadFires(append: boolean): Promise<void> {
     if (!this.projectId) return;
     const seq = ++this.loadSeq;
+    this.cancelFiresFetch();
+    const controller = new AbortController();
+    this.firesFetchController = controller;
     if (append) {
       this.loadingMore = true;
     } else {
@@ -173,7 +240,7 @@ export class ScionTriggerFireList extends LitElement {
       this.error = null;
     }
     try {
-      const params = new URLSearchParams({ limit: '50' });
+      const params = new URLSearchParams({ limit: String(FIRE_PAGE_LIMIT) });
       if (this.filterTriggerId) params.set('triggerId', this.filterTriggerId);
       if (this.filterStatus) params.set('status', this.filterStatus);
       const sinceIso = this.computeSinceIso();
@@ -181,23 +248,30 @@ export class ScionTriggerFireList extends LitElement {
       if (append && this.nextCursor) params.set('cursor', this.nextCursor);
 
       const res = await apiFetch(
-        `/api/v1/projects/${encodeURIComponent(this.projectId)}/trigger-fires?${params.toString()}`
+        `/api/v1/projects/${encodeURIComponent(this.projectId)}/trigger-fires?${params.toString()}`,
+        { signal: controller.signal }
       );
-      if (seq !== this.loadSeq) return;
+      if (seq !== this.loadSeq || controller.signal.aborted) return;
       if (!res.ok) {
         this.error = await extractApiError(res, `HTTP ${res.status}`);
         return;
       }
       const data = (await res.json()) as ListTriggerFiresResponse;
-      if (seq !== this.loadSeq) return;
+      if (seq !== this.loadSeq || controller.signal.aborted) return;
       const pageItems = Array.isArray(data.fires) ? data.fires : [];
       this.fires = append ? [...this.fires, ...pageItems] : pageItems;
       this.nextCursor = data.nextCursor ?? '';
       this.totalCount = data.totalCount ?? this.fires.length;
+      if (this.active) {
+        this.fetchMissingEventSummaries(this.filteredFires());
+      }
     } catch (err) {
-      if (seq !== this.loadSeq) return;
+      if (seq !== this.loadSeq || controller.signal.aborted) return;
       this.error = err instanceof Error ? err.message : 'Failed to load fire history';
     } finally {
+      if (this.firesFetchController === controller) {
+        this.firesFetchController = null;
+      }
       if (seq === this.loadSeq) {
         this.loading = false;
         this.loadingMore = false;
@@ -208,6 +282,153 @@ export class ScionTriggerFireList extends LitElement {
   private triggerNameFor(triggerId: string): string {
     const found = this.triggers.find((t) => t.id === triggerId);
     return found ? found.name : triggerId.slice(0, 8);
+  }
+
+  private isNotifyFire(fire: TriggerFire): boolean {
+    return fire.actionType === 'notify' || (fire.actionIndex !== undefined && fire.actionIndex < 0);
+  }
+
+  private eventForFire(fire: TriggerFire): TriggerEventSummary | undefined {
+    if (this.isNotifyFire(fire) || !fire.eventId) return undefined;
+    return this.eventCache.get(fire.eventId) ?? undefined;
+  }
+
+  private sourceKindForFire(fire: TriggerFire, ev?: TriggerEventSummary): string {
+    if (ev?.source?.kind) return ev.source.kind;
+    const found = this.triggers.find((t) => t.id === fire.triggerId);
+    return found?.source?.kind ?? '';
+  }
+
+  /**
+   * Fetches missing event summaries via `GET /projects/{id}/trigger-events/{eventId}`
+   * only for visible non-notify fires whose trigger source kind has a registered
+   * `EventColumnsRegistration`. Results are cached per project, deduped across
+   * concurrent fires sharing an eventId, capped at `FIRE_PAGE_LIMIT`, and
+   * limited to `MAX_CONCURRENT_EVENT_FETCHES` in-flight requests at once.
+   */
+  private fetchMissingEventSummaries(visibleFires: TriggerFire[]): void {
+    const projectId = this.projectId;
+    if (!this.active || !projectId) return;
+
+    let queued = 0;
+    const seen = new Set<string>();
+    for (const fire of visibleFires) {
+      if (queued >= FIRE_PAGE_LIMIT) break;
+      if (this.isNotifyFire(fire) || !fire.eventId) continue;
+      if (seen.has(fire.eventId)) continue;
+      if (this.eventCache.has(fire.eventId) || this.inflightEventIds.has(fire.eventId)) continue;
+      const kind = this.sourceKindForFire(fire);
+      if (!kind || !getEventColumnsRegistration(kind)) continue;
+      seen.add(fire.eventId);
+      this.inflightEventIds.add(fire.eventId);
+      this.pendingEventIds.push(fire.eventId);
+      queued++;
+    }
+
+    if (queued > 0) {
+      this.drainEventFetchQueue(projectId, this.eventFetchGen);
+    }
+  }
+
+  private drainEventFetchQueue(projectId: string, gen: number): void {
+    while (
+      this.activeEventFetches < MAX_CONCURRENT_EVENT_FETCHES &&
+      this.pendingEventIds.length > 0
+    ) {
+      if (
+        this.eventFetchGen !== gen ||
+        this.projectId !== projectId ||
+        !this.isConnected ||
+        !this.active
+      ) {
+        return;
+      }
+      if (!this.eventFetchController) {
+        this.eventFetchController = new AbortController();
+      }
+      const { signal } = this.eventFetchController;
+      const eventId = this.pendingEventIds.shift()!;
+      this.activeEventFetches++;
+      void apiFetch(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/trigger-events/${encodeURIComponent(eventId)}`,
+        { suppressAccessDeniedToast: true, signal }
+      )
+        .then(async (res) => {
+          if (
+            signal.aborted ||
+            this.eventFetchGen !== gen ||
+            this.projectId !== projectId ||
+            !this.isConnected ||
+            !this.active
+          ) {
+            return;
+          }
+          if (!res.ok) {
+            // Cache terminal 404/403 misses; leave transient 5xx failures uncached for retry.
+            if (res.status === 404 || res.status === 403) {
+              this.eventCache.set(eventId, null);
+            }
+            return;
+          }
+          const summary = (await res.json()) as TriggerEventSummary;
+          if (
+            signal.aborted ||
+            this.eventFetchGen !== gen ||
+            this.projectId !== projectId ||
+            !this.isConnected ||
+            !this.active
+          ) {
+            return;
+          }
+          this.eventCache.set(eventId, summary);
+          this.requestUpdate();
+        })
+        .catch(() => {
+          // Transient network errors and aborts are left uncached so subsequent reloads can retry.
+        })
+        .finally(() => {
+          if (this.eventFetchGen !== gen) return;
+          this.inflightEventIds.delete(eventId);
+          this.activeEventFetches = Math.max(0, this.activeEventFetches - 1);
+          if (!signal.aborted && this.projectId === projectId && this.isConnected && this.active) {
+            this.drainEventFetchQueue(projectId, gen);
+          }
+        });
+    }
+  }
+
+  private collectExtraColumns(
+    visibleFires: TriggerFire[]
+  ): Array<{ kind: string; col: EventColumnDef }> {
+    const kinds = new Set<string>();
+    for (const fire of visibleFires) {
+      if (this.isNotifyFire(fire)) continue;
+      const ev = this.eventForFire(fire);
+      const kind = this.sourceKindForFire(fire, ev);
+      if (kind) kinds.add(kind);
+    }
+
+    const seen = new Set<string>();
+    const cols: Array<{ kind: string; col: EventColumnDef }> = [];
+    for (const kind of kinds) {
+      const reg = getEventColumnsRegistration(kind);
+      if (reg?.load && !this.loadedColumnRegistrations.has(reg)) {
+        this.loadedColumnRegistrations.add(reg);
+        void ensureExtensionLoaded(reg)
+          .then(() => this.requestUpdate())
+          .catch(() => {
+            this.loadedColumnRegistrations.delete(reg);
+          });
+      }
+      for (const col of getEventColumns(kind)) {
+        const key = `${kind}:${col.id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          cols.push({ kind, col });
+        }
+      }
+    }
+    return cols;
   }
 
   private filteredFires(): TriggerFire[] {
@@ -294,6 +515,7 @@ export class ScionTriggerFireList extends LitElement {
 
   override render() {
     const visibleFires = this.filteredFires();
+    const extraCols = this.collectExtraColumns(visibleFires);
     return html`
       <div class="filter-bar">
         <sl-select
@@ -394,50 +616,73 @@ export class ScionTriggerFireList extends LitElement {
                       <th>Event</th>
                       <th>Status</th>
                       <th>Outcome / Result</th>
+                      ${extraCols.map(
+                        ({ col }) => html`<th data-ext-col-header=${col.id}>${col.header}</th>`
+                      )}
                     </tr>
                   </thead>
                   <tbody>
-                    ${visibleFires.map(
-                      (fire) => html`
+                    ${visibleFires.map((fire) => {
+                      const isNotify = this.isNotifyFire(fire);
+                      const fireEvent = this.eventForFire(fire);
+                      const fireKind = this.sourceKindForFire(fire, fireEvent);
+                      return html`
                         <tr data-fire-row=${fire.id}>
                           <td title=${formatInstantWithZone(fire.startedAt)}>
                             ${formatRelative(fire.startedAt)}
                           </td>
                           <td>
                             <div>${this.triggerNameFor(fire.triggerId)}</div>
-                            ${fire.actionType
+                            ${isNotify
                               ? html`
-                                  <div class="muted">
-                                    ${fire.actionType}${fire.actionIndex !== undefined
-                                      ? ` #${fire.actionIndex + 1}`
-                                      : ''}
+                                  <div class="muted" data-fire-action-label=${fire.id}>
+                                    notification (agent sink)
                                   </div>
                                 `
-                              : nothing}
+                              : fire.actionType
+                                ? html`
+                                    <div class="muted" data-fire-action-label=${fire.id}>
+                                      ${fire.actionType}${fire.actionIndex !== undefined
+                                        ? ` #${fire.actionIndex + 1}`
+                                        : ''}
+                                    </div>
+                                  `
+                                : nothing}
                           </td>
                           <td>
-                            <button
-                              type="button"
-                              class="link-btn"
-                              data-inspect-event=${fire.eventId}
-                              @click=${() => {
-                                this.dispatchEvent(
-                                  new CustomEvent<{ eventId: string }>('inspect-event', {
-                                    detail: { eventId: fire.eventId },
-                                    bubbles: true,
-                                    composed: true,
-                                  })
-                                );
-                              }}
-                            >
-                              ${fire.eventId.slice(0, 8)}
-                            </button>
+                            ${isNotify
+                              ? html`<span class="muted" data-fire-no-event=${fire.id}>—</span>`
+                              : html`
+                                  <button
+                                    type="button"
+                                    class="link-btn"
+                                    data-inspect-event=${fire.eventId}
+                                    @click=${() => {
+                                      this.dispatchEvent(
+                                        new CustomEvent<{ eventId: string }>('inspect-event', {
+                                          detail: { eventId: fire.eventId },
+                                          bubbles: true,
+                                          composed: true,
+                                        })
+                                      );
+                                    }}
+                                  >
+                                    ${fire.eventId.slice(0, 8)}
+                                  </button>
+                                `}
                           </td>
                           <td>${this.renderStatusDetails(fire)}</td>
                           <td>${this.renderOutcome(fire)}</td>
+                          ${extraCols.map(({ kind, col }) => {
+                            const text =
+                              fireEvent && fireKind === kind
+                                ? renderEventColumnCell(col, fireEvent)
+                                : '—';
+                            return html`<td data-ext-col-cell=${col.id}>${text}</td>`;
+                          })}
                         </tr>
-                      `
-                    )}
+                      `;
+                    })}
                   </tbody>
                 </table>
               </div>

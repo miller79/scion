@@ -15,10 +15,12 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -30,6 +32,8 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventfeed"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/githubapp"
 	"github.com/GoogleCloudPlatform/scion/pkg/messagepolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
@@ -68,8 +72,8 @@ type OutboundMessageRequest struct {
 	Type        string            `json:"type,omitempty"`
 	Urgent      bool              `json:"urgent,omitempty"`
 	Attachments []string          `json:"attachments,omitempty"`
-	Channel     string            `json:"channel,omitempty"`
-	ThreadID    string            `json:"thread_id,omitempty"`
+	Channel     string            `json:"-"` // Hub-internal only; populated by hub routing, never decoded from client JSON.
+	ThreadID    string            `json:"-"` // Hub-internal only; populated by hub routing, never decoded from client JSON.
 	Metadata    map[string]string `json:"metadata,omitempty"`
 
 	// AttachmentIDs names attachments stored as artifacts that the sending
@@ -217,12 +221,8 @@ const (
 // ChannelToSurface because the latter maps unknown channel names (plugins
 // can be registered under any name) to "native".
 //
-// An empty channel is gated on purpose, even though on a broker deployment
-// with no reply affinity it can fan out to plugin spokes (Slack and Teams
-// accept an empty channel and deliver to the ThreadID). A direct API caller
-// sending a plugin-format thread_id with no channel therefore gets a 422 and
-// must name the channel. The CLI cannot reach this case: --thread-id
-// requires --channel.
+// An empty channel is gated on purpose so a caller cannot target a
+// native conversation without a resolved conversation reference.
 func outboundThreadGateApplies(channel string) bool {
 	surface, err := messaging.ChannelToSurfaceStrict(channel)
 	return err == nil && surface == "native"
@@ -238,6 +238,28 @@ func outboundThreadSurface(kind, channel string) string {
 		return ""
 	}
 	surface, err := messaging.ChannelToSurfaceStrict(channel)
+	if err != nil || surface == "native" {
+		return ""
+	}
+	return surface
+}
+
+// outboundThreadGateApplies is the Server-aware counterpart of
+// outboundThreadGateApplies, consulting any surface declared at broker plugin
+// registration before falling back to name-based mapping.
+func (s *Server) outboundThreadGateApplies(channel string) bool {
+	surface, err := s.channelToSurfaceStrict(channel)
+	return err == nil && surface == "native"
+}
+
+// outboundThreadSurface is the Server-aware counterpart of
+// outboundThreadSurface, consulting any surface declared at broker plugin
+// registration before falling back to name-based mapping.
+func (s *Server) outboundThreadSurface(kind, channel string) string {
+	if kind != "group" {
+		return ""
+	}
+	surface, err := s.channelToSurfaceStrict(channel)
 	if err != nil || surface == "native" {
 		return ""
 	}
@@ -496,11 +518,10 @@ func (s *Server) resolveOutboundRouting(
 		Urgent:         req.Urgent,
 		Attachments:    req.Attachments,
 		Channel:        req.Channel,
-		ThreadID:       req.ThreadID,
 		Metadata:       stripClientAttachmentRefs(req.Metadata),
 		ConversationID: req.ConversationID,
 	}
-	if err := messaging.ValidateLegacyMessage(validationEnvelopeWithAttachmentIDs(validationMsg, req.AttachmentIDs)); err != nil {
+	if err := messaging.ValidateStructured(validationEnvelopeWithAttachmentIDs(validationMsg, req.AttachmentIDs)); err != nil {
 		ValidationError(w, err.Error(), nil)
 		return nil, err
 	}
@@ -641,6 +662,10 @@ func (s *Server) resolveOutboundRouting(
 				return nil, fmt.Errorf("group post refused: %s", decision.Reason)
 			}
 
+			if err := s.checkGroupThreadIDNotDMKey(w, conv.ID, req.ThreadID); err != nil {
+				return nil, err
+			}
+
 			// Auto-register sender as participant (listing concern, non-fatal)
 			// when its message mode allows joining by posting.
 			if authKind, authID := authenticatedSender(ctx); authID != "" && decision.MayJoin {
@@ -695,8 +720,13 @@ func (s *Server) resolveOutboundRouting(
 			// The sender's message mode is checked before the thread
 			// conversation is resolved, so a refused post writes no row
 			// (group_message_mode.go).
-			if kind == "group" && !s.precheckThreadGroupPost(ctx, w, agent, agent.ProjectID, extRef, req.ThreadID, outboundThreadSurface(kind, req.Channel)) {
-				return nil, fmt.Errorf("group post refused by message mode")
+			if kind == "group" {
+				if err := s.checkGroupThreadIDNotDMKey(w, "", req.ThreadID); err != nil {
+					return nil, err
+				}
+				if !s.precheckThreadGroupPost(ctx, w, agent, agent.ProjectID, extRef, req.ThreadID, s.outboundThreadSurface(kind, req.Channel)) {
+					return nil, fmt.Errorf("group post refused by message mode")
+				}
 			}
 			var keyOpts []messaging.ConversationByKeyOption
 			s.mu.RLock()
@@ -709,7 +739,7 @@ func (s *Server) resolveOutboundRouting(
 			// sees, while the sender is told "sent". Reject instead, before
 			// any conversation or message row is written. External channels
 			// are exempt: their plugin delivers to the ThreadID itself.
-			if kind == "group" && outboundThreadGateApplies(req.Channel) {
+			if kind == "group" && s.outboundThreadGateApplies(req.Channel) {
 				var tl messaging.TopicConversationLookup
 				if wcs != nil {
 					tl = wcs
@@ -744,7 +774,7 @@ func (s *Server) resolveOutboundRouting(
 			// channel's surface, the same key the inbound path uses for
 			// replies on the thread, so both directions share one
 			// conversation.
-			if surface := outboundThreadSurface(kind, req.Channel); surface != "" {
+			if surface := s.outboundThreadSurface(kind, req.Channel); surface != "" {
 				keyOpts = append(keyOpts, messaging.WithSurface(surface))
 			}
 			// A25.6 F1/F3: register both DM principals as participants so
@@ -937,6 +967,18 @@ func (s *Server) resolveOutboundRouting(
 
 				// Derive channel from surface when empty (DEF-158).
 				// This runs for both legacy and native group conversations.
+				if req.Channel == "" {
+					// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+					// Native group rows created via scion-chat-app's user-authenticated
+					// /agents/{id}/message with thread_ref carry a Google Chat thread
+					// name in external_ref; route outbound replies to the registered
+					// chat-app spoke instead of "web" so FanOutEventBus reaches chat-app.
+					if _, isGChat := parseNativeGoogleChatThreadRef(convResult.Surface, convResult.Kind, convResult.ExternalRef); isGChat {
+						if gchatCh := s.registeredGChatSpokeChannel(); gchatCh != "" {
+							req.Channel = gchatCh
+						}
+					}
+				}
 				if req.Channel == "" {
 					derivedCh, derivErr := messaging.SurfaceToChannel(convResult.Surface)
 					if derivErr != nil {
@@ -1181,13 +1223,13 @@ func (s *Server) resolveAssertedDirectUserRecipient(ctx context.Context, w http.
 // checkDirectThreadIDMatchesDMKey applies the ptone/scion#2211 direct-conversation
 // thread_id check: when the caller supplied a dm:-prefixed thread_id
 // alongside an asserted direct conversation, that thread_id must equal the
-// conversation's own DM key (ExternalRef) — a mismatched dm: thread_id names
-// a different conversation than the one the caller just asserted. A no-op
-// when thread_id is empty (still backfilled elsewhere) or not dm:-prefixed
-// (some other addressing scheme). Shared by both the conversation_ref and
-// the raw conversation_id paths, so the two behave identically.
+// conversation's own DM key (ExternalRef) — a mismatched or whitespace-padded
+// dm: thread_id is rejected. A no-op when thread_id is empty (still backfilled
+// elsewhere) or not dm:-prefixed after trimming whitespace. Shared by both the
+// conversation_ref and the raw conversation_id paths, so the two behave
+// identically.
 func (s *Server) checkDirectThreadIDMatchesDMKey(w http.ResponseWriter, conversationID, externalRef, threadID string) error {
-	if !strings.HasPrefix(threadID, "dm:") {
+	if !strings.HasPrefix(strings.TrimSpace(threadID), "dm:") {
 		return nil
 	}
 	if threadID != externalRef {
@@ -1199,6 +1241,21 @@ func (s *Server) checkDirectThreadIDMatchesDMKey(w http.ResponseWriter, conversa
 		return fmt.Errorf("thread_id does not match DM key")
 	}
 	return nil
+}
+
+// checkGroupThreadIDNotDMKey rejects a dm:-prefixed thread_id when routing to
+// a group conversation. A caller-supplied dm: thread_id is only valid for a
+// matching direct conversation, so rejecting it here ensures plain messages,
+// decisions, secret requests, and command requests all enforce the same rule.
+func (s *Server) checkGroupThreadIDNotDMKey(w http.ResponseWriter, conversationID, threadID string) error {
+	if !strings.HasPrefix(strings.TrimSpace(threadID), "dm:") {
+		return nil
+	}
+	s.messageLog.Warn("supplied dm: thread_id cannot be used with a group conversation",
+		"thread_id", threadID, "conversation_id", conversationID)
+	ValidationError(w, "a dm: thread_id cannot be used with a non-DM conversation",
+		map[string]interface{}{"field": "thread_id"})
+	return fmt.Errorf("dm: thread_id cannot be used with a group conversation")
 }
 
 // handleAgentOutboundMessage handles POST /api/v1/agents/{id}/outbound-message.
@@ -1218,14 +1275,27 @@ func (s *Server) handleAgentOutboundMessage(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "Agents can only send outbound messages as themselves", nil)
 		return
 	}
+	if s.rejectLegacyMessageFields(w, r, legacyPolicyOutboundMessage, apierr.DefaultMaxJSONBodyBytes) {
+		return
+	}
 
 	var payload struct {
 		OutboundMessageRequest
+		LegacyChannel       string         `json:"channel"`
+		LegacyThreadID      string         `json:"thread_id"`
 		LegacyChoices       jsonKeyPresent `json:"choices"`
 		LegacyChoicesUpdate jsonKeyPresent `json:"choices_update"`
 	}
 	if err := readJSON(r, &payload); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+	if payload.LegacyChannel != "" || payload.Channel != "" {
+		writeLegacyMessageFieldError(w, "channel", legacyReplacementChannel)
+		return
+	}
+	if payload.LegacyThreadID != "" || payload.ThreadID != "" {
+		writeLegacyMessageFieldError(w, "thread_id", legacyReplacementThreadID)
 		return
 	}
 	if rejectLegacyChoicesFields(w, bool(payload.LegacyChoices), bool(payload.LegacyChoicesUpdate)) {
@@ -1592,7 +1662,6 @@ func (s *Server) handleAgentOutboundMessage(w http.ResponseWriter, r *http.Reque
 		Urgent:               storeMsg.Urgent,
 		Attachments:          req.Attachments,
 		Channel:              result.Channel,
-		ThreadID:             result.ThreadID,
 		Metadata:             stripClientAttachmentRefs(req.Metadata),
 		ConversationID:       result.ConversationID,
 		ConversationAsserted: result.Asserted,
@@ -1609,7 +1678,6 @@ func (s *Server) handleAgentOutboundMessage(w http.ResponseWriter, r *http.Reque
 	if result.ConvResult != nil && strings.HasPrefix(result.ConvResult.ExternalRef, "dm:") && storeMsg.ThreadID == "" {
 		extRef := result.ConvResult.ExternalRef
 		storeMsg.ThreadID = extRef
-		structuredMsg.ThreadID = extRef
 		// Backfill req.ThreadID so later thread-key guards see the DM key.
 		req.ThreadID = extRef
 
@@ -1690,9 +1758,14 @@ func (s *Server) handleAgentOutboundMessage(w http.ResponseWriter, r *http.Reque
 			return err
 		}
 		// Attachments stored as artifacts are bound now that the row exists
-		// (ptone/scion#4596); one that cannot be bound is left out.
-		boundAttachments = s.bindChatAttachments(storeCtx, artifacts.PrincipalKindAgent, agent.ID, storeMsg.ID,
+		// (ptone/scion#4596); one that cannot be bound is left out and
+		// reported back to the sender in attachment_warnings (ptone/scion#6766).
+		var bindWarnings []AttachmentWarning
+		boundAttachments, bindWarnings = s.bindChatAttachments(storeCtx, artifacts.PrincipalKindAgent, agent.ID, storeMsg.ID,
 			s.bindProject(storeCtx, storeMsg, artifactAttachments), artifactAttachments)
+		if len(bindWarnings) > 0 {
+			attachmentWarnings = append(attachmentWarnings, bindWarnings...)
+		}
 		// Record mention rows before publish: clients refetch the thread
 		// list and its mention dots on the SSE event.
 		s.recordHumanMentions(storeCtx, req.ThreadID, storeMsg.ID, mentionedHumans)
@@ -1960,6 +2033,9 @@ func (s *Server) handleAgentOutboundMessage(w http.ResponseWriter, r *http.Reque
 	} else {
 		outboundLogAttrs = append(outboundLogAttrs, structuredMsg.LogAttrs()...)
 	}
+	if client := logging.RequestClientFromContext(ctx); client != "" {
+		outboundLogAttrs = append(outboundLogAttrs, logging.AttrClient, client)
+	}
 	s.logMessage("outbound message sent", outboundLogAttrs...)
 
 	respBody := map[string]interface{}{
@@ -2081,6 +2157,105 @@ func (s *Server) handleAgentGitHubTokenRefresh(w http.ResponseWriter, r *http.Re
 	// resolved project's installation association, so a refresh can never
 	// reach an installation a create would not.
 	mintProject := resolveGitHubMintProject(ctx, s.store, s, s.projectsLogger(), agent, project)
+	// Optional provider-neutral scope body (e.g. {"scope": {"purpose": "extra_read", "repo": "owner/name"}}).
+	// No body / no scope preserves primary-token refresh behaviour byte-identically.
+	var refreshReq struct {
+		Scope *struct {
+			Purpose string `json:"purpose"`
+			Repo    string `json:"repo"`
+		} `json:"scope,omitempty"`
+	}
+	if r.Body != nil {
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+		if readErr != nil {
+			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "failed to read request body", nil)
+			return
+		}
+		if len(bytes.TrimSpace(bodyBytes)) > 0 {
+			if err := json.Unmarshal(bodyBytes, &refreshReq); err != nil {
+				writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body", nil)
+				return
+			}
+		}
+	}
+
+	if refreshReq.Scope != nil {
+		if refreshReq.Scope.Purpose != "extra_read" {
+			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest,
+				fmt.Sprintf("unsupported refresh-token scope purpose %q", refreshReq.Scope.Purpose), nil)
+			return
+		}
+		if mintProject == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": ErrCodeNotExtraRepo})
+			return
+		}
+		reqRepo := strings.TrimSpace(refreshReq.Scope.Repo)
+		if reqRepo == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": ErrCodeNotExtraRepo})
+			return
+		}
+		// Check whether the requested repo is configured on mintProject before
+		// minting so an unknown repo never triggers an unnecessary mint call.
+		configured := false
+		for _, entry := range mintProject.GitHubExtraRepos {
+			if strings.EqualFold(entry.Repo, reqRepo) && entry.RemovedFromInstallationAt == nil {
+				configured = true
+				break
+			}
+		}
+		if !configured {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": ErrCodeNotExtraRepo})
+			return
+		}
+
+		token, expiry, repos, err := s.MintGitHubAppExtraReadToken(ctx, mintProject)
+		if err != nil {
+			if errors.Is(err, ErrExtraReposDisabled) || errors.Is(err, ErrNoExtraRepos) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": ErrCodeNotExtraRepo})
+				return
+			}
+			statusCode := http.StatusBadGateway
+			errCode := ErrCodeRuntimeError
+			message := "failed to mint GitHub extra-read token"
+			if mintErr, ok := err.(*githubapp.TokenMintError); ok {
+				message = "failed to mint GitHub extra-read token: " + mintErr.Message
+				switch mintErr.ErrorCode {
+				case githubapp.ErrCodePrivateKeyInvalid, githubapp.ErrCodeAppNotFound:
+					statusCode = http.StatusBadGateway
+					errCode = ErrCodeRuntimeError
+				case githubapp.ErrCodeInstallationRevoked, githubapp.ErrCodeInstallationSuspended:
+					statusCode = http.StatusUnprocessableEntity
+					errCode = ErrCodeUnprocessable
+				case githubapp.ErrCodePermissionDenied, githubapp.ErrCodeRepoNotAccessible:
+					statusCode = http.StatusForbidden
+					errCode = ErrCodeForbidden
+				}
+			}
+			writeError(w, statusCode, errCode, message, nil)
+			return
+		}
+		// Confirm the requested repo survived installation/owner filtering.
+		matched := false
+		for _, r := range repos {
+			if strings.EqualFold(r, reqRepo) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": ErrCodeNotExtraRepo})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"token":      token,
+			"expires_at": expiry,
+			"purpose":    "extra_read",
+			"repos":      repos,
+		})
+		return
+	}
+
 	if mintProject == nil {
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest,
 			"project has no GitHub App installation", nil)
@@ -2269,12 +2444,26 @@ type MessageRequest struct {
 	// The primary recipient is automatically excluded from mention fan-out.
 	Mentions []string `json:"mentions,omitempty"`
 
+	// ClientTimezone is an optional IANA time zone name auto-detected by the
+	// sending client (CLI or browser). Used as a fallback for sender_timezone
+	// (marked auto-detected) only when the human sender has no pinned profile
+	// time zone (ptone/scion#10366).
+	ClientTimezone string `json:"client_timezone,omitempty"`
+
 	// Conversation resolution fields (Phase 11).
 	// When Surface and ExternalRef are set, the hub resolves (or creates) a
 	// conversation before dispatching the message.
 	Surface     string `json:"surface,omitempty"`
 	ExternalRef string `json:"external_ref,omitempty"`
 	ParentRef   string `json:"parent_ref,omitempty"`
+	LegacyRef   string `json:"legacy_ref,omitempty"`
+
+	// ThreadRef carries a Google Chat thread resource name
+	// ("spaces/<space>/threads/<thread>") on user-authenticated requests from
+	// scion-chat-app so Google Chat threads keep working after P5d deletes
+	// StructuredMessage.ThreadID.
+	// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+	ThreadRef string `json:"thread_ref,omitempty"`
 }
 
 func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id string) {
@@ -2297,8 +2486,15 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		s.logAgentMessageRefused(ctx, rw.statusCode, id, resolvedAgent, structuredMsg, senderStamped)
 	}()
 
+	if s.rejectLegacyMessageFields(w, r, legacyPolicyAgentMessage, rawTombstonePreAuthMaxBodyBytes) {
+		return
+	}
+
 	var req MessageRequest
 	if !readBoundedAgentJSON(w, r, maxSettingsBodySize, &req) {
+		return
+	}
+	if rejectDecodedLegacyMessageFields(w, req.Plain, req.StructuredMessage) {
 		return
 	}
 	messaging.RecordStep(ctx, "request_parsed")
@@ -2351,10 +2547,34 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	// External chat references name conversations owned by chat
 	// integrations, which authenticate as brokers. Any other caller is
 	// refused before anything is looked up or written.
-	if (req.Surface != "" || req.ExternalRef != "" || req.ParentRef != "") && GetBrokerIdentityFromContext(ctx) == nil {
+	if (req.Surface != "" || req.ExternalRef != "" || req.ParentRef != "" || req.LegacyRef != "") && GetBrokerIdentityFromContext(ctx) == nil {
 		logReferenceRefused(ctx, logging.RequestPath(r), "external chat reference from a caller that is not a chat integration", GetIdentityFromContext(ctx))
-		ValidationError(w, "surface and external_ref are set by chat integrations", nil)
+		ValidationError(w, "surface, external_ref, parent_ref and legacy_ref are set by chat integrations", nil)
 		return
+	}
+
+	// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+	// Narrow scion-chat-app shim: thread_ref is accepted only from
+	// user-authenticated callers, strictly in Google Chat thread format
+	// ("spaces/<space>/threads/<thread>", <=1024 bytes), and is mutually
+	// exclusive with conversation_id and broker inbound fields.
+	if req.ThreadRef != "" {
+		if GetUserIdentityFromContext(ctx) == nil {
+			ValidationError(w, "thread_ref is only accepted from user-authenticated callers", map[string]interface{}{"field": "thread_ref"})
+			return
+		}
+		if req.Surface != "" || req.ExternalRef != "" || req.ParentRef != "" || req.LegacyRef != "" {
+			ValidationError(w, "thread_ref cannot be combined with surface, external_ref, parent_ref, or legacy_ref", map[string]interface{}{"field": "thread_ref"})
+			return
+		}
+		if req.StructuredMessage != nil && req.StructuredMessage.ConversationID != "" {
+			ValidationError(w, "thread_ref cannot be combined with conversation_id", map[string]interface{}{"field": "thread_ref"})
+			return
+		}
+		if !isGoogleChatThreadRef(req.ThreadRef) {
+			ValidationError(w, "thread_ref must be a valid Google Chat thread resource name (spaces/<space>/threads/<thread>)", map[string]interface{}{"field": "thread_ref"})
+			return
+		}
 	}
 
 	// Determine the message content and structured message to forward
@@ -2441,20 +2661,13 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 
 	// Validate the assembled message through the new envelope choke point.
 	// The structuredMsg is still the primary type during the transition;
-	// ValidateLegacyMessage converts internally and validates both old and
+	// ValidateStructured converts internally and validates both old and
 	// new invariants (Phase 7, AC-8).
-	if err := messaging.ValidateLegacyMessage(validationEnvelopeWithAttachmentIDs(structuredMsg, req.AttachmentIDs)); err != nil {
+	if err := messaging.ValidateStructured(validationEnvelopeWithAttachmentIDs(structuredMsg, req.AttachmentIDs)); err != nil {
 		ValidationError(w, err.Error(), nil)
 		return
 	}
 	messaging.RecordStep(ctx, "message_validated")
-
-	// Validate DM key format when the thread_id looks like a DM key.
-	if structuredMsg != nil && structuredMsg.ThreadID != "" &&
-		strings.HasPrefix(structuredMsg.ThreadID, "dm:") && !validDMKey(structuredMsg.ThreadID) {
-		BadRequest(w, "invalid DM key format")
-		return
-	}
 
 	// Cap mentions to avoid oversized responses and wasted server resources (R1).
 	if len(req.Mentions) > messages.MaxMentionRecipients {
@@ -2469,7 +2682,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			ValidationError(w, "attachment_ids are not accepted on group sends; send to each recipient", nil)
 			return
 		}
-		s.handleGroupMessage(w, r, id, structuredMsg, plainMessage, req.Interrupt)
+		s.handleGroupMessage(w, r.WithContext(withClientTimezone(ctx, req.ClientTimezone)), id, structuredMsg, plainMessage, req.Interrupt)
 		return
 	}
 
@@ -2492,38 +2705,12 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	}
 
 	// Ownership check: verify the DM key IDs match the actual participants.
-	// The agent in the DM key must match the target agent; the user must match
-	// the AUTHENTICATED identity (not the client-supplied SenderID, which can
-	// be spoofed).
-	//
-	// parseDMKeyIDs's second slot is always semantically a USER (A25.7 R2):
-	// the authenticated principal must actually be a user, not merely have a
-	// UUID that happens to equal that slot's value — otherwise an agent
-	// sender can name its own UUID there and pass. See the commit history
-	// for the phantom-participant-row rationale.
-	if structuredMsg != nil && structuredMsg.ThreadID != "" &&
-		strings.HasPrefix(structuredMsg.ThreadID, "dm:") {
-		dmAgentID, dmUserID := parseDMKeyIDs(structuredMsg.ThreadID)
-		var authenticatedUserID string
-		isAuthenticatedUser := false
-		if user := GetUserIdentityFromContext(ctx); user != nil {
-			authenticatedUserID = user.ID()
-			isAuthenticatedUser = true
-		} else if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
-			authenticatedUserID = agentIdent.ID()
-		}
-		if !isAuthenticatedUser || dmAgentID != agent.ID || dmUserID != authenticatedUserID {
-			BadRequest(w, "DM thread_id does not match the sender and recipient")
-			return
-		}
-	}
-
 	// The sender of a post with no conversation_id is decided here, by the
 	// conversation key the request derives: after the recipient is loaded
-	// (its project decides) and after the DM key ownership check above, and
-	// before the wake, the phase answers, the broker availability answer, the
-	// chat integration reference and any row (decideKeyedPostSender).
-	if structuredMsg.ConversationID == "" && !s.decideKeyedPostSender(w, r, structuredMsg, agent) {
+	// (its project decides) and before the wake, the phase answers, the
+	// broker availability answer, the chat integration reference and any row
+	// (decideKeyedPostSender).
+	if structuredMsg.ConversationID == "" && !s.decideKeyedPostSender(w, r, req.ThreadRef, agent) {
 		return
 	}
 
@@ -2714,6 +2901,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		}
 	}
 
+	var phase11ConvResult *messaging.ConversationResult
 	if req.Surface != "" && req.ExternalRef != "" {
 		if _, keyErr := deriveBrokerInboundThreadKey(agent.ProjectID, req.ExternalRef); keyErr != nil {
 			messaging.WriteDenialMetrics.Inc("agent_msg.phase11")
@@ -2723,7 +2911,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		convResult, convErr := s.resolveBrokerInboundConversation(
 			ctx, s.messageLog, agent.ProjectID,
 			req.Surface, req.ExternalRef, req.ParentRef, "", agent.ID,
-			structuredMsg.Channel, structuredMsg.ThreadID,
+			structuredMsg.Channel, req.LegacyRef, "",
 		)
 		if convErr != nil {
 			if externalRefOfOtherProject(convErr) {
@@ -2736,6 +2924,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			writeError(w, http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
 			return
 		} else {
+			phase11ConvResult = convResult
 			if structuredMsg.Metadata == nil {
 				structuredMsg.Metadata = make(map[string]string)
 			}
@@ -2832,13 +3021,24 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	// already in flight (starting) is waited for (autoWakeModeOf).
 	autoWakeUser := s.autoWakeModeOf(agent) != autoWakeNone
 	userWake := req.Wake || autoWakeUser
+	wakeStillInitializing := false
 	if autoWakeUser && !senderIsAgent && !delegatedSender && !deferDelivery {
+		if ctx.Err() != nil {
+			WriteAgentDMError(w, requestEndedRefusal().dmError())
+			return
+		}
 		// The hub's own wakes are routine and the sender cannot know about
 		// them: a start already in progress is waited for and delivered
 		// to, instead of keeping the message deferred (wakeOrAwaitStart).
 		// The wait fits in the same write budget as a resume.
 		s.extendWriteDeadlineForDMWake(ctx, w)
-		dmErr, awaitErr := s.wakeOrAwaitStart(ctx, agent)
+		// Detach from client cancellation so a sender that disconnects during
+		// a slow resume does not drop the message after the agent wakes
+		// (ptone/scion#9757).
+		var cancelWakeSend context.CancelFunc
+		ctx, cancelWakeSend = detachDMWakeSend(ctx)
+		defer cancelWakeSend()
+		stillInit, dmErr, awaitErr := s.wakeOrAwaitStart(ctx, agent)
 		if dmErr != nil {
 			WriteAgentDMError(w, dmErr)
 			return
@@ -2847,10 +3047,23 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			WriteAgentDMError(w, startInProgressDMError(agent, awaitErr))
 			return
 		}
+		if stillInit {
+			wakeStillInitializing = true
+		}
 	} else if userWake && !senderIsAgent && !delegatedSender && !deferDelivery {
+		if ctx.Err() != nil {
+			WriteAgentDMError(w, requestEndedRefusal().dmError())
+			return
+		}
 		// The response waits on the resume and the readiness wait: extend
 		// this request's write deadline to cover them (ptone/scion#4178).
 		s.extendWriteDeadlineForDMWake(ctx, w)
+		// Detach from client cancellation so a sender that disconnects during
+		// a slow resume does not drop the message after the agent wakes
+		// (ptone/scion#9757).
+		var cancelWakeSend context.CancelFunc
+		ctx, cancelWakeSend = detachDMWakeSend(ctx)
+		defer cancelWakeSend()
 		wakeResult, wakeErr := s.wakeAgentForDMAuthorized(ctx, agent, s.explicitWakeAuthorize(ctx, GetIdentityFromContext(ctx)))
 		if wakeErr != nil {
 			WriteAgentDMError(w, wakeErr)
@@ -2861,6 +3074,9 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		// deferred, exactly as for a migrating recipient.
 		if wakeResult != nil && wakeResult.Outcome == WakeDeferred {
 			deferDelivery = true
+		}
+		if wakeResult != nil && wakeResult.StillInitializing {
+			wakeStillInitializing = true
 		}
 	}
 
@@ -2908,7 +3124,14 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	// Only tag as "web" when the authenticated user's client type is
 	// actually "web" — CLI and API callers should not be tagged.
 	if structuredMsg.Channel == "" {
-		if user := GetUserIdentityFromContext(ctx); user != nil {
+		if req.ThreadRef != "" {
+			// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+			// Stamp hub-derived channel provenance from the registered Google Chat
+			// spoke so stored messages retain their "via" badge and decision surface.
+			if gchatCh := s.registeredGChatSpokeChannel(); gchatCh != "" {
+				structuredMsg.Channel = gchatCh
+			}
+		} else if user := GetUserIdentityFromContext(ctx); user != nil {
 			if au, ok := user.(*AuthenticatedUser); ok && au.ClientType() == "web" {
 				structuredMsg.Channel = "web"
 			}
@@ -2941,6 +3164,9 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			}
 			logAttrs = append(logAttrs, logged.LogAttrs()...)
 		}
+		if client := logging.RequestClientFromContext(ctx); client != "" {
+			logAttrs = append(logAttrs, logging.AttrClient, client)
+		}
 		s.logMessage("message received for delivery", logAttrs...)
 	}
 
@@ -2950,9 +3176,15 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	// persistedConversationID is the conversation the persisted message
 	// landed in; the response reports it to every sender.
 	var persistedConversationID string
+	// persistedCursor is the opaque eventfeed cursor positioned at the
+	// persisted message's conversation_seq, allocated atomically on insert.
+	var persistedCursor string
 	// artifactWarning reports artifact references not attached on the
 	// non-agent-sender path below (admitMessageArtifacts).
 	var artifactWarning string
+	// userAttachWarnings reports named artifact attachments that could not be
+	// bound on the non-agent-sender path below (ptone/scion#6766).
+	var userAttachWarnings []AttachmentWarning
 	// dispatchMsg (#2257, design auto-offload-large-dm §4.4) is the object
 	// actually rendered a second time and dispatched below; it defaults to
 	// today's structuredMsg (possibly nil) and is only replaced with an
@@ -2993,19 +3225,20 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			humanMsgDispatchState = store.MessageDispatchDeferred
 		}
 		storeMsg := &store.Message{
-			ID:            api.NewUUID(),
-			ProjectID:     agent.ProjectID,
-			Sender:        structuredMsg.Sender,
-			SenderID:      structuredMsg.SenderID,
-			Recipient:     structuredMsg.Recipient,
-			RecipientID:   structuredMsg.RecipientID,
-			Msg:           structuredMsg.Msg,
-			Type:          structuredMsg.Type,
-			Urgent:        structuredMsg.Urgent,
-			Broadcasted:   structuredMsg.Broadcasted,
-			AgentID:       agent.ID,
-			Channel:       structuredMsg.Channel,
-			ThreadID:      structuredMsg.ThreadID,
+			ID:          api.NewUUID(),
+			ProjectID:   agent.ProjectID,
+			Sender:      structuredMsg.Sender,
+			SenderID:    structuredMsg.SenderID,
+			Recipient:   structuredMsg.Recipient,
+			RecipientID: structuredMsg.RecipientID,
+			Msg:         structuredMsg.Msg,
+			Type:        structuredMsg.Type,
+			Urgent:      structuredMsg.Urgent,
+			Broadcasted: structuredMsg.Broadcasted,
+			AgentID:     agent.ID,
+			Channel:     structuredMsg.Channel,
+			// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound (and P5e drops messages.thread_id writes).
+			ThreadID:      req.ThreadRef,
 			DispatchState: humanMsgDispatchState,
 			CreatedAt:     time.Now(),
 		}
@@ -3197,6 +3430,13 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 				Surface:        conv.Surface,
 				DisplayName:    conv.DisplayName,
 			}
+		} else if phase11ConvResult != nil {
+			// Broker-authenticated Phase 11 resolution already resolved or created
+			// the project-scoped external thread conversation (new key or read-only
+			// legacy_ref/thread_id fallback); persist that conversation_id directly
+			// instead of falling through to Phase-5 derivation.
+			convResult = phase11ConvResult
+			storeMsg.ConversationID = phase11ConvResult.ConversationID
 		} else {
 			// B5 SECURITY: derive sender identity for the conversation key
 			// from the authenticated context, never from the message payload.
@@ -3206,7 +3446,8 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			// locally visible and satisfies the security-marker gate.
 			authKind, authID := authenticatedSender(ctx)
 			extRef, kind, projID, deriveErr := messaging.DeriveConversationKey(messaging.KeyInputs{
-				ThreadID:      structuredMsg.ThreadID,
+				// TODO(#9690): remove ThreadID: req.ThreadRef once scion-chat-app moves to broker-authenticated inbound.
+				ThreadID:      req.ThreadRef,
 				ProjectID:     agent.ProjectID,
 				SenderKind:    authKind,
 				SenderID:      authID,
@@ -3223,14 +3464,16 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 				// thread conversation is resolved, so a refused post writes
 				// no row (group_message_mode.go). Every other sender of a
 				// thread post was decided by decideKeyedPostSender.
-				if kind == "group" && authKind == "agent" {
-					sender, ok := s.loadGroupPostSender(ctx, w, authID)
-					if !ok {
-						return
-					}
-					threadPostSender = sender
-					if !s.precheckThreadGroupPost(ctx, w, sender, agent.ProjectID, extRef, structuredMsg.ThreadID, "") {
-						return
+				if kind == "group" {
+					if authKind == "agent" {
+						sender, ok := s.loadGroupPostSender(ctx, w, authID)
+						if !ok {
+							return
+						}
+						threadPostSender = sender
+						if !s.precheckThreadGroupPost(ctx, w, sender, agent.ProjectID, extRef, "", "") {
+							return
+						}
 					}
 				}
 				var keyOpts []messaging.ConversationByKeyOption
@@ -3265,6 +3508,25 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		if convResult != nil && storeMsg.ConversationID == "" {
 			storeMsg.ConversationID = convResult.ConversationID
 		}
+		// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+		// Record reply affinity to the server-registered chat-app spoke (never
+		// from client input) so subsequent agent user-DM replies route back to
+		// scion-chat-app.
+		if req.ThreadRef != "" {
+			if user := GetUserIdentityFromContext(ctx); user != nil {
+				if gchatCh := s.registeredGChatSpokeChannel(); gchatCh != "" {
+					s.mu.RLock()
+					wcsAff := s.webChatStore
+					s.mu.RUnlock()
+					if wcsAff != nil {
+						if err := wcsAff.RecordChannel(ctx, user.ID(), agent.ProjectID, agent.ID, gchatCh, storeMsg.CreatedAt); err != nil {
+							s.messageLog.Warn("Failed to record chat-app reply affinity",
+								"user_id", user.ID(), "agent_id", agent.ID, "channel", gchatCh, "error", err)
+						}
+					}
+				}
+			}
+		}
 		messaging.RecordStep(ctx, "conversation_resolved")
 		if convResult != nil {
 			if err := messaging.ValidateAttributed(storeMsg.ConversationID); err != nil {
@@ -3298,7 +3560,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			}
 		}
 		// Always log divergence — even when convResult is nil, that is a divergence signal.
-		oldRouting := messaging.OldRoutingFromMessage(structuredMsg.SenderID, agent.ID, structuredMsg.ThreadID)
+		oldRouting := messaging.OldRoutingFromMessage(structuredMsg.SenderID, agent.ID, storeMsg.ThreadID)
 		convID := ""
 		actualRef := ""
 		if convResult != nil {
@@ -3321,7 +3583,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		// off the request path with its own deadline.
 		messaging.GoConsistencyCheck(messaging.ConsistencyInput{
 			Store: s.store, Log: s.messageLog, MessageID: storeMsg.ID, ConversationID: convID,
-			ThreadID: structuredMsg.ThreadID, SenderID: structuredMsg.SenderID, RecipientID: agent.ID,
+			ThreadID: storeMsg.ThreadID, SenderID: structuredMsg.SenderID, RecipientID: agent.ID,
 		}, func(ctx context.Context, in messaging.ConsistencyInput) {
 			if consistent := messaging.CheckConversationConsistency(ctx, in.Store, in.MessageID, in.ConversationID, in.ThreadID, in.SenderID, in.RecipientID, in.Log); !consistent {
 				in.Log.Warn("DEF-3: conversation consistency mismatch (structured agent message)",
@@ -3372,7 +3634,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 				ConvResult:     convResult,
 				Asserted:       structuredMsg.ConversationID != "" && storeMsg.ConversationID == structuredMsg.ConversationID,
 				Channel:        structuredMsg.Channel,
-				ThreadID:       structuredMsg.ThreadID,
+				ThreadID:       storeMsg.ThreadID,
 				ProjectID:      agent.ProjectID,
 				GroupID:        groupID,
 				Wake:           req.Wake,
@@ -3393,9 +3655,8 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 
 			// Review round 2 finding #2 (see registerGroupPrimary): the
 			// primary recipient `agent` was dispatched above via
-			// ExecuteAgentDM and must be registered on a thread-derived
-			// group — this is the agent-sender path (scion message
-			// --thread-id between agents).
+			// ExecuteAgentDM and must be registered on a group
+			// conversation — this is the agent-sender path.
 			if s.registerGroupPrimary(ctx, groupConversationID, agent) {
 				dmResult.copyAdmission.RecordAcknowledgedRegistration(agent.ID)
 			}
@@ -3449,6 +3710,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			_ = json.NewEncoder(w).Encode(MessageDeliveryResponse{
 				MessageID:      dmResult.MessageID,
 				Status:         deliveryStatus,
+				Held:           dmResult.Held,
 				Agent:          agent.Slug,
 				AgentPhase:     agent.Phase,
 				MentionResults: mentionResults,
@@ -3458,6 +3720,15 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 				AttachmentWarnings: dmResult.AttachmentWarnings,
 				ArtifactWarning:    dmResult.ArtifactWarning,
 			})
+			return
+		}
+
+		// Refuse before persisting if the hub began shutting down while the
+		// request was in flight (auth, conversation resolution, wake), so the
+		// caller gets a retryable 503 with no persisted row instead of
+		// persisting a row that dispatchShutdownGate would reject.
+		if s.ShuttingDown() {
+			writeShuttingDown(w)
 			return
 		}
 
@@ -3479,8 +3750,9 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		// envelope rendered below tells the agent that a project visitor
 		// sent it.
 		structuredMsg.Metadata = stampVisitorSender(structuredMsg.Metadata, GetIdentityFromContext(ctx))
-		// A human sender's profile time zone travels with the message.
-		structuredMsg.Metadata = s.stampSenderTimezone(ctx, structuredMsg.Metadata, structuredMsg.Sender, structuredMsg.SenderID)
+		// A human sender's time zone (pinned profile zone or validated client zone)
+		// travels with the message.
+		structuredMsg.Metadata = s.stampSenderTimezone(ctx, structuredMsg.Metadata, structuredMsg.Sender, structuredMsg.SenderID, req.ClientTimezone)
 
 		if err := s.store.CreateMessage(ctx, storeMsg); err != nil {
 			s.messageLog.Error("Failed to persist message", "error", err)
@@ -3493,6 +3765,9 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		} else {
 			persistedMsgID = storeMsg.ID
 			persistedConversationID = storeMsg.ConversationID
+			if storeMsg.ConversationID != "" && storeMsg.ConversationSeq > 0 {
+				persistedCursor = string(eventfeed.EncodeCursor(storeMsg.ConversationID, storeMsg.ConversationSeq))
+			}
 			if delegatedSender {
 				s.recordAdmittedH2PolicyDecisions(ctx, &delegatedPolicyRes, persistedMsgID)
 			}
@@ -3501,7 +3776,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			// stored message and delivered into the agent's home
 			// (ptone/scion#4596). An unpersisted message binds nothing.
 			if user := GetUserIdentityFromContext(ctx); user != nil && len(attachRefs) > 0 {
-				boundUserAttachments = s.bindChatAttachments(ctx, artifacts.PrincipalKindUser, user.ID(), storeMsg.ID,
+				boundUserAttachments, userAttachWarnings = s.bindChatAttachments(ctx, artifacts.PrincipalKindUser, user.ID(), storeMsg.ID,
 					s.bindProject(ctx, storeMsg, attachRefs), attachRefs)
 				structuredMsg.AttachmentDeliveries = attachmentDeliveries(storeMsg.ID, boundUserAttachments)
 			}
@@ -3513,7 +3788,11 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			// Publish SSE event so connected browser clients can update the
 			// per-agent conversation view in real time — mirrors the agent→user
 			// publish path in handleAgentOutboundMessage.
-			s.events.PublishUserMessage(ctx, storeMsg, boundUserAttachments, recordedRefs)
+			var chatOpts []ChatEventOption
+			if convResult != nil && convResult.Kind != "" {
+				chatOpts = append(chatOpts, WithChatConversationKind(convResult.Kind))
+			}
+			s.events.PublishUserMessage(ctx, storeMsg, boundUserAttachments, recordedRefs, chatOpts...)
 			messaging.RecordStep(ctx, "sse_published")
 		}
 
@@ -3522,13 +3801,16 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		// The attachments delivered with this message are planned for the
 		// agent once, before any render (ptone/scion#4596).
 		s.applyAttachmentPlan(ctx, agent, structuredMsg)
+		firstDelivery := false
 		if persistedMsgID != "" {
+			firstDelivery = isFirstDeliveryForAgent(ctx, s.store, agent, storeMsg.ID)
 			structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-				MessageID:  storeMsg.ID,
-				ConvResult: convResult,
-				Msg:        structuredMsg,
-				CreatedAt:  storeMsg.CreatedAt,
-				Plan:       structuredMsg.AttachmentPlan,
+				MessageID:     storeMsg.ID,
+				ConvResult:    convResult,
+				Msg:           structuredMsg,
+				CreatedAt:     storeMsg.CreatedAt,
+				Plan:          structuredMsg.AttachmentPlan,
+				FirstDelivery: firstDelivery,
 			})
 		}
 
@@ -3556,11 +3838,12 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			}, pol)
 			if off.Offloaded {
 				deliverMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-					MessageID:  storeMsg.ID,
-					ConvResult: convResult,
-					Msg:        deliverMsg,
-					CreatedAt:  storeMsg.CreatedAt,
-					Plan:       deliverMsg.AttachmentPlan,
+					MessageID:     storeMsg.ID,
+					ConvResult:    convResult,
+					Msg:           deliverMsg,
+					CreatedAt:     storeMsg.CreatedAt,
+					Plan:          deliverMsg.AttachmentPlan,
+					FirstDelivery: firstDelivery,
 				})
 				dispatchMsg = deliverMsg
 			}
@@ -3592,6 +3875,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	// notify subscription is independent of whether this specific message
 	// reached the migrating primary. Gating them here silently dropped both
 	// with no way for the sender to tell.
+	var heldDelivery bool
 	if !deferDelivery {
 		// Managed agent path: deliver message directly via backend, bypass broker.
 		if isManagedAgentRuntime(agent.Runtime) {
@@ -3642,6 +3926,13 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			dispatchCtx := ctx
 			if persistedMsgID != "" {
 				dispatchCtx = withDispatchMessageID(ctx, persistedMsgID)
+				// The request was admitted before shutdown and its row is
+				// already persisted; allow this in-flight dispatch to finish
+				// during HTTP drain rather than failing at dispatchShutdownGate.
+				dispatchCtx = withShutdownDrainDispatch(dispatchCtx)
+			} else if s.ShuttingDown() {
+				writeShuttingDown(w)
+				return
 			}
 			retryCtx, retryCancel := context.WithTimeout(dispatchCtx, 30*time.Second)
 			defer retryCancel()
@@ -3650,12 +3941,26 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 			if !delegatedSender {
 				retryOpts = append(retryOpts, withSyncAutoWakeHook(func(_ context.Context, target *store.Agent) (context.Context, context.CancelFunc, error) {
 					s.extendWriteDeadlineForDMWake(ctx, w)
-					wctx, wcancel := context.WithTimeout(ctx, scheduledWakeBudget)
+					wctx, wcancel := dispatchContext(ctx, scheduledWakeBudget)
 					defer wcancel()
 					if err := s.syncWakeForDM(wctx, target, req.Wake, GetIdentityFromContext(ctx)); err != nil {
-						return nil, nil, err
+						if errors.Is(err, errWakeStillInitializing) {
+							if persistedMsgID != "" {
+								holdCtx, holdCancel := dispatchContext(dispatchCtx, 30*time.Second)
+								heldAfterWake, holdErr := s.holdMessageAwaitingReady(holdCtx, target, persistedMsgID, nil)
+								holdCancel()
+								if holdErr != nil {
+									return nil, nil, holdErr
+								}
+								if heldAfterWake {
+									return nil, nil, errHeldAfterAutoWake
+								}
+							}
+						} else {
+							return nil, nil, err
+						}
 					}
-					newCtx, newCancel := context.WithTimeout(dispatchCtx, 30*time.Second)
+					newCtx, newCancel := dispatchContext(dispatchCtx, 30*time.Second)
 					if err := s.refreshHoldLaunchAfterWake(newCtx, target, persistedMsgID, nil); err != nil {
 						newCancel()
 						return nil, nil, err
@@ -3664,9 +3969,16 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 				}))
 			}
 
-			if _, err := s.holdOrDispatch(retryCtx, agent, persistedMsgID, nil, func() error {
-				return dispatchWithBrokerRetry(retryCtx, s.deliveryMarker(), nil, dispatcher, agent, dispatchMsg.Msg, req.Interrupt, dispatchMsg, retryOpts...)
-			}); err != nil {
+			var dispatchErr error
+			if wakeStillInitializing && persistedMsgID != "" {
+				heldDelivery, dispatchErr = s.holdMessageAwaitingReady(retryCtx, agent, persistedMsgID, nil)
+			}
+			if !heldDelivery && dispatchErr == nil {
+				heldDelivery, dispatchErr = s.holdOrDispatch(retryCtx, agent, persistedMsgID, nil, func() error {
+					return dispatchWithBrokerRetry(retryCtx, s.deliveryMarker(), nil, dispatcher, agent, dispatchMsg.Msg, req.Interrupt, dispatchMsg, retryOpts...)
+				})
+			}
+			if err := dispatchErr; err != nil {
 				var wakeRefused *errAutoWakeRefused
 				if errors.As(err, &wakeRefused) && wakeRefused.dmErr != nil {
 					if persistedMsgID != "" {
@@ -3700,7 +4012,9 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 						s.messageLog.Error("Failed to mark message as failed", "id", persistedMsgID, "error", markErr)
 					}
 				}
-				if errors.Is(err, ErrBrokerTimeout) {
+				if errors.Is(err, ErrHubShuttingDown) {
+					writeShuttingDownWithMessageID(w, persistedMsgID)
+				} else if errors.Is(err, ErrBrokerTimeout) {
 					GatewayTimeout(w, "Broker unreachable after 30s deadline")
 				} else if isBrokerAgentNotFound(err) {
 					// The broker answered that the agent has no running
@@ -3789,7 +4103,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	// applies its own migration gate per mentioned recipient.
 	var mentionResults []messages.MentionResult
 	if len(req.Mentions) > 0 && structuredMsg != nil {
-		mentionResults = s.processMentions(ctx, req.Mentions, agent, structuredMsg, mentionParticipantGroupID, groupConversationThreadKey)
+		mentionResults = s.processMentions(withClientTimezone(ctx, req.ClientTimezone), req.Mentions, agent, structuredMsg, mentionParticipantGroupID, groupConversationThreadKey)
 	}
 
 	// Every sender learns the conversation its message landed in, so it
@@ -3801,15 +4115,17 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(MessageDeliveryResponse{
-			MessageID:       persistedMsgID,
-			Status:          "deferred",
-			Agent:           agent.Slug,
-			AgentPhase:      agent.Phase,
-			MentionResults:  mentionResults,
-			Deferred:        s.deferredReason(agent),
-			ArtifactWarning: artifactWarning,
-			ConversationID:  persistedConversationID,
-			ConversationKey: visitorConvKey,
+			MessageID:          persistedMsgID,
+			Status:             "deferred",
+			Agent:              agent.Slug,
+			AgentPhase:         agent.Phase,
+			MentionResults:     mentionResults,
+			Deferred:           s.deferredReason(agent),
+			AttachmentWarnings: userAttachWarnings,
+			ArtifactWarning:    artifactWarning,
+			ConversationID:     persistedConversationID,
+			Cursor:             persistedCursor,
+			ConversationKey:    visitorConvKey,
 		})
 		return
 	}
@@ -3817,14 +4133,17 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(MessageDeliveryResponse{
-		MessageID:       persistedMsgID,
-		Status:          deliveryStatus,
-		Agent:           agent.Slug,
-		AgentPhase:      agent.Phase,
-		MentionResults:  mentionResults,
-		ArtifactWarning: artifactWarning,
-		ConversationID:  persistedConversationID,
-		ConversationKey: visitorConvKey,
+		MessageID:          persistedMsgID,
+		Status:             deliveryStatus,
+		Held:               heldDelivery,
+		Agent:              agent.Slug,
+		AgentPhase:         agent.Phase,
+		MentionResults:     mentionResults,
+		AttachmentWarnings: userAttachWarnings,
+		ArtifactWarning:    artifactWarning,
+		ConversationID:     persistedConversationID,
+		Cursor:             persistedCursor,
+		ConversationKey:    visitorConvKey,
 	})
 }
 
@@ -3832,6 +4151,7 @@ func (s *Server) handleAgentMessage(w http.ResponseWriter, r *http.Request, id s
 type MessageDeliveryResponse struct {
 	MessageID      string                   `json:"message_id"`
 	Status         string                   `json:"status"`
+	Held           bool                     `json:"held,omitempty"`
 	Agent          string                   `json:"agent"`
 	AgentPhase     string                   `json:"agent_phase"`
 	MentionResults []messages.MentionResult `json:"mention_results,omitempty"`
@@ -3851,6 +4171,9 @@ type MessageDeliveryResponse struct {
 	// the sender can reply into it. Omitted only when the message was not
 	// recorded in a conversation.
 	ConversationID string `json:"conversation_id,omitempty"`
+	// Cursor is the opaque eventfeed cursor positioned at this message's
+	// conversation_seq, allocated atomically with persistence.
+	Cursor string `json:"cursor,omitempty"`
 	// ConversationKey is set only for a project visitor sender
 	// (ptone/scion#4603): the visitor's DM key with the agent
 	// (dm:agent:<agentId>:user:<visitorId>), which the visitor DM read
@@ -3899,8 +4222,9 @@ func (s *Server) handleGroupMessage(w http.ResponseWriter, r *http.Request, anch
 	// dispatched. Every `agentMsg := *msg` copy below aliases msg.Metadata's
 	// map, so stripping it once here covers all of them.
 	msg.Metadata = messaging.StripReservedMetadata(msg.Metadata)
-	// A human sender's profile time zone travels with every member's copy.
-	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID)
+	// A human sender's time zone (pinned profile zone or validated client zone)
+	// travels with every member's copy.
+	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID, clientTimezoneFromContext(ctx))
 
 	recipients, err := messages.ParseGroupRecipient(msg.Recipient)
 	if err != nil {
@@ -3954,6 +4278,11 @@ func (s *Server) handleGroupMessage(w http.ResponseWriter, r *http.Request, anch
 		recipientStrs[i] = r.String()
 	}
 	recipientsSet := messages.FormatGroupRecipients(msg.Sender, recipientStrs)
+
+	if s.ShuttingDown() {
+		writeShuttingDown(w)
+		return
+	}
 
 	groupID := api.NewUUID()
 	results := make([]GroupMessageRecipientResult, len(recipients))
@@ -4137,10 +4466,11 @@ func (s *Server) handleGroupMessage(w http.ResponseWriter, r *http.Request, anch
 			// each naming a different DM conversation.
 			if persisted {
 				agentMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-					MessageID:  storeMsg.ID,
-					ConvResult: convResult,
-					Msg:        &agentMsg,
-					CreatedAt:  storeMsg.CreatedAt,
+					MessageID:     storeMsg.ID,
+					ConvResult:    convResult,
+					Msg:           &agentMsg,
+					CreatedAt:     storeMsg.CreatedAt,
+					FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, storeMsg.ID),
 				})
 			}
 
@@ -4170,7 +4500,7 @@ func (s *Server) handleGroupMessage(w http.ResponseWriter, r *http.Request, anch
 			// post-acceptance broker failure is reported against this row.
 			groupDispatchCtx := ctx
 			if persisted {
-				groupDispatchCtx = withDispatchMessageID(ctx, storeMsg.ID)
+				groupDispatchCtx = withShutdownDrainDispatch(withDispatchMessageID(ctx, storeMsg.ID))
 			}
 			retryCtx, retryCancel := context.WithTimeout(groupDispatchCtx, 30*time.Second)
 			groupMsgID := ""
@@ -4396,6 +4726,11 @@ type BroadcastMessageRequest struct {
 	// AttachmentIDs is refused on a broadcast (ptone/scion#4596): an
 	// attachment binds to one message. Declared so the refusal is explicit.
 	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	// ClientTimezone is an optional IANA time zone name auto-detected by the
+	// sending client (CLI or browser). Used as a fallback for sender_timezone
+	// (marked auto-detected) only when the human sender has no pinned profile
+	// time zone (ptone/scion#10366).
+	ClientTimezone string `json:"client_timezone,omitempty"`
 }
 
 // handleProjectBroadcast handles POST /api/v1/projects/{projectId}/broadcast.
@@ -4456,13 +4791,18 @@ func (s *Server) handleProjectBroadcast(w http.ResponseWriter, r *http.Request, 
 	// before decoding, so no sender is stamped, no target is computed and
 	// nothing is published.
 	if s.rejectRetiredRawMessageBody(w, r, rawIngressBroadcast,
-		agentKeysAuditTarget{ProjectID: projectID}, "", rawTombstonePreAuthMaxBodyBytes, "structured_message") {
+		agentKeysAuditTarget{ProjectID: projectID}, "", apierr.DefaultMaxJSONBodyBytes, "structured_message") {
+		return
+	}
+	if s.rejectLegacyMessageFields(w, r, legacyPolicyBroadcast, apierr.DefaultMaxJSONBodyBytes) {
 		return
 	}
 
 	var req BroadcastMessageRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if rejectDecodedLegacyMessageFields(w, false, req.StructuredMessage) {
 		return
 	}
 	if len(req.AttachmentIDs) > 0 {
@@ -4478,7 +4818,8 @@ func (s *Server) handleProjectBroadcast(w http.ResponseWriter, r *http.Request, 
 		ValidationError(w, fmt.Sprintf("channel %q is reserved for internal use", req.StructuredMessage.Channel), nil)
 		return
 	}
-	// Strip client-supplied Conversation (hub-populated for outbound plugin delivery only).
+	// Strip client-supplied Channel and Conversation (hub-populated for outbound plugin delivery only).
+	req.StructuredMessage.Channel = ""
 	req.StructuredMessage.Conversation = nil
 	// A broadcast carries text: attachment ids are refused above, and the
 	// messages store accepts an empty body (attachment-only chat messages,
@@ -4626,17 +4967,23 @@ func (s *Server) handleProjectBroadcast(w http.ResponseWriter, r *http.Request, 
 	proxy := s.GetMessageBrokerProxy()
 	if proxy == nil {
 		// No broker configured — use direct fan-out with pre-filtered list.
-		if !s.broadcastDirect(w, r, projectID, req.StructuredMessage, req.Interrupt, runningAgents) {
+		if !s.broadcastDirect(w, r.WithContext(withClientTimezone(ctx, req.ClientTimezone)), projectID, req.StructuredMessage, req.Interrupt, runningAgents) {
 			return
 		}
 	} else {
 		// Phase 3 msg-authz: Broker is available. PublishBroadcast fans out to
 		// ALL subscribed agents, which bypasses our per-recipient filter. Instead,
 		// publish per-agent messages through the broker for each authorized agent.
+		// Resolve the sender time zone once and attach it via hub-internal
+		// json:"-" fields so deliverToAgent re-applies it after stripping
+		// untrusted metadata from the bus (ptone/scion#6917).
+		senderTZ, senderTZSource := s.resolveSenderTimezone(ctx, req.StructuredMessage.Sender, req.StructuredMessage.SenderID, req.ClientTimezone)
 		for _, agent := range runningAgents {
 			agentMsg := *req.StructuredMessage
 			agentMsg.Recipient = "agent:" + agent.Slug
 			agentMsg.RecipientID = agent.ID
+			agentMsg.HubStampedSenderTimezone = senderTZ
+			agentMsg.HubStampedSenderTimezoneSource = senderTZSource
 			if err := proxy.PublishMessage(ctx, projectID, &agentMsg); err != nil {
 				s.messageLog.Error("Failed to publish filtered broadcast to agent",
 					"agent_id", agent.ID, "agent_slug", agent.Slug, "error", err)
@@ -4681,6 +5028,10 @@ func (s *Server) writeBroadcastResponse(w http.ResponseWriter, total, targeted, 
 // (already excluding the sender) from the same ListAgents query used for targeting counts.
 // Returns true on success (caller writes 202 response), false if an error response was written.
 func (s *Server) broadcastDirect(w http.ResponseWriter, r *http.Request, projectID string, msg *messages.StructuredMessage, interrupt bool, runningAgents []store.Agent) bool {
+	if s.ShuttingDown() {
+		writeShuttingDown(w)
+		return false
+	}
 	ctx := r.Context()
 	dispatcher := s.GetDispatcher()
 	if dispatcher == nil {
@@ -4694,8 +5045,9 @@ func (s *Server) broadcastDirect(w http.ResponseWriter, r *http.Request, project
 	// map, so stripping it once here covers all of them. No offload here —
 	// broadcast rows have no ConversationID (design §10 P4 site 2).
 	msg.Metadata = messaging.StripReservedMetadata(msg.Metadata)
-	// A human sender's profile time zone travels with every copy.
-	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID)
+	// A human sender's time zone (pinned profile zone or validated client zone)
+	// travels with every copy.
+	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID, clientTimezoneFromContext(ctx))
 
 	for _, agent := range runningAgents {
 		if isShellAgent(&agent) {
@@ -4748,10 +5100,11 @@ func (s *Server) broadcastDirect(w http.ResponseWriter, r *http.Request, project
 			renderID = storeMsg.ID
 		}
 		agentMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-			MessageID:  renderID,
-			ConvResult: nil,
-			Msg:        &agentMsg,
-			CreatedAt:  storeMsg.CreatedAt,
+			MessageID:     renderID,
+			ConvResult:    nil,
+			Msg:           &agentMsg,
+			CreatedAt:     storeMsg.CreatedAt,
+			FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, &agent, renderID),
 		})
 
 		// ptone/scion#1839: carry the per-agent persisted message ID
@@ -4760,7 +5113,7 @@ func (s *Server) broadcastDirect(w http.ResponseWriter, r *http.Request, project
 		// no row would point the broker's report at nothing.
 		broadcastDispatchCtx := ctx
 		if persisted {
-			broadcastDispatchCtx = withDispatchMessageID(ctx, storeMsg.ID)
+			broadcastDispatchCtx = withShutdownDrainDispatch(withDispatchMessageID(ctx, storeMsg.ID))
 		}
 		retryCtx, retryCancel := context.WithTimeout(broadcastDispatchCtx, 30*time.Second)
 		broadcastMsgID := ""
@@ -4984,14 +5337,10 @@ func (s *Server) processMentions(ctx context.Context, mentionSlugs []string, pri
 		mentionMsg.SenderID = originalMsg.SenderID
 		mentionMsg.RecipientID = mentionAgent.ID
 		mentionMsg.Channel = originalMsg.Channel
-		// A mention row's thread key comes only from the verified group
-		// conversation (if any); the primary message's thread_id is never
-		// copied onto it.
-		mentionMsg.ThreadID = groupConversationThreadKey
 		// #2257 P2: strip on this copy too (U5(a) row), even though
 		// NewMention's own metadata never carries client input today.
 		mentionMsg.Metadata = messaging.StripReservedMetadata(mentionMsg.Metadata)
-		mentionMsg.Metadata = s.stampSenderTimezone(ctx, mentionMsg.Metadata, mentionMsg.Sender, mentionMsg.SenderID)
+		mentionMsg.Metadata = s.stampSenderTimezone(ctx, mentionMsg.Metadata, mentionMsg.Sender, mentionMsg.SenderID, clientTimezoneFromContext(ctx))
 
 		// Migration gate (design agent-reincarnate §3.7, R3 p2a-r1 review):
 		// a mentioned agent is a recipient in its own right, independent of
@@ -5064,7 +5413,7 @@ func (s *Server) processMentions(ctx context.Context, mentionSlugs []string, pri
 			Type:           mentionMsg.Type,
 			AgentID:        mentionAgent.ID,
 			Channel:        mentionMsg.Channel,
-			ThreadID:       mentionMsg.ThreadID,
+			ThreadID:       groupConversationThreadKey,
 			ConversationID: mentionConvID,
 			DispatchState:  mentionDispatchState,
 			CreatedAt:      time.Now(),
@@ -5097,10 +5446,11 @@ func (s *Server) processMentions(ctx context.Context, mentionSlugs []string, pri
 		// for Phase 9b.
 		if persisted {
 			mentionMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-				MessageID:  storeMsg.ID,
-				ConvResult: nil,
-				Msg:        mentionMsg,
-				CreatedAt:  storeMsg.CreatedAt,
+				MessageID:     storeMsg.ID,
+				ConvResult:    nil,
+				Msg:           mentionMsg,
+				CreatedAt:     storeMsg.CreatedAt,
+				FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, mentionAgent, storeMsg.ID),
 			})
 		}
 
@@ -5219,11 +5569,11 @@ func (s *Server) processMentions(ctx context.Context, mentionSlugs []string, pri
 //
 // It runs before every other answer that depends on the recipient, so a
 // refused sender cannot tell this agent from an unknown one by the answer.
-func (s *Server) decideKeyedPostSender(w http.ResponseWriter, r *http.Request, msg *messages.StructuredMessage, agent *store.Agent) bool {
+func (s *Server) decideKeyedPostSender(w http.ResponseWriter, r *http.Request, threadID string, agent *store.Agent) bool {
 	ctx := r.Context()
 	authKind, authID := authenticatedSender(ctx)
 	_, kind, _, err := messaging.DeriveConversationKey(messaging.KeyInputs{
-		ThreadID:      msg.ThreadID,
+		ThreadID:      threadID,
 		ProjectID:     agent.ProjectID,
 		SenderKind:    authKind,
 		SenderID:      authID,
@@ -5236,10 +5586,10 @@ func (s *Server) decideKeyedPostSender(w http.ResponseWriter, r *http.Request, m
 		// unreachable through the ent store, where project_id is a
 		// required edge of the agent schema. Such a thread post is refused
 		// for every sender kind, without evaluating the empty project. Any
-		// other failure is a direct key (a dm: thread_id, or the sender and
-		// recipient pair), which is not a post into a project's
-		// conversation and is refused during conversation resolution.
-		if msg.ThreadID != "" && !strings.HasPrefix(msg.ThreadID, "dm:") {
+		// other failure is a direct key (the sender and recipient pair),
+		// which is not a post into a project's conversation and is refused
+		// during conversation resolution.
+		if threadID != "" && !strings.HasPrefix(threadID, "dm:") {
 			s.refuseKeyedPostAsNotFound(w, r, agent.ProjectID, "thread post: conversation key not derived")
 			return false
 		}

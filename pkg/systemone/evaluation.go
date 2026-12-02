@@ -16,7 +16,10 @@ package systemone
 
 import (
 	"context"
+	"maps"
+	"slices"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/systemone/metrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/systemone/provider"
 	"github.com/GoogleCloudPlatform/scion/pkg/systemone/runtime"
 )
@@ -97,10 +100,40 @@ func ProjectIDFromContext(ctx context.Context) string {
 	return runtime.EvalProjectIDFromContext(ctx)
 }
 
+// WithHubScopedCredentialsOnly marks ctx so the System One runtime refuses any
+// instance whose credential resolution can consult a project-scoped secret,
+// failing closed with no_eligible_instance before credential resolution.
+func WithHubScopedCredentialsOnly(ctx context.Context) context.Context {
+	return runtime.WithHubScopedCredentialsOnly(ctx)
+}
+
+// HubScopedCredentialsOnlyFromContext reports whether ctx requires
+// hub-scoped-only credentials via WithHubScopedCredentialsOnly.
+func HubScopedCredentialsOnlyFromContext(ctx context.Context) bool {
+	return runtime.HubScopedCredentialsOnlyFromContext(ctx)
+}
+
 // EvaluationFrom extracts the *Evaluation provenance record from err via
 // errors.As, traversing any outer error wrapping (runtime-design §5, P1 brief §5).
 func EvaluationFrom(err error) (*Evaluation, bool) {
 	return runtime.EvaluationFrom(err)
+}
+
+// PortableMetricDecl aliases metrics.PortableMetricDecl so consumers like
+// pkg/messagepolicy can read the authoritative portable metric table via
+// pkg/systemone without adding extra subpackage imports.
+type PortableMetricDecl = metrics.PortableMetricDecl
+
+// PortableMetricDecls returns the authoritative list of Scion-computed portable
+// metrics (delegates to metrics.PortableMetricDecls).
+func PortableMetricDecls() []PortableMetricDecl {
+	return metrics.PortableMetricDecls()
+}
+
+// LookupPortableMetricDecl looks up a portable metric declaration by name
+// (delegates to metrics.LookupPortableMetricDecl).
+func LookupPortableMetricDecl(name string) (PortableMetricDecl, bool) {
+	return metrics.LookupPortableMetricDecl(name)
 }
 
 // RetryableLater reports whether a consumer-level deferred retry (such as a
@@ -108,4 +141,82 @@ func EvaluationFrom(err error) (*Evaluation, bool) {
 // (runtime-design §6.3).
 func RetryableLater(reason provider.FailReason) bool {
 	return reason.RetryableLater()
+}
+
+// CloneEvaluation returns an alias-free deep copy of src, preserving all fields
+// including EvalID, Rule, Usage, Auth, Answers, Uncertainty, Notes, Attempts,
+// and Input.Fields. Returns nil when src is nil.
+func CloneEvaluation(src *Evaluation) *Evaluation {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Rule.ElementIndex != nil {
+		idx := *src.Rule.ElementIndex
+		cp.Rule.ElementIndex = &idx
+	}
+	if src.Usage != nil {
+		u := *src.Usage
+		cp.Usage = &u
+	}
+	if src.Auth != nil {
+		authCp := *src.Auth
+		if src.Auth.SecretRef != nil {
+			sr := *src.Auth.SecretRef
+			authCp.SecretRef = &sr
+		}
+		if src.Auth.Scopes != nil {
+			authCp.Scopes = slices.Clone(src.Auth.Scopes)
+		}
+		cp.Auth = &authCp
+	}
+	if src.Answers != nil {
+		cp.Answers = make(map[string]AnswerRecord, len(src.Answers))
+		for k, ans := range src.Answers {
+			ansCp := ans
+			if ans.Bool != nil {
+				v := *ans.Bool
+				ansCp.Bool = &v
+			}
+			if ans.Choice != nil {
+				v := *ans.Choice
+				ansCp.Choice = &v
+			}
+			if ans.Level != nil {
+				v := *ans.Level
+				ansCp.Level = &v
+			}
+			if ans.ExpectedIndex != nil {
+				v := *ans.ExpectedIndex
+				ansCp.ExpectedIndex = &v
+			}
+			if ans.Distribution != nil {
+				ansCp.Distribution = make(map[string]float64, len(ans.Distribution))
+				maps.Copy(ansCp.Distribution, ans.Distribution)
+			}
+			if ans.Metrics != nil {
+				ansCp.Metrics = maps.Clone(ans.Metrics)
+			}
+			if ans.NativeMetrics != nil {
+				ansCp.NativeMetrics = maps.Clone(ans.NativeMetrics)
+			}
+			if ans.Notes != nil {
+				ansCp.Notes = slices.Clone(ans.Notes)
+			}
+			cp.Answers[k] = ansCp
+		}
+	}
+	if src.Uncertainty != nil {
+		cp.Uncertainty = slices.Clone(src.Uncertainty)
+	}
+	if src.Notes != nil {
+		cp.Notes = slices.Clone(src.Notes)
+	}
+	if src.Attempts != nil {
+		cp.Attempts = slices.Clone(src.Attempts)
+	}
+	if src.Input.Fields != nil {
+		cp.Input.Fields = slices.Clone(src.Input.Fields)
+	}
+	return &cp
 }

@@ -134,8 +134,7 @@ func TestAgentSecretRead_DeletedAgentDenied(t *testing.T) {
 	ctx := context.Background()
 
 	agent := f.getAgent(t)
-	agent.DeletedAt = time.Now()
-	require.NoError(t, f.Store.UpdateAgent(ctx, agent))
+	markAgentSoftDeletedAt(t, ctx, f.Store, agent.ID, time.Now())
 
 	ident := newFullAgentIdentity(f.AgentID, f.ProjectID, []string{f.UserID}, []AgentTokenScope{ScopeProjectSecretRead})
 	_, reason, status := f.Server.materialRuntimePrecheck(ctx, ident)
@@ -596,7 +595,7 @@ func TestAgentSecretRead_SystemAuthorityLookupErrorDenies(t *testing.T) {
 		t.Fatalf("positive control: expected check 5 to admit via exact system authority for secret.use, got %d/%s", status, reason)
 	}
 
-	srv.authzService = NewAuthzService(&materialFailingStore{Store: s, listRoleBindingsForPrincipalsErr: errors.New("injected")}, logging.Subsystem("hub.auth"))
+	srv.authzService = NewAuthzService((&materialFailingStore{Store: s, listRoleBindingsForPrincipalsErr: errors.New("injected")}).asStore(), logging.Subsystem("hub.auth"))
 
 	_, reason, status = srv.materialRuntimePrecheck(ctx, ident)
 	if status != http.StatusInternalServerError || reason != ReasonBackendError {
@@ -716,10 +715,10 @@ func TestAgentSecretRead_SuperAdminExactPermissionAdmitted(t *testing.T) {
 // injected there.
 func TestAgentSecretRead_MembershipLookupErrorDenies(t *testing.T) {
 	f := newMaterialFixture(t, "membership-lookup-error")
-	f.Server.store = &materialFailingStore{
+	f.Server.store = (&materialFailingStore{
 		Store:                           f.Store,
 		listRoleBindingsForPrincipalErr: errors.New("injected membership lookup failure"),
-	}
+	}).asStore()
 
 	ident := newFullAgentIdentity(f.AgentID, f.ProjectID, []string{f.UserID}, []AgentTokenScope{ScopeProjectSecretRead})
 	_, reason, status := f.Server.materialRuntimePrecheck(context.Background(), ident)
@@ -732,10 +731,10 @@ func TestAgentSecretRead_MembershipLookupErrorDenies(t *testing.T) {
 // fault looking up the root user fails closed with a 500, not a 403.
 func TestAgentSecretRead_UserLookupErrorDenies(t *testing.T) {
 	f := newMaterialFixture(t, "user-lookup-error")
-	f.Server.store = &materialFailingStore{
+	f.Server.store = (&materialFailingStore{
 		Store:      f.Store,
 		getUserErr: errors.New("injected user lookup failure"),
-	}
+	}).asStore()
 
 	ident := newFullAgentIdentity(f.AgentID, f.ProjectID, []string{f.UserID}, []AgentTokenScope{ScopeProjectSecretRead})
 	_, reason, status := f.Server.materialRuntimePrecheck(context.Background(), ident)

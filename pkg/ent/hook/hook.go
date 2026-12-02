@@ -957,6 +957,18 @@ func (f ProjectContributorFunc) Mutate(ctx context.Context, m ent.Mutation) (ent
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ProjectContributorMutation", m)
 }
 
+// The ProjectGitSSHKeyFunc type is an adapter to allow the use of ordinary
+// function as ProjectGitSSHKey mutator.
+type ProjectGitSSHKeyFunc func(context.Context, *ent.ProjectGitSSHKeyMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f ProjectGitSSHKeyFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.ProjectGitSSHKeyMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ProjectGitSSHKeyMutation", m)
+}
+
 // The ProjectPreStartHookFunc type is an adapter to allow the use of ordinary
 // function as ProjectPreStartHook mutator.
 type ProjectPreStartHookFunc func(context.Context, *ent.ProjectPreStartHookMutation) (ent.Value, error)
@@ -1293,6 +1305,18 @@ func (f ThreadGroupMemberFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ThreadGroupMemberMutation", m)
 }
 
+// The TrajectoryHarvestFunc type is an adapter to allow the use of ordinary
+// function as TrajectoryHarvest mutator.
+type TrajectoryHarvestFunc func(context.Context, *ent.TrajectoryHarvestMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f TrajectoryHarvestFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.TrajectoryHarvestMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.TrajectoryHarvestMutation", m)
+}
+
 // The TrajectorySegmentFunc type is an adapter to allow the use of ordinary
 // function as TrajectorySegment mutator.
 type TrajectorySegmentFunc func(context.Context, *ent.TrajectorySegmentMutation) (ent.Value, error)
@@ -1353,6 +1377,30 @@ func (f TriggerSubjectClaimFunc) Mutate(ctx context.Context, m ent.Mutation) (en
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.TriggerSubjectClaimMutation", m)
 }
 
+// The UploadSessionFunc type is an adapter to allow the use of ordinary
+// function as UploadSession mutator.
+type UploadSessionFunc func(context.Context, *ent.UploadSessionMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f UploadSessionFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.UploadSessionMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.UploadSessionMutation", m)
+}
+
+// The UsageBudgetStateFunc type is an adapter to allow the use of ordinary
+// function as UsageBudgetState mutator.
+type UsageBudgetStateFunc func(context.Context, *ent.UsageBudgetStateMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f UsageBudgetStateFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.UsageBudgetStateMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.UsageBudgetStateMutation", m)
+}
+
 // The UsageEventFunc type is an adapter to allow the use of ordinary
 // function as UsageEvent mutator.
 type UsageEventFunc func(context.Context, *ent.UsageEventMutation) (ent.Value, error)
@@ -1363,6 +1411,30 @@ func (f UsageEventFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, 
 		return f(ctx, mv)
 	}
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.UsageEventMutation", m)
+}
+
+// The UsageGroupBudgetSeedFunc type is an adapter to allow the use of ordinary
+// function as UsageGroupBudgetSeed mutator.
+type UsageGroupBudgetSeedFunc func(context.Context, *ent.UsageGroupBudgetSeedMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f UsageGroupBudgetSeedFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.UsageGroupBudgetSeedMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.UsageGroupBudgetSeedMutation", m)
+}
+
+// The UsageGroupRollupDailyFunc type is an adapter to allow the use of ordinary
+// function as UsageGroupRollupDaily mutator.
+type UsageGroupRollupDailyFunc func(context.Context, *ent.UsageGroupRollupDailyMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f UsageGroupRollupDailyFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.UsageGroupRollupDailyMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.UsageGroupRollupDailyMutation", m)
 }
 
 // The UsageReservationFunc type is an adapter to allow the use of ordinary

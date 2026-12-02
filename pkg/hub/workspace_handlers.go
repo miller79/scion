@@ -203,6 +203,20 @@ func (s *Server) handleWorkspaceStatus(w http.ResponseWriter, r *http.Request, a
 	})
 }
 
+// maxFileManifestBodySize bounds JSON request bodies carrying file lists or
+// manifests (workspace sync-to/finalize, template/harness-config
+// create/upload/finalize) at 16 MiB (same class as maxAgentCreateBodySize).
+// Templates and harness-configs cap file counts at importMaxTreeFiles (20,000);
+// workspace sync-to/finalize cap file counts at maxAgentCreateWorkspaceFiles
+// (175,000) to match agent create.
+const maxFileManifestBodySize = 16 << 20
+
+const fileManifestTooLargeMsg = "request body exceeds the 16 MiB maximum size"
+
+const maxWorkspaceSyncManifestBodySize = maxFileManifestBodySize
+
+const workspaceSyncManifestTooLargeMsg = fileManifestTooLargeMsg
+
 // handleWorkspaceSyncFrom initiates a workspace sync from an agent.
 // POST /api/v1/agents/{id}/workspace/sync-from
 //
@@ -213,17 +227,14 @@ func (s *Server) handleWorkspaceStatus(w http.ResponseWriter, r *http.Request, a
 func (s *Server) handleWorkspaceSyncFrom(w http.ResponseWriter, r *http.Request, agentID string) {
 	ctx := r.Context()
 
-	// Parse optional request body
-	var req SyncFromRequest
-	if r.ContentLength > 0 {
-		if err := readJSON(r, &req); err != nil {
-			BadRequest(w, "Invalid request body: "+err.Error())
-			return
-		}
-	}
-
 	agent := s.getAuthorizedWorkspaceAgent(w, r, agentID, ActionUpdate)
 	if agent == nil {
+		return
+	}
+
+	// Parse optional request body
+	var req SyncFromRequest
+	if !decodeOptionalJSON(w, r, &req) {
 		return
 	}
 
@@ -327,10 +338,14 @@ func (s *Server) handleWorkspaceSyncFrom(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleWorkspaceSyncTo(w http.ResponseWriter, r *http.Request, agentID string) {
 	ctx := r.Context()
 
+	agent := s.getAuthorizedWorkspaceAgent(w, r, agentID, ActionUpdate)
+	if agent == nil {
+		return
+	}
+
 	// Parse request body
 	var req SyncToRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxWorkspaceSyncManifestBodySize, workspaceSyncManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -340,8 +355,12 @@ func (s *Server) handleWorkspaceSyncTo(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 
-	agent := s.getAuthorizedWorkspaceAgent(w, r, agentID, ActionUpdate)
-	if agent == nil {
+	if len(req.Files) > maxAgentCreateWorkspaceFiles {
+		tooManyErr := &tooManyFilesError{field: "files", count: len(req.Files), limit: maxAgentCreateWorkspaceFiles}
+		ValidationError(w, tooManyErr.Error(), map[string]interface{}{
+			"field": tooManyErr.field,
+			"max":   tooManyErr.limit,
+		})
 		return
 	}
 
@@ -413,10 +432,14 @@ func (s *Server) handleWorkspaceSyncTo(w http.ResponseWriter, r *http.Request, a
 func (s *Server) handleWorkspaceSyncToFinalize(w http.ResponseWriter, r *http.Request, agentID string) {
 	ctx := r.Context()
 
+	agent := s.getAuthorizedWorkspaceAgent(w, r, agentID, ActionUpdate)
+	if agent == nil {
+		return
+	}
+
 	// Parse request body
 	var req SyncToFinalizeRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxWorkspaceSyncManifestBodySize, workspaceSyncManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -426,8 +449,12 @@ func (s *Server) handleWorkspaceSyncToFinalize(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	agent := s.getAuthorizedWorkspaceAgent(w, r, agentID, ActionUpdate)
-	if agent == nil {
+	if len(req.Manifest.Files) > maxAgentCreateWorkspaceFiles {
+		tooManyErr := &tooManyFilesError{field: "manifest.files", count: len(req.Manifest.Files), limit: maxAgentCreateWorkspaceFiles}
+		ValidationError(w, tooManyErr.Error(), map[string]interface{}{
+			"field": tooManyErr.field,
+			"max":   tooManyErr.limit,
+		})
 		return
 	}
 
@@ -517,6 +544,14 @@ func (s *Server) handleWorkspaceSyncToFinalize(w http.ResponseWriter, r *http.Re
 			return
 		}
 
+		// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1).
+		if err := s.checkTokenBudgetAdmission(ctx, agent, project); err != nil {
+			if !writeTokenBudgetAdmissionError(w, err) {
+				writeErrorFromErr(w, err, "")
+			}
+			return
+		}
+
 		// Dispatch to broker (creates and starts the agent)
 		dispatcher := s.GetDispatcher()
 		if dispatcher == nil {
@@ -561,6 +596,9 @@ func (s *Server) handleWorkspaceSyncToFinalize(w http.ResponseWriter, r *http.Re
 				return
 			}
 			if writeSecretResolutionError(w, err) {
+				return
+			}
+			if writeBrokerRecordReadError(w, err) {
 				return
 			}
 			if writeWorkspaceModeCapabilityError(w, err) {

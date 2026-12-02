@@ -122,9 +122,10 @@ fi
 if [ "${builder}" = "cloud-build" ]; then
   # Target mode, as v0.3.0-preview.5's build-images.sh prints it; its
   # builder only submits (gcloud builds submit --async) and returns.
-  echo "Config:   image-build/cloudbuild.yaml"
+  cb_cfg="${STUB_CB_CONFIG:-image-build/cloudbuild.yaml}"
+  echo "Config:   ${cb_cfg}"
   echo "Steps:    ${steps}  (image builds in config)"
-  echo "==> [cloud-build] submitting target '${target}' via image-build/cloudbuild.yaml"
+  echo "==> [cloud-build] submitting target '${target}' via ${cb_cfg}"
   echo "ID: stub-build-0001  STATUS: QUEUED"
   # gcloud prints the build's resource name on stderr.
   echo "Created [https://cloudbuild.googleapis.com/v1/projects/stub-proj/locations/global/builds/${STUB_CB_ID:-0b1c2d3e-0000-4000-8000-000000000001}]." >&2
@@ -1013,6 +1014,183 @@ check_rc "cloud-build channel (recorded step outputs): exit 0" 0 "${RC}"
 check_contains "cloud-build channel (recorded step outputs): tags the recorded digest" "gcloud artifacts docker tags add ${AR}/core-base@$(bd core-base) ${AR}/core-base:stable" "$(ctr)"
 check_eq "cloud-build channel (recorded step outputs): four channel tags" "4" "$(ctr | grep -c 'tags add' || true)"
 
+# Omni target (ptone/scion#7550): cloudbuild-omni.yaml has seven non-pushed
+# build-* steps and pushes only scion-omni via images:. The driver must want
+# only pushed :$_TAG refs (not every build-* step from the Steps: banner).
+UP_CB="${TMP}/up-cb"
+cp -R "${UP}" "${UP_CB}"
+git -C "${UP_CB}" checkout -q v1.0.0
+cp "${SCRIPT_DIR}/../cloudbuild-omni.yaml" "${UP_CB}/image-build/cloudbuild-omni.yaml"
+cat > "${UP_CB}/image-build/cloudbuild-common-stub.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-base'
+    entrypoint: 'bash'
+    args:
+      - '/workspace/image-build/scripts/buildx-record-digest.sh'
+      - '$_REGISTRY/scion-base:$_TAG'
+      - 'buildx'
+      - 'build'
+      - '--build-arg'
+      - 'BASE_IMAGE=$_REGISTRY/core-base:$_TAG'
+      - '-t'
+      - '$_REGISTRY/scion-base:$_SHORT_SHA'
+      - '-t'
+      - '$_REGISTRY/scion-base:$_TAG'
+      - '--push'
+      - '.'
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-hub'
+    entrypoint: 'bash'
+    args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '$_REGISTRY/scion-hub:$_TAG', 'buildx', 'build', '--build-arg', 'BASE_IMAGE=$_REGISTRY/scion-base:$_TAG', '-t', '$_REGISTRY/scion-hub:$_SHORT_SHA', '-t', '$_REGISTRY/scion-hub:$_TAG', '--push', '.']
+YAML
+cat > "${UP_CB}/image-build/cloudbuild-all-stub.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-core-base'
+    args: ['buildx', 'build', '-t', '$_REGISTRY/core-base:$_SHORT_SHA', '-t', '$_REGISTRY/core-base:$_TAG', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-core-base'
+    entrypoint: 'bash'
+    args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '$_REGISTRY/core-base:$_TAG', 'buildx', 'build', '-t', '$_REGISTRY/core-base:$_SHORT_SHA', '-t', '$_REGISTRY/core-base:$_TAG', '--push', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-base'
+    entrypoint: 'bash'
+    args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '$_REGISTRY/scion-base:$_TAG', 'buildx', 'build', '--build-arg', 'BASE_IMAGE=$_REGISTRY/core-base:$_SHORT_SHA', '-t', '$_REGISTRY/scion-base:$_SHORT_SHA', '-t', '$_REGISTRY/scion-base:$_TAG', '--push', '.']
+YAML
+cat > "${UP_CB}/image-build/cloudbuild-parser-edge-stub.yaml" <<'YAML'
+steps:
+  - id: 'build-unpushed'
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'buildx'
+      - 'build'
+      - '-t'
+      - '$_REGISTRY/unpushed:$_TAG'
+      - '.'
+  - entrypoint: 'bash'
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'buildx'
+      - 'build'
+      - '-t'
+      - '$_REGISTRY/reordered:$_TAG'
+      - ubuntu:latest
+      - '--push'
+      - '.'
+    volumes:
+      - name: 'docker-cache'
+        path: '/cache'
+  - args: ['buildx', 'build', '-t', '$_REGISTRY/inline-first:$_TAG', '--push', '.']
+    name: 'gcr.io/cloud-builders/docker'
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['buildx', 'build', '-t', '$_REGISTRY/comment-only:$_TAG', '.'] # --push is not used
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['buildx', 'build', '--build-arg', 'COLOR=#fff', '-t', '$_REGISTRY/hash-arg:$_TAG', '--push', '.'] # real push
+YAML
+git -C "${UP_CB}" add image-build/cloudbuild-omni.yaml image-build/cloudbuild-common-stub.yaml image-build/cloudbuild-all-stub.yaml image-build/cloudbuild-parser-edge-stub.yaml
+git -C "${UP_CB}" commit -q -m "add cloudbuild configs"
+git -C "${UP_CB}" tag -f v1.0.0
+S_CB="$(git -C "${UP_CB}" rev-parse --short HEAD)"
+
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+printf '%s\t%s\n' "${AR}/scion-omni:v1.0.0" "$(bd scion-omni)" >> "${TMP}/cbimages"
+printf '%s\t%s\n' "${AR}/scion-omni:${S_CB}" "$(bd scion-omni)" >> "${TMP}/cbimages"
+printf '%s %s\n' "${AR}/scion-omni:v1.0.0" "$(bd scion-omni)" >> "${TMP}/ar"
+present "remote:${AR}/scion-base:v1.0.0"
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-omni.yaml"
+  STUB_BANNER="thick-prep scion-base scion-claude scion-codex scion-opencode scion-antigravity scion-grok-build scion-omni"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target omni
+RUN_ENV=()
+check_rc "cloud-build omni channel: exit 0" 0 "${RC}"
+check_eq "cloud-build omni channel: only scion-omni tagged" \
+  "gcloud artifacts docker tags add ${AR}/scion-omni@$(bd scion-omni) ${AR}/scion-omni:stable" \
+  "$(ctr | grep 'tags add' || true)"
+M="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
+check_contains "cloud-build omni channel: manifest records scion-omni" "\"scion-omni\": {\"ref\": \"${AR}/scion-omni:v1.0.0\", \"digest\": \"$(bd scion-omni)\", \"tag_digest\": \"$(bd scion-omni)\", \"channel_ref\": \"${AR}/scion-omni:stable\"}" "${M}"
+check_not_contains "cloud-build omni channel: manifest omits non-pushed thick-prep" "thick-prep" "${M}"
+check_not_contains "cloud-build omni channel: manifest omits non-pushed scion-claude" "scion-claude" "${M}"
+
+# Omni submit-only (no --channel-tag): summary and manifest also list only scion-omni.
+reset_cache
+present "remote:${AR}/scion-base:v1.0.0"
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-omni.yaml"
+  STUB_BANNER="thick-prep scion-base scion-claude scion-codex scion-opencode scion-antigravity scion-grok-build scion-omni"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" "${CB_X[@]}" --target omni
+RUN_ENV=()
+check_rc "cloud-build omni submit-only: exit 0" 0 "${RC}"
+M="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
+check_contains "cloud-build omni submit-only: manifest lists scion-omni" "\"scion-omni\":" "${M}"
+check_not_contains "cloud-build omni submit-only: manifest omits non-pushed thick-prep" "thick-prep" "${M}"
+
+# Pushing config with BASE_IMAGE=$_REGISTRY/core-base:$_TAG (multiline + inline args):
+# must want only scion-base and scion-hub, NOT core-base from --build-arg.
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+for n in scion-base scion-hub; do
+  printf '%s\t%s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/cbimages"
+  printf '%s %s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/ar"
+done
+present "remote:${AR}/core-base:v1.0.0"
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-common-stub.yaml"
+  STUB_BANNER="scion-base scion-hub"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target common
+RUN_ENV=()
+check_rc "cloud-build common config (BASE_IMAGE not wanted): exit 0" 0 "${RC}"
+check_eq "cloud-build common config: tags scion-base and scion-hub only" \
+  "gcloud artifacts docker tags add ${AR}/scion-base@$(bd scion-base) ${AR}/scion-base:stable
+gcloud artifacts docker tags add ${AR}/scion-hub@$(bd scion-hub) ${AR}/scion-hub:stable" \
+  "$(ctr | grep 'tags add' || true)"
+
+# Config with non-pushed build-core-base + pushed push-core-base + build-scion-base:
+# core-base is wanted once (from push-core-base), along with scion-base.
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+for n in core-base scion-base; do
+  printf '%s\t%s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/cbimages"
+  printf '%s %s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/ar"
+done
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-all-stub.yaml"
+  STUB_BANNER="core-base scion-base"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target all
+RUN_ENV=()
+check_rc "cloud-build all config (split build+push): exit 0" 0 "${RC}"
+check_eq "cloud-build all config: tags core-base and scion-base" \
+  "gcloud artifacts docker tags add ${AR}/core-base@$(bd core-base) ${AR}/core-base:stable
+gcloud artifacts docker tags add ${AR}/scion-base@$(bd scion-base) ${AR}/scion-base:stable" \
+  "$(ctr | grep 'tags add' || true)"
+
+# Config with reordered step keys (- id:, - entrypoint:, - args: [...]), nested
+# volumes: - name:, unquoted colon args, inline args comment mentioning --push,
+# and a '#' inside a quoted build-arg before --push.
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+for n in reordered inline-first hash-arg; do
+  printf '%s\t%s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/cbimages"
+  printf '%s %s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/ar"
+done
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-parser-edge-stub.yaml"
+  STUB_BANNER="unpushed reordered inline-first comment-only hash-arg"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target all
+RUN_ENV=()
+check_rc "cloud-build parser edge cases: exit 0" 0 "${RC}"
+check_eq "cloud-build parser edge cases: tags only truly pushed images" \
+  "gcloud artifacts docker tags add ${AR}/reordered@$(bd reordered) ${AR}/reordered:stable
+gcloud artifacts docker tags add ${AR}/inline-first@$(bd inline-first) ${AR}/inline-first:stable
+gcloud artifacts docker tags add ${AR}/hash-arg@$(bd hash-arg) ${AR}/hash-arg:stable" \
+  "$(ctr | grep 'tags add' || true)"
+
 # cb_stop <name> <message> [driver args after the version...]: the run stops
 # with rc 1 and the message, and nothing is tagged.
 cb_stop() {
@@ -1622,6 +1800,291 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Cloud Build channel image parser guard (ptone/scion#10245)
+# ---------------------------------------------------------------------------
+# Run build-release-images.sh's cloudbuild_pushed_images parser over every
+# in-tree Cloud Build config under image-build/ and compare its output with the
+# Steps: banner list (build-images.sh's `id: 'build-<name>'` extraction).
+# Only the two known, intentional differences are allowed:
+#   - image-build/cloudbuild-omni.yaml: pushes only scion-omni (via images:)
+#   - image-build/cloudbuild-hub-gke.yaml: pushes only :$_SHORT_SHA (no :$_TAG;
+#     not a build-images.sh target; parser returns empty)
+# Any other mismatch, or any unsupported YAML form detected in any config
+# (including the two exception configs), fails with an instructive message
+# naming the config and any unsupported YAML form detected in it.
+
+cb_banner_steps() {
+  local steps
+  steps="$(sed -n "s/^[[:space:]]*id:[[:space:]]*'build-\([^']*\)'.*/\1/p" "$1" 2>/dev/null | tr '\n' ' ' || true)"
+  printf '%s' "${steps% }"
+}
+
+cb_detect_unsupported_forms() {
+  awk '
+    /^[[:space:]]*#/ { next }
+    /^images:[[:space:]]*\[/ {
+      found["flow_images"] = 1
+      next
+    }
+    /^[A-Za-z_][A-Za-z0-9_]*:/ {
+      if ($0 ~ /^steps:[[:space:]]*($|#)/) {
+        in_steps = 1
+        step_indent = -1
+      } else {
+        in_steps = 0
+      }
+      step_has_c = 0
+      step_has_push_cmd = 0
+      next
+    }
+    in_steps {
+      if ($0 ~ /^[[:space:]]*-[[:space:]]+[A-Za-z0-9_]+:([[:space:]]|$)/) {
+        match($0, /^[[:space:]]*/)
+        if (step_indent < 0) step_indent = RLENGTH
+        if (RLENGTH == step_indent) {
+          step_has_c = 0
+          step_has_push_cmd = 0
+        }
+      }
+      if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?args:[[:space:]]*\[/) {
+        if ($0 !~ /\][[:space:]]*(#.*)?$/) {
+          found["multiline_flow_args"] = 1
+        }
+        if ($0 ~ /\][[:space:]]*#.*[\047"].*\]/) {
+          found["bracket_hash_arg"] = 1
+        }
+        if ($0 ~ /[\047"]push[\047"]/) {
+          found["docker_push"] = 1
+        }
+        if ($0 ~ /[\047"]-c[\047"]/ && ($0 ~ /--push/ || $0 ~ /docker[[:space:]]+push/)) {
+          found["bash_c_push"] = 1
+        }
+        next
+      }
+      if ($0 ~ /^[[:space:]]+-[[:space:]]+/) {
+        val = $0
+        sub(/^[[:space:]]+-[[:space:]]+/, "", val)
+        sub(/[[:space:]]*#.*$/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        gsub(/^[\047"]|[\047"]$/, "", val)
+        if (val == "push") {
+          found["docker_push"] = 1
+        }
+        if (val == "-c") {
+          step_has_c = 1
+        }
+        if (val ~ /--push/ || val ~ /docker[[:space:]]+push/) {
+          step_has_push_cmd = 1
+        }
+        if (step_has_c && step_has_push_cmd) {
+          found["bash_c_push"] = 1
+        }
+      }
+    }
+    END {
+      if (found["flow_images"])
+        print "flow-style images: list (use a block-style images: list with one item per line)"
+      if (found["multiline_flow_args"])
+        print "multi-line flow-style args: [...] (use a single-line flow args: [...] or a block-style args: list)"
+      if (found["bracket_hash_arg"])
+        print "\047]#\047 inside a quoted argument on a flow-style args: [...] line (use a block-style args: list)"
+      if (found["docker_push"])
+        print "docker push step (use buildx build ... --push with -t/--tag $_REGISTRY/<name>:$_TAG or a top-level block-style images: list)"
+      if (found["bash_c_push"])
+        print "bash -c / sh -c push step (pass --push and -t/--tag $_REGISTRY/<name>:$_TAG as direct YAML args or use a top-level block-style images: list)"
+    }
+  ' "$1"
+}
+
+check_cloudbuild_config_guard() {
+  local cfg="$1" label="$2"
+  local banner parsed want_parsed reasons
+  banner="$(cb_banner_steps "${cfg}")"
+  parsed="$(cloudbuild_pushed_images "${cfg}" | tr '\n' ' ')"
+  parsed="${parsed% }"
+
+  case "${label}" in
+    image-build/cloudbuild-omni.yaml)
+      want_parsed="scion-omni"
+      case " ${banner} " in
+        *" scion-omni "*) ;;
+        *)
+          printf 'config %s: expected Steps banner to include scion-omni (got: %s)\n' \
+            "${label}" "${banner:-<empty>}" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    image-build/cloudbuild-hub-gke.yaml)
+      want_parsed=""
+      if [ "${banner}" != "scion-hub-gke" ]; then
+        printf 'config %s: expected Steps banner to be scion-hub-gke (got: %s)\n' \
+          "${label}" "${banner:-<empty>}" >&2
+        return 1
+      fi
+      ;;
+    *)
+      want_parsed="${banner}"
+      ;;
+  esac
+
+  reasons="$(cb_detect_unsupported_forms "${cfg}")"
+
+  if [ "${parsed}" = "${want_parsed}" ] && [ -z "${reasons}" ]; then
+    return 0
+  fi
+
+  if [ "${parsed}" = "${want_parsed}" ]; then
+    printf 'config %s: contains unsupported YAML form(s) that cloudbuild_pushed_images cannot parse\n' "${label}" >&2
+  else
+    printf 'config %s: cloudbuild_pushed_images disagrees with expected Steps banner\n' "${label}" >&2
+  fi
+  printf '       banner: %s\n' "${banner:-<empty>}" >&2
+  printf '       want:   %s\n' "${want_parsed:-<empty>}" >&2
+  printf '       parsed: %s\n' "${parsed:-<empty>}" >&2
+  if [ -n "${reasons}" ]; then
+    printf '       detected unsupported YAML form(s):\n' >&2
+    printf '%s\n' "${reasons}" | sed 's/^/         - /' >&2
+  else
+    # shellcheck disable=SC2016 # literal YAML placeholder names
+    printf '       supported forms: block-style images: list, or steps with --push and -t/--tag $_REGISTRY/<name>:$_TAG in single-line flow args: [...] or block-style args: lists (no ]# inside quoted args, no docker push or bash -c push steps).\n' >&2
+  fi
+  return 1
+}
+
+cb_parser_fn="$(sed -n '/^cloudbuild_pushed_images() {/,/^}/p' "${DRIVER}")"
+if [ -n "${cb_parser_fn}" ] && eval "${cb_parser_fn}"; then
+  cb_guard_count=0
+  while IFS= read -r cb_cfg; do
+    [ -n "${cb_cfg}" ] || continue
+    cb_guard_count=$((cb_guard_count + 1))
+    cb_rel="${cb_cfg#"${REPO_ROOT_FOR_CANARY}"/}"
+    if check_cloudbuild_config_guard "${cb_cfg}" "${cb_rel}"; then
+      pass "cloudbuild parser guard: ${cb_rel} matches expected pushed images"
+    else
+      fail "cloudbuild parser guard: ${cb_rel} failed parser guard"
+    fi
+  done < <(find "${REPO_ROOT_FOR_CANARY}/image-build" -type f \( -name 'cloudbuild*.yaml' -o -name 'cloudbuild*.yml' \) | LC_ALL=C sort)
+  if [ "${cb_guard_count}" -gt 0 ]; then
+    pass "cloudbuild parser guard: checked ${cb_guard_count} in-tree config(s) under image-build/"
+  else
+    fail "cloudbuild parser guard: found no cloudbuild*.yaml configs under image-build/"
+  fi
+
+  # Guard self-tests (mutation proof): each unsupported YAML form must fail
+  # the guard with a message naming both the config and the unsupported form.
+  CB_MUTANTS="${TMP}/cb-guard-mutants"
+  mkdir -p "${CB_MUTANTS}"
+  cat > "${CB_MUTANTS}/cloudbuild-flow-images.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: ['build', '-t', '$_REGISTRY/scion-mutant:$_TAG', '.']
+images: ['$_REGISTRY/scion-mutant:$_TAG']
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-multiline-flow-args.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: [
+      'buildx', 'build', '-t', '$_REGISTRY/scion-mutant:$_TAG', '--push', '.'
+    ]
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-bracket-hash-arg.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: ['buildx', 'build', '--build-arg', 'PAT=a]#b', '-t', '$_REGISTRY/scion-mutant:$_TAG', '--push', '.']
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-docker-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: ['build', '-t', '$_REGISTRY/scion-mutant:$_TAG', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-mutant'
+    args: ['push', '$_REGISTRY/scion-mutant:$_TAG']
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-bash-c-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    entrypoint: 'bash'
+    args: ['-c', 'docker buildx build -t $_REGISTRY/scion-mutant:$_TAG --push .']
+YAML
+  cat > "${CB_MUTANTS}/omni-extra-docker-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-claude'
+    args: ['build', '-t', '$_REGISTRY/scion-claude:$_TAG', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-claude'
+    args: ['push', '$_REGISTRY/scion-claude:$_TAG']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-omni'
+    args: ['build', '-t', '$_REGISTRY/scion-omni:$_TAG', '.']
+images:
+  - '$_REGISTRY/scion-omni:$_TAG'
+YAML
+  cat > "${CB_MUTANTS}/omni-extra-bash-c-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-claude'
+    entrypoint: 'bash'
+    args: ['-c', 'docker buildx build -t $_REGISTRY/scion-claude:$_TAG --push .']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-omni'
+    args: ['build', '-t', '$_REGISTRY/scion-omni:$_TAG', '.']
+images:
+  - '$_REGISTRY/scion-omni:$_TAG'
+YAML
+  cat > "${CB_MUTANTS}/omni-flow-images.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-omni'
+    args: ['build', '-t', '$_REGISTRY/scion-omni:$_TAG', '.']
+images: ['$_REGISTRY/scion-claude:$_TAG']
+images:
+  - '$_REGISTRY/scion-omni:$_TAG'
+YAML
+  cat > "${CB_MUTANTS}/hub-gke-extra-docker-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-hub-gke'
+    args: ['build', '-t', '$_REGISTRY/scion-hub-gke:$_SHORT_SHA', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-hub-gke'
+    args: ['push', '$_REGISTRY/scion-hub-gke:$_SHORT_SHA']
+YAML
+  for spec in \
+    "cloudbuild-flow-images.yaml|image-build/cloudbuild-flow-images.yaml|flow-style images: list" \
+    "cloudbuild-multiline-flow-args.yaml|image-build/cloudbuild-multiline-flow-args.yaml|multi-line flow-style args:" \
+    "cloudbuild-bracket-hash-arg.yaml|image-build/cloudbuild-bracket-hash-arg.yaml|']#' inside a quoted argument" \
+    "cloudbuild-docker-push.yaml|image-build/cloudbuild-docker-push.yaml|docker push step" \
+    "cloudbuild-bash-c-push.yaml|image-build/cloudbuild-bash-c-push.yaml|bash -c / sh -c push step" \
+    "omni-extra-docker-push.yaml|image-build/cloudbuild-omni.yaml|docker push step" \
+    "omni-extra-bash-c-push.yaml|image-build/cloudbuild-omni.yaml|bash -c / sh -c push step" \
+    "omni-flow-images.yaml|image-build/cloudbuild-omni.yaml|flow-style images: list" \
+    "hub-gke-extra-docker-push.yaml|image-build/cloudbuild-hub-gke.yaml|docker push step"
+  do
+    IFS='|' read -r mfile mlabel mwant <<< "${spec}"
+    set +e
+    mout="$(check_cloudbuild_config_guard "${CB_MUTANTS}/${mfile}" "${mlabel}" 2>&1)"
+    mrc=$?
+    set -e
+    if [ "${mrc}" -ne 0 ]; then
+      pass "cloudbuild parser guard mutant (${mfile}): fails as expected"
+    else
+      fail "cloudbuild parser guard mutant (${mfile}): unexpectedly passed"
+    fi
+    check_contains "cloudbuild parser guard mutant (${mfile}): names config" "${mlabel}" "${mout}"
+    check_contains "cloudbuild parser guard mutant (${mfile}): names unsupported form" "${mwant}" "${mout}"
+  done
+else
+  fail "cloudbuild parser guard: could not load cloudbuild_pushed_images from the driver"
+fi
+
+# ---------------------------------------------------------------------------
 # Round 3: passthrough values that start with '-' (R2-F5)
 # ---------------------------------------------------------------------------
 
@@ -1784,7 +2247,7 @@ fi
 if [ -z "${TBRI_INNER:-}" ]; then
   FAKEBIN="${TMP}/fake-usr-bin"
   mkdir -p "${FAKEBIN}"
-  for tool in git bash sed awk grep cut head tr date mktemp dirname basename ls mv rmdir mkdir rm tee cat env chmod cp touch find ln base64 sha256sum; do
+  for tool in git bash sed awk grep cut head tr date mktemp dirname basename ls mv rmdir mkdir rm tee cat env chmod cp touch find ln base64 sha256sum sort; do
     ln -s "$(command -v "${tool}")" "${FAKEBIN}/${tool}"
   done
   if p="$(command -v python3)"; then ln -s "${p}" "${FAKEBIN}/python3"; fi

@@ -1,9 +1,10 @@
 # hubshard
 
 `hack/hubshard` splits the `pkg/hub` **test files** into build-tag shards, so
-a shard's test binary compiles with a fraction of the memory the full
-`pkg/hub` test binary needs (about 6 GiB instead of 12). Production code is
-not touched.
+a shard's test binary compiles with a fraction of the memory an unsharded
+`pkg/hub` test binary needs (~7.63 GiB peak RSS per shard after R0 embed
+reduction, down from 12.38 GiB pre-R0; never compile unsharded `go test
+./pkg/hub`). Production code is not touched.
 
 **The tags are never committed.** Every run computes the shards from the
 tree and writes the tagged copies of the test files to a temporary
@@ -43,7 +44,7 @@ make test-hub-postgres-integration SHARD=2 # ... only the -tags integration ones
 make hub-postgres-integration-shards   # the shards holding a -tags integration Postgres test
 make hubshard-parity                   # parse only: every test runs in exactly one shard
 make hub-dupcheck                      # parse only: no top-level name declared twice (any CI tag set)
-make test-hub-shards                   # every shard in turn (NOSQLITE=1, RACE=1 as above)
+make test-hub-shards                   # every shard in turn (NOSQLITE=1, RACE=1, VERBOSE=1 as above)
 make test-hub-sqlite                   # every shard in turn, plus the non-hub SQLite packages
 hack/hubshard/hubshard.sh              # print the shard sizes
 hack/hubshard/hubshard.sh -v           # ... and the common files (with the reason) and groups
@@ -59,7 +60,9 @@ targeted runs or mutation checks that reuse one compiled shard binary
 
 The make targets call [`shard.sh`](shard.sh), which builds the tool once
 and writes the overlay to a temporary directory (removed on exit), so they
-never leave modified files behind. [`hubshard.sh`](hubshard.sh) runs the
+never leave modified files behind. Pass `--keep-binary[=PATH]` or set
+`HUB_SHARD_KEEP_BINARY=1` (or a file/directory path) to keep the compiled
+shard test binary instead of deleting it on exit. [`hubshard.sh`](hubshard.sh) runs the
 tool the way `go run ./hack/hubshard` would, from a binary it builds into
 a temporary directory; the other make targets and CI call it. Both scripts
 build and run the tool with `GOGC=25` unless `GOGC` is set, and honour an
@@ -68,8 +71,9 @@ optional `HUB_SHARD_DEADLINE` (a Unix time: every step runs under
 `GOGC` of `shard.sh`'s test runs. Other tags combine as usual: `shard.sh`
 passes `no_sqlite` or `integration` next to the shard tags.
 
-`make test-hub-shard` runs the shard binary with `-test.v` and rebuilds
-its stdout as without `-test.v` (the `=== RUN`, `--- PASS`, `--- SKIP`
+By default, `make test-hub-shard` runs the shard binary with `-test.v` and rebuilds
+its stdout as without `-test.v` (pass `VERBOSE=1` or `shard.sh test -v` to
+stream raw `-test.v` output without filtering; the `=== RUN`, `--- PASS`, `--- SKIP`
 lines and the t.Log lines of tests that did not fail are dropped; a
 failed test's lines keep their order; stderr is not filtered), then
 prints a sorted summary of the skipped top-level tests, one per line with
@@ -185,14 +189,17 @@ builds only.
    members use; the one chosen has the best ratio of "group members using
    it" to "lines added to common". A group without a candidate stays whole,
    and the cut stops there.
-6. **Common-file splitting (overlay only).** Non-helper common files (regular
-   `*_test.go` files pulled into `common` by closure or cut) are partitioned
-   in the overlay at top-level declaration granularity: only declarations
-   referenced by other files, `init`/`TestMain`, blank-identifier assertions,
-   methods on external types, and their intra-file closure stay in the
-   untagged file; unreferenced `Test*` functions and file-private helpers and
+6. **Common-file splitting (overlay only).** Common files (regular `*_test.go`
+   files pulled into `common` by closure or cut, and `*_helpers_test.go` files
+   containing `store.Store` embeds) are partitioned in the overlay at top-level
+   declaration granularity: only declarations referenced by common files or
+   multiple non-common groups, `init`/`TestMain`, blank-identifier assertions,
+   methods on external types, and their intra-file closure stay in the untagged
+   file; declarations referenced only by a single non-common group move into a
+   group-tied sharded file `zz_hubshard_split_g<G>__<orig>` assigned to that
+   group's shard; unreferenced `Test*` functions and file-private helpers and
    types (notably `store.Store`-embedding test doubles, which each generate
-   ~1,800 wrapper methods) move into a generated sharded file
+   ~1,800–2,000 wrapper methods) move into an independent sharded file
    `zz_hubshard_split_<orig>` with `//line` directives so stack traces and
    test output keep original file names and line numbers.
 7. **Assignment.** Groups and split-out common pieces go, largest compile
@@ -259,7 +266,25 @@ exists only in that file's shard binary. Under `-tags hubshard,hubshard_K`,
 pass it only to that shard; the other shards' binaries reject it as an
 unknown flag. The default build has every flag.
 
-## Current numbers (N=6, as of commit 90546a309)
+## Measured shard RSS (N=10)
+
+Shard-1 `go test -c` (`GOGC=25 -p 1`) measurements tracking the R0 common
+`store.Store` embed reduction:
+
+| Stage | Common `store.Store` embeds | Shard-1 peak RSS | Wall time |
+|---|---:|---:|---:|
+| Pre-R0 baseline (`933cc471`) | 96 | 12.38 GiB | 498.6 s |
+| Post-R0-1 (`#5993`, `split.go` helper split) | 82 | 11.70 GiB | — |
+| Post-R0-2 (`hubstorefakes.HookStore` + embed ratchet) | 5 | 7.63 GiB | 280.9 s |
+
+Keep `pkg/hub` shard compiles serialized to 1 at a time on 2-CPU / 16 GiB
+containers, and never compile unsharded `go test ./pkg/hub`.
+`hack/hubshard/hubshard.sh` and `make hubshard-parity` print the current
+shard counts and sizes. When shard RSS drifts upward again, raise
+`defaultShards` in `main.go`: the CI matrix, the make targets and the nightly
+loops all take the shard list from `hack/hubshard/hubshard.sh -shards`.
+
+## Historical numbers (N=6, commit 90546a309)
 
 1395 test files, 625,431 lines as the generator counts them. The common set
 is 186 files, 49,581 lines (7.9%), with 119 test functions. Each shard gets
@@ -297,8 +322,5 @@ common:
 | shard 5 | 142,432 | 172 s | 5.55 GiB | 2,375 |
 | shard 6 | 142,414 | 165 s | 5.80 GiB | 2,420 |
 
-The peak grows by about 1.45 GiB per 100k test lines, so the present
-shards (about 145.6k lines each) project to about 6 GiB. When the shards
-drift well past that, raise `defaultShards` in `main.go`: the CI matrix, the
-make targets and the nightly loops all take the shard list from
-`hack/hubshard/hubshard.sh -shards`.
+At that N=6 snapshot, the peak grew by about 1.45 GiB per 100k test lines
+(before `store.Store` embed growth became the dominant driver of shard RSS).

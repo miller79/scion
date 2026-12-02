@@ -109,7 +109,7 @@ func TestHubDelivery_Stage4ParityForOtherPrincipals(t *testing.T) {
 			for _, action := range []Action{ActionDeliver, ActionRead} {
 				t.Run(pName+"/"+src.name+"/"+string(action), func(t *testing.T) {
 					s := &SharingSource{Kind: "secret", ID: f.secretID, OwnerID: src.ownerID, Policy: SharingPolicyOptInRequired, OptedIn: true}
-					holds, detail := f.authz.relationshipSourceStage(ctx, principal, s, resource, action, "secret.deliver")
+					holds, detail, _ := f.authz.relationshipSourceStage(ctx, principal, s, resource, action, "secret.deliver")
 					assert.Equal(t, src.wantHolds, holds, "detail %q", detail)
 					assert.Equal(t, src.wantDetail, detail)
 				})
@@ -405,7 +405,7 @@ func TestHubDelivery_Step10Admission(t *testing.T) {
 	failingWith := func(f *goldenFixture, mutate func(m *materialFailingStore)) *AuthzService {
 		m := &materialFailingStore{Store: f.store}
 		mutate(m)
-		return NewAuthzService(m, slog.Default())
+		return NewAuthzService(m.asStore(), slog.Default())
 	}
 
 	rows := []denyRow{
@@ -623,8 +623,7 @@ func TestHubDelivery_Step10Admission(t *testing.T) {
 			setup: twoHop("inner-deleted", func(t *testing.T, f *goldenFixture, a, c string) *AuthzService {
 				ag, err := f.store.GetAgent(context.Background(), a)
 				require.NoError(t, err)
-				ag.DeletedAt = time.Now()
-				require.NoError(t, f.store.UpdateAgent(context.Background(), ag))
+				markAgentSoftDeletedAt(t, context.Background(), f.store, ag.ID, time.Now())
 				return f.authz
 			}),
 			wantReasonFor: func(*goldenFixture) string {
@@ -701,8 +700,7 @@ func TestHubDelivery_Step10Admission(t *testing.T) {
 				a, h, res := single("target-deleted", "", nil)(t, f)
 				ag, err := f.store.GetAgent(context.Background(), h.ID())
 				require.NoError(t, err)
-				ag.DeletedAt = time.Now()
-				require.NoError(t, f.store.UpdateAgent(context.Background(), ag))
+				markAgentSoftDeletedAt(t, context.Background(), f.store, ag.ID, time.Now())
 				return a, h, res
 			},
 			wantReason: "delivery provenance root denied: ", wantPrefix: true, wantCause: DenyCauseForProvenanceError(ErrProvenanceInactive),
@@ -797,8 +795,7 @@ func TestHubDelivery_LivenessCausesMatchOrdinaryWalk(t *testing.T) {
 				hdEdge(t, f.store, store.DelegationPrincipalAgent, a, c, f.projectAlpha.ID, nil)
 				ag, err := f.store.GetAgent(context.Background(), a)
 				require.NoError(t, err)
-				ag.DeletedAt = time.Now()
-				require.NoError(t, f.store.UpdateAgent(context.Background(), ag))
+				markAgentSoftDeletedAt(t, context.Background(), f.store, ag.ID, time.Now())
 				return c
 			},
 			want: DenyCauseCeilingOrphaned,
@@ -816,7 +813,7 @@ func TestHubDelivery_LivenessCausesMatchOrdinaryWalk(t *testing.T) {
 				return c
 			},
 			authz: func(f *goldenFixture) *AuthzService {
-				return NewAuthzService(&materialFailingStore{Store: f.store, getAgentNotFoundID: tid("hd-live-agent-not-found-a")}, slog.Default())
+				return NewAuthzService((&materialFailingStore{Store: f.store, getAgentNotFoundID: tid("hd-live-agent-not-found-a")}).asStore(), slog.Default())
 			},
 			want: DenyCauseCeilingOrphaned,
 		},
@@ -956,12 +953,12 @@ func TestHubDelivery_Stage4SourceHoldsDirect(t *testing.T) {
 		return &SharingSource{Kind: "secret", ID: f.secretID, OwnerID: owner, Policy: SharingPolicyOptInRequired, OptedIn: true}
 	}
 	secret := Resource{Type: "secret", ID: f.secretID}
-	allFailing := NewAuthzService(&materialFailingStore{
+	allFailing := NewAuthzService((&materialFailingStore{
 		Store:                            f.store,
 		getUserErr:                       errors.New("injected user failure"),
 		getAgentErr:                      errors.New("injected agent failure"),
 		getDelegationEdgesForDelegateErr: errors.New("injected edge failure"),
-	}, slog.Default())
+	}).asStore(), slog.Default())
 
 	t.Run("user_source/holds", func(t *testing.T) {
 		holds, detail := f.authz.hubDeliverySourceHolds(ctx, h, src(f.projectOwnerID), secret, ActionDeliver, "secret.deliver")
@@ -1023,9 +1020,9 @@ func TestHubDelivery_Stage4SourceHoldsDirect(t *testing.T) {
 			name: "user_source/not_live", h: literal(tid("hd-s4-ghost-child"), []string{tid("hd-s4-ghost-user")}),
 			src: src(tid("hd-s4-ghost-user")), wantDetail: "delivery source user " + tid("hd-s4-ghost-user") + " is not live",
 		},
-		{name: "lookup_error/agent_probe", authz: NewAuthzService(&materialFailingStore{Store: f.store, getAgentErr: errors.New("injected agent failure")}, slog.Default()),
+		{name: "lookup_error/agent_probe", authz: NewAuthzService((&materialFailingStore{Store: f.store, getAgentErr: errors.New("injected agent failure")}).asStore(), slog.Default()),
 			h: h, src: src(f.projectOwnerID), wantDetail: "delivery source check failed (fail-closed): injected agent failure"},
-		{name: "lookup_error/user", authz: NewAuthzService(&materialFailingStore{Store: f.store, getUserErr: errors.New("injected user failure")}, slog.Default()),
+		{name: "lookup_error/user", authz: NewAuthzService((&materialFailingStore{Store: f.store, getUserErr: errors.New("injected user failure")}).asStore(), slog.Default()),
 			h: h, src: src(f.projectOwnerID), wantDetail: "delivery source check failed (fail-closed): injected user failure"},
 	}
 	for _, row := range rows {
@@ -1074,7 +1071,7 @@ func TestHubDelivery_Stage4SourceHoldsDirect(t *testing.T) {
 	// The routing: relationshipSourceStage sends every hub_delivery
 	// principal, a typed nil included, to the arm.
 	t.Run("routing", func(t *testing.T) {
-		holds, detail := f.authz.relationshipSourceStage(ctx, PrincipalContext{Kind: PrincipalKindAgent, Identity: (*hubDeliveryIdentity)(nil)},
+		holds, detail, _ := f.authz.relationshipSourceStage(ctx, PrincipalContext{Kind: PrincipalKindAgent, Identity: (*hubDeliveryIdentity)(nil)},
 			src(f.projectOwnerID), secret, ActionDeliver, "secret.deliver")
 		assert.False(t, holds)
 		assert.Equal(t, "delivery credential is missing", detail)
@@ -1189,8 +1186,7 @@ func TestHubDelivery_DecideRows(t *testing.T) {
 		t.Helper()
 		ag, err := f.store.GetAgent(context.Background(), id)
 		require.NoError(t, err)
-		ag.DeletedAt = time.Now()
-		require.NoError(t, f.store.UpdateAgent(context.Background(), ag))
+		markAgentSoftDeletedAt(t, context.Background(), f.store, ag.ID, time.Now())
 	}
 	overrideEdges := func(edges func(f *goldenFixture, c string) []*store.DelegationEdge) func(f *goldenFixture, c string) *materialFailingStore {
 		return func(f *goldenFixture, c string) *materialFailingStore {
@@ -1469,7 +1465,7 @@ func TestHubDelivery_DecideRows(t *testing.T) {
 			}
 			authz := f.authz
 			if r.faults != nil {
-				authz = hdWithStore(t, f.authz, r.faults(f, c))
+				authz = hdWithStore(t, f.authz, r.faults(f, c).asStore())
 			}
 			res := Resource{Type: "secret", ID: f.secretID}
 			if r.resource != nil {
@@ -1513,7 +1509,7 @@ func TestHubDelivery_DecideRows(t *testing.T) {
 		c := withEdge("user-err", nil)(t, f)
 		h := hdIdentity(t, f.authz, c)
 		m := &materialFailingStore{Store: f.store, getUserErr: errors.New("injected user failure"), getUserErrCaller: "hubDeliveryDelegatorLiveness"}
-		authz := hdWithStore(t, f.authz, m)
+		authz := hdWithStore(t, f.authz, m.asStore())
 		d := decidePerm(authz, h, Resource{Type: "secret", ID: f.secretID}, ActionDeliver, "secret.deliver", true)
 		assert.False(t, d.Allowed, "reason %q", d.Reason)
 		assert.Equal(t, "delivery ceiling check failed (fail-closed): injected user failure", d.Reason)

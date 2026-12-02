@@ -204,6 +204,9 @@ func (s *Server) healthChecks(ctx context.Context) map[string]string {
 	// (non-critical).
 	s.checkTransportProxyHealth(checks)
 
+	// Message policy startup cleanup (non-critical: degraded until retry succeeds).
+	s.checkMessagePolicyStartupHealth(checks)
+
 	return checks
 }
 
@@ -722,6 +725,17 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Surface message-policy startup cleanup failure as non-failing readiness
+	// detail (HTTP 200) so the Hub stays reachable and Kubernetes startup/readiness
+	// probes do not restart the pod while only gated dispatch fails closed (503).
+	if s.messagePolicyGateDegraded() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "ready",
+			"degraded": []string{messagePolicyGateUnavailableCode},
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status": "ready",
 	})
@@ -735,10 +749,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	// Build a combined metrics response
 	type combinedMetrics struct {
-		Broker         *MetricsSnapshot               `json:"broker,omitempty"`
-		GCP            *GCPTokenMetricsSnapshot       `json:"gcp,omitempty"`
-		ExternalBearer *ExternalBearerMetricsSnapshot `json:"externalBearer,omitempty"`
-		Triggers       *TriggerMetricsSnapshot        `json:"triggers,omitempty"`
+		Broker          *MetricsSnapshot                `json:"broker,omitempty"`
+		GCP             *GCPTokenMetricsSnapshot        `json:"gcp,omitempty"`
+		ExternalBearer  *ExternalBearerMetricsSnapshot  `json:"externalBearer,omitempty"`
+		Triggers        *TriggerMetricsSnapshot         `json:"triggers,omitempty"`
+		GitHubExtraRead *GitHubExtraReadMetricsSnapshot `json:"githubExtraRead,omitempty"`
 	}
 
 	var combined combinedMetrics
@@ -760,8 +775,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.experimentEnabled(experiments.Triggers) && s.triggerMetricsSnapshot != nil {
 		combined.Triggers = s.triggerMetricsSnapshot.GetSnapshot()
 	}
+	if s.githubExtraReadMetrics != nil {
+		combined.GitHubExtraRead = s.githubExtraReadMetrics.GetSnapshot()
+	}
 
-	if combined.Broker == nil && combined.GCP == nil && combined.ExternalBearer == nil && combined.Triggers == nil {
+	if combined.Broker == nil && combined.GCP == nil && combined.ExternalBearer == nil && combined.Triggers == nil && combined.GitHubExtraRead == nil {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status": "no_metrics",
 			"reason": "metrics not configured",

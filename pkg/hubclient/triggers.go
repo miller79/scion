@@ -79,6 +79,12 @@ type TriggerService interface {
 
 	// Render compiles and renders all template slots of a trigger against a stored event without firing.
 	Render(ctx context.Context, id, eventID string) (*TriggerRenderResponse, error)
+
+	// Simulate dry-run evaluates triggers against a stored event without firing, claiming, or enqueuing.
+	Simulate(ctx context.Context, req *SimulateTriggersRequest) (*SimulateTriggersResponse, error)
+
+	// Dialects returns the admitted-dialect capability list for authoring new trigger match rules.
+	Dialects(ctx context.Context) ([]TriggerDialectCapability, error)
 }
 
 // TriggerEventService handles read-only trigger event operations scoped to a project.
@@ -290,27 +296,29 @@ type DispatchAgentAckComment struct {
 
 // TriggerActionSpec holds the action executed when a trigger matches.
 type TriggerActionSpec struct {
-	Type            string                   `json:"type"`
-	AgentID         string                   `json:"agentId,omitempty"`
-	AgentName       string                   `json:"agentName,omitempty"`
-	Message         string                   `json:"message,omitempty"`
-	Interrupt       bool                     `json:"interrupt,omitempty"`
-	Plain           bool                     `json:"plain,omitempty"`
-	Wake            bool                     `json:"wake,omitempty"`
-	Offline         string                   `json:"offline,omitempty"`
-	QueueTTLSeconds int                      `json:"queueTtlSeconds,omitempty"`
-	NameConflict    string                   `json:"nameConflict,omitempty"`
-	Template        string                   `json:"template,omitempty"`
-	Task            string                   `json:"task,omitempty"`
-	Branch          string                   `json:"branch,omitempty"`
-	Labels          map[string]string        `json:"labels,omitempty"`
-	Ephemeral       bool                     `json:"ephemeral,omitempty"`
-	GithubToken     string                   `json:"githubToken,omitempty"`
-	AgentRole       string                   `json:"agentRole,omitempty"`
-	ReuseMessage    string                   `json:"reuseMessage,omitempty"`
-	AckComment      *DispatchAgentAckComment `json:"ackComment,omitempty"`
-	UntrustedVars   []string                 `json:"untrustedVars,omitempty"`
-	NoAuth          bool                     `json:"noAuth,omitempty"`
+	Type               string                   `json:"type"`
+	AgentID            string                   `json:"agentId,omitempty"`
+	AgentName          string                   `json:"agentName,omitempty"`
+	Message            string                   `json:"message,omitempty"`
+	Interrupt          bool                     `json:"interrupt,omitempty"`
+	Plain              bool                     `json:"plain,omitempty"`
+	Wake               bool                     `json:"wake,omitempty"`
+	Offline            string                   `json:"offline,omitempty"`
+	QueueTTLSeconds    int                      `json:"queueTtlSeconds,omitempty"`
+	NameConflict       string                   `json:"nameConflict,omitempty"`
+	Template           string                   `json:"template,omitempty"`
+	Task               string                   `json:"task,omitempty"`
+	Branch             string                   `json:"branch,omitempty"`
+	Labels             map[string]string        `json:"labels,omitempty"`
+	Ephemeral          bool                     `json:"ephemeral,omitempty"`
+	GithubToken        string                   `json:"githubToken,omitempty"`
+	AgentRole          string                   `json:"agentRole,omitempty"`
+	AgentRoleSource    string                   `json:"agentRoleSource,omitempty"`
+	EffectiveAgentRole string                   `json:"effectiveAgentRole,omitempty"`
+	ReuseMessage       string                   `json:"reuseMessage,omitempty"`
+	AckComment         *DispatchAgentAckComment `json:"ackComment,omitempty"`
+	UntrustedVars      []string                 `json:"untrustedVars,omitempty"`
+	NoAuth             bool                     `json:"noAuth,omitempty"`
 
 	// github.comment action fields (Stage 3 §7.1).
 	Body          string `json:"body,omitempty"`
@@ -359,9 +367,12 @@ type TriggerRenderError struct {
 
 // TriggerRenderResponse is the response from POST /triggers/{id}/render?eventId=<id>.
 type TriggerRenderResponse struct {
-	Slots  TriggerRenderSlots   `json:"slots"`
-	Errors []TriggerRenderError `json:"errors"`
-	Notes  []string             `json:"notes,omitempty"`
+	Slots              TriggerRenderSlots   `json:"slots"`
+	Errors             []TriggerRenderError `json:"errors"`
+	Notes              []string             `json:"notes,omitempty"`
+	EffectiveAgentRole string               `json:"effectiveAgentRole,omitempty"`
+	StoredAgentRole    string               `json:"storedAgentRole,omitempty"`
+	AgentRoleSource    string               `json:"agentRoleSource,omitempty"`
 }
 
 // TriggerSubjectSpec configures per-subject handling for a trigger.
@@ -380,6 +391,23 @@ type TriggerSubjectPatchSpec struct {
 	CoalesceWindow *string `json:"coalesce_window,omitempty"`
 }
 
+// TriggerNotifySpec configures failure notifications on a trigger definition
+// (Stage 2 §10).
+type TriggerNotifySpec struct {
+	OnOutcomes []string `json:"onOutcomes,omitempty"`
+	UserNotice *bool    `json:"userNotice,omitempty"`
+	AgentID    string   `json:"agentId,omitempty"`
+	AgentName  string   `json:"agentName,omitempty"`
+}
+
+// TriggerNotifyPatchSpec holds partial updates to a trigger's notify block.
+type TriggerNotifyPatchSpec struct {
+	OnOutcomes *[]string `json:"onOutcomes,omitempty"`
+	UserNotice *bool     `json:"userNotice,omitempty"`
+	AgentID    *string   `json:"agentId,omitempty"`
+	AgentName  *string   `json:"agentName,omitempty"`
+}
+
 // Trigger represents a trigger definition returned by the Hub API.
 type Trigger struct {
 	ID                      string              `json:"id"`
@@ -394,6 +422,7 @@ type Trigger struct {
 	Subject                 TriggerSubjectSpec  `json:"subject"`
 	MaxFiresPerMinute       int                 `json:"maxFiresPerMinute,omitempty"`
 	MaxConcurrentDispatches int                 `json:"maxConcurrentDispatches,omitempty"`
+	Notify                  *TriggerNotifySpec  `json:"notify,omitempty"`
 	Status                  string              `json:"status"`
 	StatusReason            string              `json:"statusReason,omitempty"`
 	AuthorizationRevision   int                 `json:"authorizationRevision"`
@@ -418,6 +447,7 @@ type CreateTriggerRequest struct {
 	Subject                 *TriggerSubjectSpec `json:"subject,omitempty"`
 	MaxFiresPerMinute       int                 `json:"maxFiresPerMinute,omitempty"`
 	MaxConcurrentDispatches int                 `json:"maxConcurrentDispatches,omitempty"`
+	Notify                  *TriggerNotifySpec  `json:"notify,omitempty"`
 }
 
 // UpdateTriggerRequest is the client-side request for updating a trigger.
@@ -431,6 +461,7 @@ type UpdateTriggerRequest struct {
 	Subject                 *TriggerSubjectPatchSpec `json:"subject,omitempty"`
 	MaxFiresPerMinute       *int                     `json:"maxFiresPerMinute,omitempty"`
 	MaxConcurrentDispatches *int                     `json:"maxConcurrentDispatches,omitempty"`
+	Notify                  *TriggerNotifyPatchSpec  `json:"notify,omitempty"`
 	ExpectedRevision        *int                     `json:"expectedRevision,omitempty"`
 	IfMatch                 string                   `json:"-"`
 }
@@ -706,6 +737,26 @@ func (s *triggerService) History(ctx context.Context, id string, opts *ListTrigg
 	return apiclient.DecodeRequired[ListTriggerFiresResponse](resp)
 }
 
+// TriggerDialectCapability describes whether a rule dialect is admitted for
+// authoring new trigger match rules in a project.
+type TriggerDialectCapability struct {
+	Dialect  string `json:"dialect"`
+	Admitted bool   `json:"admitted"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func (s *triggerService) Dialects(ctx context.Context) ([]TriggerDialectCapability, error) {
+	resp, err := s.c.get(ctx, s.basePath()+"/dialects", nil)
+	if err != nil {
+		return nil, err
+	}
+	out, err := apiclient.DecodeRequired[[]TriggerDialectCapability](resp)
+	if err != nil {
+		return nil, err
+	}
+	return *out, nil
+}
+
 func (s *triggerService) Render(ctx context.Context, id, eventID string) (*TriggerRenderResponse, error) {
 	query := url.Values{}
 	if eventID != "" {
@@ -720,6 +771,105 @@ func (s *triggerService) Render(ctx context.Context, id, eventID string) (*Trigg
 		return nil, err
 	}
 	return apiclient.DecodeRequired[TriggerRenderResponse](resp)
+}
+
+// SimulateTriggersRequest is the client-side request body for
+// POST /api/v1/projects/{projectId}/triggers/simulate.
+type SimulateTriggersRequest struct {
+	EventID       string   `json:"eventId"`
+	TriggerIDs    []string `json:"triggerIds,omitempty"`
+	IncludeValues *bool    `json:"includeValues,omitempty"`
+}
+
+// SimulateEventSummary describes the event evaluated by a simulate call.
+type SimulateEventSummary struct {
+	ID         string            `json:"id,omitempty"`
+	Type       string            `json:"type"`
+	Subject    string            `json:"subject,omitempty"`
+	Attributes map[string]string `json:"attributes,omitempty"`
+	Source     TriggerSourceSpec `json:"source"`
+	Synthetic  bool              `json:"synthetic"`
+	ReceivedAt *time.Time        `json:"receivedAt,omitempty"`
+}
+
+// CandidateTriggerRef identifies one candidate trigger in a simulate response.
+type CandidateTriggerRef struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Revision int    `json:"revision"`
+	Status   string `json:"status"`
+}
+
+// CandidateTypesResult reports whether match_types prefiltering matched the event type.
+type CandidateTypesResult struct {
+	Match bool `json:"match"`
+}
+
+// CandidateRuleElement describes one evaluated rule element in a candidate trace.
+type CandidateRuleElement struct {
+	Index      int    `json:"i"`
+	Dialect    string `json:"dialect"`
+	Class      string `json:"class"`
+	Reason     string `json:"reason,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+	Provenance string `json:"provenance,omitempty"`
+}
+
+// CandidateSubjectTrace reports the derived fire subject and subject-policy preview.
+type CandidateSubjectTrace struct {
+	Value   string `json:"value,omitempty"`
+	Mode    string `json:"mode,omitempty"`
+	Preview string `json:"preview,omitempty"`
+	AgentID string `json:"agent_id,omitempty"`
+}
+
+// CandidateActionTrace reports per-action validation and authority checks.
+type CandidateActionTrace struct {
+	Index     int    `json:"index"`
+	Type      string `json:"type"`
+	Validate  string `json:"validate"`
+	Authority string `json:"authority,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// CandidateLimitsTrace reports read-only rate and concurrency limit previews.
+type CandidateLimitsTrace struct {
+	Rate        string `json:"rate,omitempty"`
+	Concurrency string `json:"concurrency,omitempty"`
+}
+
+// CandidateTrace is one candidate trigger's dry-run evaluation trace.
+type CandidateTrace struct {
+	Trigger        CandidateTriggerRef    `json:"trigger"`
+	Types          CandidateTypesResult   `json:"types"`
+	Elements       []CandidateRuleElement `json:"elements,omitempty"`
+	Unexecuted     []int                  `json:"unexecuted,omitempty"`
+	MatchedThrough string                 `json:"matched_through"`
+	DecidedDialect string                 `json:"decided_dialect,omitempty"`
+	Outcome        string                 `json:"outcome"`
+	Reason         string                 `json:"reason,omitempty"`
+	Subject        *CandidateSubjectTrace `json:"subject,omitempty"`
+	Actions        []CandidateActionTrace `json:"actions,omitempty"`
+	Limits         *CandidateLimitsTrace  `json:"limits,omitempty"`
+}
+
+// SimulateTriggersResponse is the response body of POST /triggers/simulate.
+type SimulateTriggersResponse struct {
+	Event        SimulateEventSummary `json:"event"`
+	Candidates   []CandidateTrace     `json:"candidates"`
+	Notes        []string             `json:"notes,omitempty"`
+	BudgetUsedMs int64                `json:"budgetUsedMs"`
+}
+
+func (s *triggerService) Simulate(ctx context.Context, req *SimulateTriggersRequest) (*SimulateTriggersResponse, error) {
+	if req == nil {
+		req = &SimulateTriggersRequest{}
+	}
+	resp, err := s.c.post(ctx, s.basePath()+"/simulate", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[SimulateTriggersResponse](resp)
 }
 
 func (s *triggerEventService) Get(ctx context.Context, id string) (*TriggerEventDetail, error) {

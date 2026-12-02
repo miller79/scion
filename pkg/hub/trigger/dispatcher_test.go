@@ -46,11 +46,12 @@ import (
 )
 
 type fakeCore struct {
-	enabled           atomic.Bool
-	githubDisabled    atomic.Bool
-	admitFn           func(ctx, itemCtx context.Context) (context.Context, context.Context, func(), bool)
-	fireFn            func(ctx context.Context, req hubfire.FireRequest) hubfire.FireOutcome
-	authorizeSourceFn func(ctx context.Context, ev *store.TriggerEvent) (bool, error)
+	enabled                  atomic.Bool
+	githubDisabled           atomic.Bool
+	admitFn                  func(ctx, itemCtx context.Context) (context.Context, context.Context, func(), bool)
+	fireFn                   func(ctx context.Context, req hubfire.FireRequest) hubfire.FireOutcome
+	authorizeSourceFn        func(ctx context.Context, ev *store.TriggerEvent) (bool, error)
+	checkRecordedAuthorityFn func(ctx context.Context, tr *store.Trigger) (string, error)
 }
 
 func (c *fakeCore) Fire(ctx context.Context, req hubfire.FireRequest) hubfire.FireOutcome {
@@ -83,6 +84,13 @@ func (c *fakeCore) AuthorizeEventSource(ctx context.Context, ev *store.TriggerEv
 		return c.authorizeSourceFn(ctx, ev)
 	}
 	return true, nil
+}
+
+func (c *fakeCore) CheckRecordedAuthority(ctx context.Context, tr *store.Trigger) (string, error) {
+	if c.checkRecordedAuthorityFn != nil {
+		return c.checkRecordedAuthorityFn(ctx, tr)
+	}
+	return "", nil
 }
 
 type nopLease struct{}
@@ -495,6 +503,7 @@ func (m *memTriggerStore) ClaimTriggerFireCoalescing(_ context.Context, fire *st
 				return false, false, nil, &cp, nil
 			}
 			ex.Status = store.TriggerFireStatusFiring
+			ex.Error = ""
 			ex.LeaseUntil = now.Add(leaseHorizon)
 			cp := *ex
 			*fire = cp
@@ -536,7 +545,7 @@ func (m *memTriggerStore) ClaimTriggerFireCoalescing(_ context.Context, fire *st
 	*fire = cp
 	return true, false, superseded, nil, nil
 }
-func (m *memTriggerStore) DeferTriggerFire(_ context.Context, id string, deferredAt, notBefore, leaseUntil time.Time) (bool, error) {
+func (m *memTriggerStore) DeferTriggerFire(_ context.Context, id string, deferredAt, notBefore, leaseUntil time.Time, errMsg string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f, ok := m.byFireID[id]
@@ -544,6 +553,7 @@ func (m *memTriggerStore) DeferTriggerFire(_ context.Context, id string, deferre
 		return false, nil
 	}
 	f.Status = store.TriggerFireStatusDeferred
+	f.Error = errMsg
 	if f.DeferredAt == nil && !deferredAt.IsZero() {
 		da := deferredAt.UTC()
 		f.DeferredAt = &da
@@ -1997,6 +2007,87 @@ func TestDispatcher_UngrantedStoredDialectAtEval_SkipsFailClosed(t *testing.T) {
 	assert.Equal(t, "temp_dialect", firesRes.Items[0].DecidedDialect)
 }
 
+func TestDispatcher_UngrantedSystemOneAtEval_SkipsFailClosedZeroProviderCalls(t *testing.T) {
+	ctx := context.Background()
+	ms := newMemTriggerStore()
+	core := &fakeCore{}
+	core.enabled.Store(true)
+
+	s1Dialect := &testDispatchDialect{name: "system_one"}
+	re, rules := newTestTriggerEngineWithDialects(t, s1Dialect)
+
+	// Consumer "trigger" holds only Grant("cel"); system_one is NOT granted (J16c / ptone/scion#9916).
+	require.NoError(t, re.AllowConsumerDialects(triggerrule.ConsumerName, ruleengine.Grant(ruleengine.DialectCEL)))
+
+	projID := uuid.NewString()
+	epID := uuid.NewString()
+	trID := uuid.NewString()
+	evID := uuid.NewString()
+	t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	require.NoError(t, ms.CreateTrigger(ctx, &store.Trigger{
+		ID:         trID,
+		ProjectID:  projID,
+		Name:       "ungranted-s1-tr",
+		SourceKind: store.TriggerSourceKindWebhook,
+		SourceID:   epID,
+		MatchTypes: []string{"webhook.received"},
+		MatchRules: []store.TriggerMatchRule{
+			{Dialect: "cel", Expr: "true"},
+			{Dialect: "system_one", Expr: "Does this PR touch authentication?"},
+		},
+		ActionType: store.TriggerActionMessage,
+		Status:     store.TriggerStatusActive,
+	}))
+	require.NoError(t, ms.CreateTriggerEvent(ctx, &store.TriggerEvent{
+		ID:         evID,
+		ProjectID:  projID,
+		SourceKind: store.TriggerSourceKindWebhook,
+		SourceID:   epID,
+		Type:       "webhook.received",
+		Subject:    "webhook:" + epID,
+		DedupKey:   "d-ungranted-s1",
+		OccurredAt: t0,
+		ReceivedAt: t0,
+		Payload:    `{}`,
+		Status:     store.TriggerEventStatusPending,
+	}))
+
+	var fired bool
+	core.fireFn = func(_ context.Context, _ hubfire.FireRequest) hubfire.FireOutcome {
+		fired = true
+		return hubfire.FireOutcome{Status: hubfire.FireStatusFired}
+	}
+
+	disp, err := trigger.NewDispatcher(trigger.DispatcherConfig{
+		Core:  core,
+		Store: ms,
+		Rules: rules,
+		Now:   func() time.Time { return t0 },
+	})
+	require.NoError(t, err)
+
+	raw, _ := json.Marshal(trigger.EventQueuePayload{Version: 1, EventID: evID})
+	res := disp.HandleItem(ctx, durablequeue.Item{
+		Kind:     trigger.EventQueueKind,
+		DedupKey: evID,
+		Payload:  raw,
+	}, nopLease{})
+	require.NoError(t, res.Err)
+	assert.True(t, res.Done)
+	assert.False(t, fired, "un-granted system_one at evaluation must never fire")
+	assert.Empty(t, s1Dialect.evalCalls, "0 provider/dialect calls when system_one is not granted")
+
+	firesRes, err := ms.ListTriggerFires(ctx, store.TriggerFireFilter{}, store.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, firesRes.Items, 1)
+	assert.Equal(t, store.TriggerFireStatusSkipped, firesRes.Items[0].Status)
+	assert.Equal(t, triggerrule.SkipReasonEvalFailed, firesRes.Items[0].Error)
+	assert.Equal(t, "2/2", firesRes.Items[0].MatchedThrough)
+	assert.Equal(t, "system_one", firesRes.Items[0].DecidedDialect)
+	assert.Contains(t, firesRes.Items[0].RuleTrace, `"reason":"dialect_not_allowed"`)
+}
+
 func TestDispatcher_SubjectRuleDerivationAndFallbacks(t *testing.T) {
 	ctx := context.Background()
 	ms := newMemTriggerStore()
@@ -2522,7 +2613,7 @@ func TestDispatcher_GitHubSourceAuthorizerRefusesAllMatchedCandidatesOnce(t *tes
 	for _, f := range fires.Items {
 		gotTrIDs = append(gotTrIDs, f.TriggerID)
 		assert.Equal(t, store.TriggerFireStatusRefused, f.Status)
-		assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, f.Error)
+		assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, f.Error)
 		assert.NotNil(t, f.FinishedAt)
 	}
 	assert.ElementsMatch(t, []string{trMatch1, trMatch2}, gotTrIDs)
@@ -2533,7 +2624,7 @@ func TestDispatcher_GitHubSourceAuthorizerRefusesAllMatchedCandidatesOnce(t *tes
 		assert.Equal(t, 1, tr.FireCount)
 		assert.Equal(t, 1, tr.ErrorCount)
 		assert.Equal(t, store.TriggerFireStatusRefused, tr.LastFireStatus)
-		assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, tr.LastFireError)
+		assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, tr.LastFireError)
 	}
 }
 
@@ -2945,7 +3036,7 @@ func TestDispatcher_GitHubSourceAuthorizationPrecedesRuleEvaluation(t *testing.T
 		}
 		for _, id := range []string{trCorruptID, trMatchCELID, trNoMatchCELID} {
 			assert.Equal(t, store.TriggerFireStatusRefused, byTr[id].Status)
-			assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, byTr[id].Error)
+			assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, byTr[id].Error)
 		}
 	})
 
@@ -3497,7 +3588,7 @@ func TestDispatcher_GitHubSubjectModeSkip_UnauthorizedRefusesWithoutSkipClaimAnd
 	}
 
 	assert.Equal(t, store.TriggerFireStatusRefused, byEv[evUnauth].Status)
-	assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, byEv[evUnauth].Error)
+	assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, byEv[evUnauth].Error)
 	assert.Equal(t, "github:octo-org/octo-repo#42", byEv[evUnauth].Subject)
 
 	assert.Equal(t, store.TriggerFireStatusFired, byEv[evAuth1].Status)

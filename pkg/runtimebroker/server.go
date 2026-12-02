@@ -40,6 +40,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/brokercredentials"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/gcp"
@@ -48,6 +49,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/runtimebroker/harvest"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/templatecache"
@@ -325,7 +327,7 @@ func DefaultServerConfig() ServerConfig {
 		CORSEnabled:          false, // off by default: nothing calls the broker from a browser (opt in with server.broker.cors)
 		CORSAllowedOrigins:   []string{},
 		CORSAllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		CORSAllowedHeaders:   []string{"Authorization", "Content-Type", "X-Scion-Broker-Token", "X-API-Key", "X-Scion-Broker-ID", "X-Scion-Timestamp", "X-Scion-Nonce", "X-Scion-Signature", "X-Scion-Signed-Headers"},
+		CORSAllowedHeaders:   config.DefaultBrokerCORSAllowedHeaders(),
 		CORSMaxAge:           3600,
 		BrokerAuthEnabled:    true,
 		BrokerAuthStrictMode: true,
@@ -421,7 +423,7 @@ type Server struct {
 	// by agentID + "\x00" + projectID until the waking message arrives or the
 	// TTL expires.
 	pendingResume    *pendingResumeRegistry
-	pendingResumeTTL time.Duration // zero uses defaultPendingResumeTTL (override in tests)
+	pendingResumeTTL time.Duration // zero uses ReadySpec-derived TTL (override in tests)
 
 	// shutdownContext, when set (SetShutdownContext), returns the context
 	// Start passes to Shutdown once its ctx ends (ptone/scion#5054).
@@ -581,6 +583,13 @@ type Server struct {
 	saDiscoveryOnce      sync.Once
 	saDiscoveryClients   map[string]kubernetes.Interface
 	saDiscoveryClientsMu sync.Mutex
+
+	// harvestEngine performs bounded pre_delete and pre_reset trajectory +
+	// usage harvests (Tokenomics P6.1; post_exit deferred to a follow-up).
+	// When nil, harvest seams lazily construct a default engine if any
+	// HubConnection is configured.
+	harvestEngineMu sync.RWMutex
+	harvestEngine   *harvest.Engine
 	// newDiscoveryClient, when set, replaces the Kubernetes client builder
 	// of saDiscoveryClientset (kubeconfig path, context, timeout). Tests
 	// use it.
@@ -2537,7 +2546,9 @@ var ErrAgentListUnavailable = errors.New("agent runtime listing temporarily unav
 // listing error, an ambiguous match), which reflects a real problem
 // resolving an agent that may well exist and must still be surfaced as an
 // error rather than treated as "not found".
-var ErrAgentNotFound = errors.New("agent not found")
+// ErrAgentNotFound aliases agent.ErrAgentNotFound so runtimebroker and agent
+// lookups share a single typed sentinel.
+var ErrAgentNotFound = agent.ErrAgentNotFound
 
 // agentNotFoundError implements the existing "agent '<slug>' not found"
 // message while allowing errors.Is(err, ErrAgentNotFound) to match it.
@@ -2754,9 +2765,8 @@ func (s *Server) lookupAgentMatchForRun(ctx context.Context, slug, projectID, ru
 		return agentMatch{}, fmt.Errorf("agent '%s' is ambiguous: %d agents match in project %q", slug, len(targets), projectID)
 	case len(targets) == 1:
 		c := targets[0]
-		// Stop only; the record is never consumed here, and a runtime
-		// paired through runtimeOfManager carries no record.
-		return agentMatchFrom(slug, []api.AgentInfo{c.entry}, c.mgr, s.runtimeOfManager(c.mgr), config.RuntimeBuildRecord{})
+		rt, rec := s.runtimeAndRecordOfManager(ctx, c.mgr)
+		return agentMatchFrom(slug, []api.AgentInfo{c.entry}, c.mgr, rt, rec)
 	case listErr != nil:
 		return agentMatch{}, fmt.Errorf("%w: failed to list agents: %w", ErrAgentListUnavailable, listErr)
 	default:
@@ -3789,12 +3799,44 @@ func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
-// readJSON reads JSON from request body.
+// defaultMaxJSONBodyBytes bounds Runtime Broker JSON request bodies at
+// apiclient.MaxSignedRequestBodyBytes (2 MiB), matching the HMAC middleware
+// ceiling so unauthenticated/local requests cannot trigger unbounded reads.
+const defaultMaxJSONBodyBytes int64 = apiclient.MaxSignedRequestBodyBytes
+
+const defaultBodyTooLargeMsg = "request body exceeds maximum size"
+
+func isMaxBytesError(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
+}
+
+// readJSON reads JSON from request body with defaultMaxJSONBodyBytes enforced.
 func readJSON(r *http.Request, v interface{}) error {
+	return readJSONWithLimit(nil, r, defaultMaxJSONBodyBytes, v)
+}
+
+func readJSONWithLimit(w http.ResponseWriter, r *http.Request, maxBytes int64, v interface{}) error {
 	if r.Body == nil {
 		return fmt.Errorf("empty request body")
 	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v interface{}) bool {
+	if err := readJSONWithLimit(w, r, defaultMaxJSONBodyBytes, v); err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", defaultBodyTooLargeMsg, nil)
+			return false
+		}
+		BadRequest(w, "Invalid request body: "+err.Error())
+		return false
+	}
+	return true
 }
 
 // extractID extracts the ID from a URL path like "/api/v1/agents/{id}".

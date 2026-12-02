@@ -380,6 +380,8 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			caps.HomeFiles = true
 		case "githubtokeninstallationonly", "github_token_installation_only":
 			caps.GitHubTokenInstallationOnly = true
+		case "hubghcredentialref", "hub_gh_credential_ref":
+			caps.HubGHCredentialRef = true
 		case "reprovisionemptyperagent", "reprovision_empty_per_agent":
 			caps.ReprovisionEmptyPerAgent = true
 		case "changedfields", "changed_fields":
@@ -1221,6 +1223,15 @@ func (s *BrokerAuthService) requireLiveBroker(ctx context.Context, brokerID stri
 	}
 	return nil
 }
+
+// maxBrokerSignedJSONBodySize matches the 2 MiB HMAC signed-request ceiling
+// enforced by BrokerAuthMiddleware (apiclient.MaxSignedRequestBodyBytes) so
+// broker-authenticated JSON ingest endpoints never silently drop below the
+// signed ceiling.
+const (
+	maxBrokerSignedJSONBodySize = apiclient.MaxSignedRequestBodyBytes
+	brokerSignedBodyTooLargeMsg = apiclient.SignedBodyTooLargeMessage
+)
 
 // limitBrokerAuthBody bounds r's body before the verifier reads it to build
 // the canonical string. The verifiers have no response writer, so the cap is

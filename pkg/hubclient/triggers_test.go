@@ -261,6 +261,14 @@ func TestTriggerService(t *testing.T) {
 			ServerTime: now,
 		})
 	})
+	mux.HandleFunc("/api/v1/projects/proj-1/triggers/dialects", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodGet, r.Method)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]TriggerDialectCapability{
+			{Dialect: "cel", Admitted: true},
+			{Dialect: "system_one", Admitted: false, Reason: "not_granted"},
+		})
+	})
 	mux.HandleFunc("/api/v1/projects/proj-1/triggers/tr-456/render", func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodPost, r.Method)
 		assert.Equal(t, "evt-1", r.URL.Query().Get("eventId"))
@@ -347,6 +355,13 @@ func TestTriggerService(t *testing.T) {
 	require.NotNil(t, rendered.Slots.Name)
 	assert.Equal(t, "pr-42", rendered.Slots.Name.Rendered)
 	assert.Empty(t, rendered.Errors)
+
+	dialects, err := svc.Dialects(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: "cel", Admitted: true},
+		{Dialect: "system_one", Admitted: false, Reason: "not_granted"},
+	}, dialects)
 
 	require.NoError(t, svc.Delete(ctx, "tr-456"))
 }
@@ -535,4 +550,59 @@ func TestWebhookEndpointService_UpdateAndRotateSecret(t *testing.T) {
 	assert.Equal(t, 2, rotated.SecretVersion)
 	assert.Equal(t, "rotated-v2-secret", rotated.Secret)
 	assert.True(t, rotated.GraceWindowExpires.After(now))
+}
+
+func TestTriggerService_Simulate(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/projects/proj-1/triggers/simulate", func(w http.ResponseWriter, r *http.Request) {
+		var req SimulateTriggersRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.Equal(t, "ev-123", req.EventID)
+		assert.Equal(t, []string{"tr-1"}, req.TriggerIDs)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(SimulateTriggersResponse{
+			Event: SimulateEventSummary{
+				ID:         "ev-123",
+				Type:       "deploy.started",
+				Subject:    "svc/api",
+				Source:     TriggerSourceSpec{Kind: "webhook", ID: "ep-1"},
+				Synthetic:  false,
+				ReceivedAt: &now,
+			},
+			Candidates: []CandidateTrace{
+				{
+					Trigger:        CandidateTriggerRef{ID: "tr-1", Name: "deploy", Revision: 2, Status: "active"},
+					Types:          CandidateTypesResult{Match: true},
+					Elements:       []CandidateRuleElement{{Index: 1, Dialect: "cel", Class: "matched", DurationMs: 1}},
+					MatchedThrough: "1/1",
+					DecidedDialect: "cel",
+					Outcome:        "matched",
+					Subject:        &CandidateSubjectTrace{Value: "svc/api", Mode: "skip", Preview: "free"},
+					Actions:        []CandidateActionTrace{{Index: 0, Type: "dispatch_agent", Validate: "ok", Authority: "ok", Note: "would create agent from template default"}},
+					Limits:         &CandidateLimitsTrace{Rate: "ok", Concurrency: "ok"},
+				},
+			},
+			Notes:        []string{"rules changed since this event; trace reflects current rules"},
+			BudgetUsedMs: 2,
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := New(srv.URL)
+	require.NoError(t, err)
+	resp, err := c.Triggers("proj-1").Simulate(context.Background(), &SimulateTriggersRequest{
+		EventID:    "ev-123",
+		TriggerIDs: []string{"tr-1"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ev-123", resp.Event.ID)
+	assert.Equal(t, int64(2), resp.BudgetUsedMs)
+	require.Len(t, resp.Candidates, 1)
+	assert.Equal(t, "matched", resp.Candidates[0].Outcome)
+	assert.Equal(t, "1/1", resp.Candidates[0].MatchedThrough)
+	assert.Equal(t, []string{"rules changed since this event; trace reflects current rules"}, resp.Notes)
 }

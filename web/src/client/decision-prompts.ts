@@ -271,6 +271,12 @@ export type AnswerDecisionResult =
       replacedBy?: DecisionView;
       /** details.reason, on 403 message_denied / chat_post_denied. */
       reason?: string;
+      /**
+       * True on 403 message_denied when delivery was triggered solely by the
+       * comment on an interpreted confirmation (removing the comment lets the
+       * confirm succeed without delivery).
+       */
+      commentOnly?: boolean;
     };
 
 /**
@@ -282,7 +288,8 @@ export async function answerDecision(
   choiceId: string,
   idempotencyKey: string,
   surface?: DecisionAnswerSurface,
-  otherText?: string
+  otherText?: string,
+  comment?: string
 ): Promise<AnswerDecisionResult> {
   let res: Response;
   try {
@@ -294,6 +301,7 @@ export async function answerDecision(
         idempotency_key: idempotencyKey,
         ...(surface && surface !== 'native' ? { surface } : {}),
         ...(otherText !== undefined ? { other_text: otherText } : {}),
+        ...(comment ? { comment } : {}),
       }),
     });
   } catch {
@@ -323,6 +331,7 @@ export async function answerDecision(
     ...(isDecisionView(details.decision) ? { decision: details.decision } : {}),
     ...(isDecisionView(details.replacedBy) ? { replacedBy: details.replacedBy } : {}),
     ...(typeof details.reason === 'string' ? { reason: details.reason } : {}),
+    ...(details.commentOnly === true ? { commentOnly: true } : {}),
   };
 }
 
@@ -356,6 +365,12 @@ export type AnswerDecisionSetResult =
       reasons?: Record<string, string>;
       /** details.reason, on 403 message_denied / chat_post_denied. */
       reason?: string;
+      /**
+       * True on 403 message_denied when delivery was triggered solely by the
+       * comment on an interpreted confirmation (removing the comment lets the
+       * confirm succeed without delivery).
+       */
+      commentOnly?: boolean;
     };
 
 /**
@@ -366,7 +381,8 @@ export async function answerDecisionSet(
   messageId: string,
   answers: readonly SetAnswer[],
   idempotencyKey: string,
-  surface?: DecisionAnswerSurface
+  surface?: DecisionAnswerSurface,
+  comment?: string
 ): Promise<AnswerDecisionSetResult> {
   let res: Response;
   try {
@@ -381,6 +397,7 @@ export async function answerDecisionSet(
           ...(a.otherText !== undefined ? { other_text: a.otherText } : {}),
         })),
         ...(surface && surface !== 'native' ? { surface } : {}),
+        ...(comment ? { comment } : {}),
       }),
     });
   } catch {
@@ -422,6 +439,7 @@ export async function answerDecisionSet(
     ...(decisions ? { decisions } : {}),
     ...(reasons ? { reasons } : {}),
     ...(typeof details.reason === 'string' ? { reason: details.reason } : {}),
+    ...(details.commentOnly === true ? { commentOnly: true } : {}),
   };
 }
 

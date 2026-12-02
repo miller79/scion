@@ -39,12 +39,22 @@ const (
 	FieldRawSha256 = "raw_sha256"
 	// FieldCompressedSize holds the string denoting the compressed_size field in the database.
 	FieldCompressedSize = "compressed_size"
+	// FieldChargedBytes holds the string denoting the charged_bytes field in the database.
+	FieldChargedBytes = "charged_bytes"
 	// FieldCompressedSha256 holds the string denoting the compressed_sha256 field in the database.
 	FieldCompressedSha256 = "compressed_sha256"
 	// FieldIncompleteTail holds the string denoting the incomplete_tail field in the database.
 	FieldIncompleteTail = "incomplete_tail"
 	// FieldSessionID holds the string denoting the session_id field in the database.
 	FieldSessionID = "session_id"
+	// FieldArtifactSize holds the string denoting the artifact_size field in the database.
+	FieldArtifactSize = "artifact_size"
+	// FieldArtifactSha256 holds the string denoting the artifact_sha256 field in the database.
+	FieldArtifactSha256 = "artifact_sha256"
+	// FieldSnapshotMethod holds the string denoting the snapshot_method field in the database.
+	FieldSnapshotMethod = "snapshot_method"
+	// FieldUploadSource holds the string denoting the upload_source field in the database.
+	FieldUploadSource = "upload_source"
 	// FieldObjectPath holds the string denoting the object_path field in the database.
 	FieldObjectPath = "object_path"
 	// FieldManifestPath holds the string denoting the manifest_path field in the database.
@@ -79,9 +89,14 @@ var Columns = []string{
 	FieldByteEnd,
 	FieldRawSha256,
 	FieldCompressedSize,
+	FieldChargedBytes,
 	FieldCompressedSha256,
 	FieldIncompleteTail,
 	FieldSessionID,
+	FieldArtifactSize,
+	FieldArtifactSha256,
+	FieldSnapshotMethod,
+	FieldUploadSource,
 	FieldObjectPath,
 	FieldManifestPath,
 	FieldStatus,
@@ -128,12 +143,20 @@ var (
 	RawSha256Validator func(string) error
 	// CompressedSizeValidator is a validator for the "compressed_size" field. It is called by the builders before save.
 	CompressedSizeValidator func(int64) error
+	// DefaultChargedBytes holds the default value on creation for the "charged_bytes" field.
+	DefaultChargedBytes int64
+	// ChargedBytesValidator is a validator for the "charged_bytes" field. It is called by the builders before save.
+	ChargedBytesValidator func(int64) error
 	// CompressedSha256Validator is a validator for the "compressed_sha256" field. It is called by the builders before save.
 	CompressedSha256Validator func(string) error
 	// DefaultIncompleteTail holds the default value on creation for the "incomplete_tail" field.
 	DefaultIncompleteTail bool
 	// DefaultSessionID holds the default value on creation for the "session_id" field.
 	DefaultSessionID string
+	// DefaultUploadSource holds the default value on creation for the "upload_source" field.
+	DefaultUploadSource string
+	// UploadSourceValidator is a validator for the "upload_source" field. It is called by the builders before save.
+	UploadSourceValidator func(string) error
 	// ObjectPathValidator is a validator for the "object_path" field. It is called by the builders before save.
 	ObjectPathValidator func(string) error
 	// DefaultManifestPath holds the default value on creation for the "manifest_path" field.
@@ -225,6 +248,11 @@ func ByCompressedSize(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCompressedSize, opts...).ToFunc()
 }
 
+// ByChargedBytes orders the results by the charged_bytes field.
+func ByChargedBytes(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldChargedBytes, opts...).ToFunc()
+}
+
 // ByCompressedSha256 orders the results by the compressed_sha256 field.
 func ByCompressedSha256(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCompressedSha256, opts...).ToFunc()
@@ -238,6 +266,26 @@ func ByIncompleteTail(opts ...sql.OrderTermOption) OrderOption {
 // BySessionID orders the results by the session_id field.
 func BySessionID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSessionID, opts...).ToFunc()
+}
+
+// ByArtifactSize orders the results by the artifact_size field.
+func ByArtifactSize(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldArtifactSize, opts...).ToFunc()
+}
+
+// ByArtifactSha256 orders the results by the artifact_sha256 field.
+func ByArtifactSha256(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldArtifactSha256, opts...).ToFunc()
+}
+
+// BySnapshotMethod orders the results by the snapshot_method field.
+func BySnapshotMethod(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSnapshotMethod, opts...).ToFunc()
+}
+
+// ByUploadSource orders the results by the upload_source field.
+func ByUploadSource(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUploadSource, opts...).ToFunc()
 }
 
 // ByObjectPath orders the results by the object_path field.

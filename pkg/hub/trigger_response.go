@@ -132,27 +132,29 @@ type TriggerMatchSpec struct {
 
 // TriggerActionSpec holds the action executed when a trigger matches.
 type TriggerActionSpec struct {
-	Type            string                   `json:"type"`
-	AgentID         string                   `json:"agentId,omitempty"`
-	AgentName       string                   `json:"agentName,omitempty"`
-	Message         string                   `json:"message,omitempty"`
-	Interrupt       bool                     `json:"interrupt,omitempty"`
-	Plain           bool                     `json:"plain,omitempty"`
-	Wake            bool                     `json:"wake,omitempty"`
-	Offline         string                   `json:"offline,omitempty"`
-	QueueTTLSeconds int                      `json:"queueTtlSeconds,omitempty"`
-	NameConflict    string                   `json:"nameConflict,omitempty"`
-	Template        string                   `json:"template,omitempty"`
-	Task            string                   `json:"task,omitempty"`
-	Branch          string                   `json:"branch,omitempty"`
-	Labels          map[string]string        `json:"labels,omitempty"`
-	Ephemeral       bool                     `json:"ephemeral,omitempty"`
-	GithubToken     string                   `json:"githubToken,omitempty"`
-	AgentRole       string                   `json:"agentRole,omitempty"`
-	ReuseMessage    string                   `json:"reuseMessage,omitempty"`
-	AckComment      *DispatchAgentAckComment `json:"ackComment,omitempty"`
-	UntrustedVars   []string                 `json:"untrustedVars,omitempty"`
-	NoAuth          bool                     `json:"noAuth,omitempty"`
+	Type               string                   `json:"type"`
+	AgentID            string                   `json:"agentId,omitempty"`
+	AgentName          string                   `json:"agentName,omitempty"`
+	Message            string                   `json:"message,omitempty"`
+	Interrupt          bool                     `json:"interrupt,omitempty"`
+	Plain              bool                     `json:"plain,omitempty"`
+	Wake               bool                     `json:"wake,omitempty"`
+	Offline            string                   `json:"offline,omitempty"`
+	QueueTTLSeconds    int                      `json:"queueTtlSeconds,omitempty"`
+	NameConflict       string                   `json:"nameConflict,omitempty"`
+	Template           string                   `json:"template,omitempty"`
+	Task               string                   `json:"task,omitempty"`
+	Branch             string                   `json:"branch,omitempty"`
+	Labels             map[string]string        `json:"labels,omitempty"`
+	Ephemeral          bool                     `json:"ephemeral,omitempty"`
+	GithubToken        string                   `json:"githubToken,omitempty"`
+	AgentRole          string                   `json:"agentRole,omitempty"`
+	AgentRoleSource    string                   `json:"agentRoleSource,omitempty"`
+	EffectiveAgentRole string                   `json:"effectiveAgentRole,omitempty"`
+	ReuseMessage       string                   `json:"reuseMessage,omitempty"`
+	AckComment         *DispatchAgentAckComment `json:"ackComment,omitempty"`
+	UntrustedVars      []string                 `json:"untrustedVars,omitempty"`
+	NoAuth             bool                     `json:"noAuth,omitempty"`
 
 	// github.comment action fields (Stage 3 §7.1).
 	Body          string `json:"body,omitempty"`
@@ -178,6 +180,15 @@ type TriggerSubjectSpec struct {
 	CoalesceWindow string `json:"coalesce_window,omitempty"`
 }
 
+// TriggerNotifySpec configures failure notifications on a trigger definition
+// (Stage 2 §10, matching web/src/components/triggers/types.ts TriggerNotifySpec).
+type TriggerNotifySpec struct {
+	OnOutcomes []string `json:"onOutcomes,omitempty"`
+	UserNotice *bool    `json:"userNotice,omitempty"`
+	AgentID    string   `json:"agentId,omitempty"`
+	AgentName  string   `json:"agentName,omitempty"`
+}
+
 // TriggerResponse is the API representation of a trigger definition.
 type TriggerResponse struct {
 	ID                      string              `json:"id"`
@@ -192,6 +203,7 @@ type TriggerResponse struct {
 	Subject                 TriggerSubjectSpec  `json:"subject"`
 	MaxFiresPerMinute       int                 `json:"maxFiresPerMinute,omitempty"`
 	MaxConcurrentDispatches int                 `json:"maxConcurrentDispatches,omitempty"`
+	Notify                  *TriggerNotifySpec  `json:"notify,omitempty"`
 	Status                  string              `json:"status"`
 	StatusReason            string              `json:"statusReason,omitempty"`
 	AuthorizationRevision   int                 `json:"authorizationRevision"`
@@ -492,6 +504,7 @@ func buildTriggerActionSpec(rev *execRevealer, actionType, rawPayload string) Tr
 			spec.Ephemeral = p.Ephemeral
 			spec.GithubToken = p.GithubToken
 			spec.AgentRole = p.AgentRole
+			spec.AgentRoleSource = p.AgentRoleSource
 			spec.ReuseMessage = p.ReuseMessage
 			if p.AckComment != nil {
 				cp := *p.AckComment
@@ -542,7 +555,18 @@ func buildTriggerResponse(rev *execRevealer, tr store.Trigger) TriggerResponse {
 	normActions, actionsErr := triggerActions(tr)
 	respActions := make([]TriggerActionSpec, len(normActions))
 	for i, a := range normActions {
-		respActions[i] = buildTriggerActionSpec(rev, a.Type, a.Payload)
+		spec := buildTriggerActionSpec(rev, a.Type, a.Payload)
+		if spec.Type == store.TriggerActionDispatchAgent {
+			// Condition A (ptone/scion#9837): the Hub is the single source of
+			// truth for githubToken normalization; GET/LIST/POST/PATCH/resume
+			// return the effective token so clients echo verbatim.
+			spec.GithubToken = resolveEffectiveDispatchGitHubToken(spec.GithubToken, tr.SourceKind)
+			// O-a (ptone/scion#9837): expose the live effective role (min of
+			// stored role and live caps for defaulted roles) beside the stored
+			// role so lowered caps are visible without rewriting stored state.
+			spec.EffectiveAgentRole = rev.effectiveDispatchAgentRole(tr, spec)
+		}
+		respActions[i] = spec
 	}
 	var mirroredAction TriggerActionSpec
 	if actionsErr == nil && len(respActions) == 1 {
@@ -556,6 +580,21 @@ func buildTriggerResponse(rev *execRevealer, tr store.Trigger) TriggerResponse {
 	var coalesceWindow string
 	if tr.CoalesceWindowSeconds > 0 {
 		coalesceWindow = (time.Duration(tr.CoalesceWindowSeconds) * time.Second).String()
+	}
+	var notifySpec *TriggerNotifySpec
+	if tr.Notify != nil && !tr.Notify.IsEmpty() {
+		ns := &TriggerNotifySpec{
+			AgentID:   tr.Notify.AgentID,
+			AgentName: tr.Notify.AgentName,
+		}
+		if len(tr.Notify.OnOutcomes) > 0 {
+			ns.OnOutcomes = append([]string(nil), tr.Notify.OnOutcomes...)
+		}
+		if tr.Notify.UserNotice != nil {
+			v := *tr.Notify.UserNotice
+			ns.UserNotice = &v
+		}
+		notifySpec = ns
 	}
 	return TriggerResponse{
 		ID:          tr.ID,
@@ -578,6 +617,7 @@ func buildTriggerResponse(rev *execRevealer, tr store.Trigger) TriggerResponse {
 		},
 		MaxFiresPerMinute:       tr.MaxFiresPerMinute,
 		MaxConcurrentDispatches: tr.MaxConcurrentDispatches,
+		Notify:                  notifySpec,
 		Status:                  tr.Status,
 		StatusReason:            tr.StatusReason,
 		AuthorizationRevision:   tr.AuthorizationRevision,
@@ -598,6 +638,68 @@ func buildTriggerResponses(rev *execRevealer, triggers []store.Trigger) []Trigge
 		out[i] = buildTriggerResponse(rev, triggers[i])
 	}
 	return out
+}
+
+// effectiveDispatchAgentRole computes the live effective agentRole for a
+// dispatch_agent action in GET/LIST/POST/PATCH/resume responses (ptone/scion#9837 O-a, RQ-C).
+// For defaulted roles (installation_default or ladder) and empty stored roles
+// ("" = resolved at fire), this returns min(base, project/hub max, parent-agent
+// role, recorded delegation ceiling) so a lowered cap or fire-time ladder value
+// is visible beside the unchanged stored role.
+func (rev *execRevealer) effectiveDispatchAgentRole(tr store.Trigger, spec TriggerActionSpec) string {
+	if spec.NoAuth {
+		return string(AgentRoleNone)
+	}
+	stored := AgentRole(spec.AgentRole)
+	isDefaulted := stored == "" ||
+		spec.AgentRoleSource == AgentRoleSourceInstallationDefault ||
+		spec.AgentRoleSource == AgentRoleSourceLadder
+	if !isDefaulted || rev == nil || rev.s == nil || rev.s.store == nil {
+		return string(stored)
+	}
+	ctx := rev.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rev.projects == nil {
+		rev.projects = map[string]*store.Project{}
+	}
+	proj, ok := rev.projects[tr.ProjectID]
+	if !ok {
+		if p, err := rev.s.store.GetProject(ctx, tr.ProjectID); err == nil {
+			proj = p
+		}
+		rev.projects[tr.ProjectID] = proj
+	}
+	eff := stored
+	if eff == "" {
+		effTok := resolveEffectiveDispatchGitHubToken(spec.GithubToken, tr.SourceKind)
+		if effTok == DispatchAgentGitHubTokenInstallation {
+			eff = rev.s.projectDefaultInstallationAgentRole(proj)
+		} else {
+			eff = rev.s.projectDefaultAgentRole(proj)
+		}
+	}
+	if proj != nil {
+		eff = minRole(eff, rev.s.effectiveMaxAgentRole(proj))
+	}
+	if tr.InitiatorPrincipalKind == store.DelegationPrincipalAgent && tr.InitiatorPrincipalID != "" {
+		if rev.agentRoleCeilings == nil {
+			rev.agentRoleCeilings = map[string]AgentRole{}
+		}
+		parentRole, cached := rev.agentRoleCeilings[tr.InitiatorPrincipalID]
+		if !cached {
+			parentRole, _ = rev.s.callerAgentRoleCeiling(ctx, tr.InitiatorPrincipalID)
+			rev.agentRoleCeilings[tr.InitiatorPrincipalID] = parentRole
+		}
+		eff = minRole(eff, parentRole)
+	}
+	if tr.AuthorityCeiling.Kind != store.EffectCeilingUnrecorded {
+		if capped, _, fits := childRoleWithinCeiling(tr.AuthorityCeiling, eff, false); fits {
+			eff = capped
+		}
+	}
+	return string(eff)
 }
 
 func decodeTriggerFireRuleTrace(raw string) *TriggerRuleTrace {

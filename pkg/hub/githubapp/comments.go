@@ -26,11 +26,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	triggithub "github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/github"
 )
 
 const (
 	// MaxCommentBodyBytes is GitHub's maximum comment body length in UTF-8 bytes.
-	MaxCommentBodyBytes = 65536
+	MaxCommentBodyBytes = triggithub.MaxCommentBodyBytes
 
 	// maxFireIDBytes bounds a trigger fire identifier embedded in a comment marker.
 	maxFireIDBytes = 256
@@ -107,12 +109,13 @@ type CommentUser struct {
 
 // IssueComment represents a GitHub issue, PR conversation, or PR review comment.
 type IssueComment struct {
-	ID        int64       `json:"id"`
-	Body      string      `json:"body"`
-	HTMLURL   string      `json:"html_url"`
-	User      CommentUser `json:"user"`
-	CreatedAt time.Time   `json:"created_at"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	ID           int64       `json:"id"`
+	Body         string      `json:"body"`
+	HTMLURL      string      `json:"html_url"`
+	User         CommentUser `json:"user"`
+	CreatedAt    time.Time   `json:"created_at"`
+	UpdatedAt    time.Time   `json:"updated_at"`
+	Deduplicated bool        `json:"-"`
 }
 
 type createCommentRequest struct {
@@ -260,6 +263,7 @@ func (c *Client) PostCommentIdempotent(ctx context.Context, installationToken st
 				continue
 			}
 			found := existing[i]
+			found.Deduplicated = true
 			return &found, nil
 		}
 	}

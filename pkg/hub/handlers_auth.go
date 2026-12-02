@@ -51,12 +51,13 @@ type AuthLoginResponse struct {
 
 // UserResponse is the user info returned in auth responses.
 type UserResponse struct {
-	ID           string `json:"id"`
-	Email        string `json:"email"`
-	DisplayName  string `json:"displayName"`
-	Role         string `json:"role"`
-	AvatarURL    string `json:"avatarUrl,omitempty"`
-	ViewAsMember bool   `json:"viewAsMember,omitempty"`
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	DisplayName   string `json:"displayName"`
+	Role          string `json:"role"`
+	AvatarURL     string `json:"avatarUrl,omitempty"`
+	ViewAsMember  bool   `json:"viewAsMember,omitempty"`
+	PrincipalKind string `json:"principalKind,omitempty"`
 
 	// Preferences is populated only by handleAuthMe, from a live store read.
 	Preferences *store.UserPreferences `json:"preferences,omitempty"`
@@ -627,6 +628,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 							"email", claims.Email, "user_id", user.ID, "role", role, "error", err)
 					}
 				}
+				s.InvalidatePooledGroupCacheForUser(user.ID)
 				s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: user.ID})
 			}
 		}
@@ -771,6 +773,10 @@ func (s *Server) handleAuthValidate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxAuthLogoutBodyBytes bounds POST /api/v1/auth/logout, a public route
+// (RoutePublic) that accepts at most an optional refreshToken JSON object.
+const maxAuthLogoutBodyBytes int64 = 4 << 10
+
 // handleAuthLogout handles POST /api/v1/auth/logout.
 // In proxy mode, this is a no-op (the proxy owns the session).
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -781,7 +787,14 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req AuthLogoutRequest
-	_ = json.NewDecoder(r.Body).Decode(&req) // Empty body is fine for logout.
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAuthLogoutBodyBytes)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
+		// Empty or non-JSON body is fine for logout.
+	}
 
 	// TODO: In production, add the refresh token to a blacklist
 	// For now, just acknowledge the logout
@@ -812,9 +825,10 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	// but should still be recognized as authenticated callers.
 	if agentIdent := GetAgentIdentityFromContext(r.Context()); agentIdent != nil {
 		writeJSON(w, http.StatusOK, UserResponse{
-			ID:          agentIdent.ID(),
-			DisplayName: "agent:" + agentIdent.ID(),
-			Role:        "agent",
+			ID:            agentIdent.ID(),
+			DisplayName:   "agent:" + agentIdent.ID(),
+			Role:          "agent",
+			PrincipalKind: identity.Type(),
 		})
 		return
 	}
@@ -826,12 +840,13 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, UserResponse{
-		ID:           user.ID(),
-		Email:        user.Email(),
-		DisplayName:  user.DisplayName(),
-		Role:         user.Role(),
-		ViewAsMember: authUserViewAsMember(user),
-		Preferences:  loadUserPreferences(r.Context(), s.store, user.ID()),
+		ID:            user.ID(),
+		Email:         user.Email(),
+		DisplayName:   user.DisplayName(),
+		Role:          user.Role(),
+		ViewAsMember:  authUserViewAsMember(user),
+		PrincipalKind: identity.Type(),
+		Preferences:   loadUserPreferences(r.Context(), s.store, user.ID()),
 	})
 }
 
@@ -1804,7 +1819,11 @@ func (s *Server) signInPolicyDeps() signInPolicyDeps {
 		ensureSuperAdminBinding: s.ensureSuperAdminBinding,
 		deleteSuperAdminBinding: s.deleteSuperAdminBinding,
 		syncGrants: func(ctx context.Context, userID, role string) error {
-			return syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+			err := syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+			if err == nil {
+				s.InvalidatePooledGroupCacheForUser(userID)
+			}
+			return err
 		},
 		applyDefaultGrants: func(ctx context.Context, userID, role string) error {
 			return applyDefaultUserRoleGrants(ctx, s.store, userID, role, s.DefaultUserRole(), s.CustomDefaultRoleEnabled())
@@ -2070,6 +2089,16 @@ func (s *Server) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check authorized domains before reading the request body.
+	authorizedDomains := s.AuthorizedDomains()
+	if len(authorizedDomains) > 0 {
+		if !isEmailInDomains(strings.ToLower(user.Email()), authorizedDomains) {
+			writeError(w, http.StatusForbidden, "unauthorized_domain",
+				"your email domain is not authorized to join this hub", nil)
+			return
+		}
+	}
+
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -2086,16 +2115,6 @@ func (s *Server) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 	if s.inviteService == nil {
 		InternalError(w)
 		return
-	}
-
-	// Check authorized domains before allowing redemption
-	authorizedDomains := s.AuthorizedDomains()
-	if len(authorizedDomains) > 0 {
-		if !isEmailInDomains(strings.ToLower(user.Email()), authorizedDomains) {
-			writeError(w, http.StatusForbidden, "unauthorized_domain",
-				"your email domain is not authorized to join this hub", nil)
-			return
-		}
 	}
 
 	invite, err := s.inviteService.RedeemCode(r.Context(), req.Code, user.Email(), user.ID())

@@ -28,6 +28,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 )
 
@@ -95,6 +96,10 @@ type AgentService interface {
 	// Uses the Hub's broadcast endpoint which routes through the message broker (if available)
 	// or performs direct fan-out as a fallback.
 	BroadcastMessage(ctx context.Context, msg *messages.StructuredMessage, interrupt bool) (*BroadcastResponse, error)
+
+	// BroadcastMessageWithOptions broadcasts a structured message with optional
+	// parameters such as the client's auto-detected time zone.
+	BroadcastMessageWithOptions(ctx context.Context, msg *messages.StructuredMessage, opts BroadcastOptions) (*BroadcastResponse, error)
 
 	// SubmitEnv submits gathered environment variables for an agent after a 202 env-gather response.
 	SubmitEnv(ctx context.Context, agentID string, req *SubmitEnvRequest) (*CreateAgentResponse, error)
@@ -348,6 +353,9 @@ type GCPIdentityConfig struct {
 type CreateAgentResponse struct {
 	Agent    *Agent   `json:"agent"`
 	Warnings []string `json:"warnings,omitempty"`
+	// AlreadyRunning is true when an explicit resume request targeted an agent
+	// that was already running; no broker dispatch or state mutation occurred.
+	AlreadyRunning bool `json:"alreadyRunning,omitempty"`
 	// UploadURLs is populated during workspace bootstrap (non-git projects).
 	UploadURLs []transfer.UploadURLInfo `json:"uploadUrls,omitempty"`
 	// Expires indicates when the upload URLs expire.
@@ -356,6 +364,10 @@ type CreateAgentResponse struct {
 	// EnvGather is populated when the Hub returns HTTP 202, indicating the
 	// broker needs additional env vars that only the CLI can provide.
 	EnvGather *EnvGatherResponse `json:"envGather,omitempty"`
+
+	// TrajectoryCapture reports the effective Track 2 trajectory capture policy
+	// for the agent's project when experiment tokenomics.trajectory_capture is on.
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
 }
 
 // EnvGatherResponse contains env requirements returned by the Hub when the
@@ -986,6 +998,7 @@ func (s *agentService) SendMessage(ctx context.Context, agentID string, message 
 type MessageResponse struct {
 	MessageID  string `json:"message_id"`
 	Status     string `json:"status"`
+	Held       bool   `json:"held,omitempty"`
 	Agent      string `json:"agent"`
 	AgentPhase string `json:"agent_phase"`
 	// Deferred is set when Status is "deferred": the recipient is
@@ -996,6 +1009,9 @@ type MessageResponse struct {
 	// the sender can reply into it. Empty on hubs that predate this field,
 	// or when the message was not recorded in a conversation.
 	ConversationID string `json:"conversation_id,omitempty"`
+	// Cursor is the opaque eventfeed cursor positioned at the persisted
+	// message's conversation sequence, allocated atomically with the message.
+	Cursor string `json:"cursor,omitempty"`
 	// MentionResults reports the outcome of server-side @mention fan-out,
 	// one entry per resolved mention name. Empty when the message had no
 	// mentions, or on hubs that predate this field.
@@ -1010,11 +1026,14 @@ type MessageResponse struct {
 	AttachmentWarnings []AttachmentWarning `json:"attachment_warnings,omitempty"`
 }
 
-// AttachmentWarning names one attachment the hub could not record on a sent
-// message, for example because the file was staged on a different broker
-// than the hub and so does not exist on the hub host.
+// AttachmentWarning names one attachment the hub could not record or bind on a
+// sent message, for example because the file was staged on a different broker
+// than the hub or because a named upload was already bound to another message.
 type AttachmentWarning struct {
-	// Path is the attachment path as sent.
+	// ID is the uploaded attachment ID when the warning concerns a named
+	// attachment upload that could not be bound.
+	ID string `json:"id,omitempty"`
+	// Path is the attachment path or filename as sent.
 	Path string `json:"path"`
 	// Reason is the hub's short explanation.
 	Reason string `json:"reason"`
@@ -1036,6 +1055,25 @@ type SendMessageOptions struct {
 	// AttachmentIDs names attachments the sender uploaded
 	// (AttachmentUploader.UploadAttachments), by id (ptone/scion#4596).
 	AttachmentIDs []string
+	// ClientTimezone is the client's auto-detected IANA time zone name, used
+	// by the hub when the human sender has no pinned profile time zone
+	// (ptone/scion#10366).
+	ClientTimezone string
+	// ThreadRef carries a Google Chat thread resource name
+	// ("spaces/<space>/threads/<thread>") for user-authenticated scion-chat-app
+	// inbound messages.
+	// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+	ThreadRef string
+}
+
+// BroadcastOptions holds optional parameters for BroadcastMessageWithOptions.
+type BroadcastOptions struct {
+	// Interrupt the harness before sending.
+	Interrupt bool
+	// ClientTimezone is the client's auto-detected IANA time zone name, used
+	// by the hub when the human sender has no pinned profile time zone
+	// (ptone/scion#10366).
+	ClientTimezone string
 }
 
 // SendStructuredMessage sends a structured message to an agent.
@@ -1059,6 +1097,9 @@ func (s *agentService) SendStructuredMessageWithOptions(ctx context.Context, age
 		Wake              bool                        `json:"wake,omitempty"`
 		Mentions          []string                    `json:"mentions,omitempty"`
 		AttachmentIDs     []string                    `json:"attachment_ids,omitempty"`
+		ClientTimezone    string                      `json:"client_timezone,omitempty"`
+		// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+		ThreadRef string `json:"thread_ref,omitempty"`
 	}{
 		StructuredMessage: msg,
 		Interrupt:         opts.Interrupt,
@@ -1066,6 +1107,8 @@ func (s *agentService) SendStructuredMessageWithOptions(ctx context.Context, age
 		Wake:              opts.Wake,
 		Mentions:          opts.Mentions,
 		AttachmentIDs:     opts.AttachmentIDs,
+		ClientTimezone:    opts.ClientTimezone,
+		ThreadRef:         opts.ThreadRef,
 	}
 	resp, err := s.c.post(ctx, s.agentPath(agentID)+"/message", body, nil)
 	if err != nil {
@@ -1137,8 +1180,6 @@ type OutboundMessageRequest struct {
 	Type            string            `json:"type,omitempty"`
 	Urgent          bool              `json:"urgent,omitempty"`
 	Attachments     []string          `json:"attachments,omitempty"`
-	Channel         string            `json:"channel,omitempty"`
-	ThreadID        string            `json:"thread_id,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	ConversationID  string            `json:"conversation_id,omitempty"`
 	ConversationRef string            `json:"conversation_ref,omitempty"`
@@ -1278,15 +1319,23 @@ type BroadcastResponse struct {
 
 // BroadcastMessage broadcasts a structured message to all running agents in the project.
 func (s *agentService) BroadcastMessage(ctx context.Context, msg *messages.StructuredMessage, interrupt bool) (*BroadcastResponse, error) {
+	return s.BroadcastMessageWithOptions(ctx, msg, BroadcastOptions{Interrupt: interrupt})
+}
+
+// BroadcastMessageWithOptions broadcasts a structured message to all running
+// agents in the project with optional parameters.
+func (s *agentService) BroadcastMessageWithOptions(ctx context.Context, msg *messages.StructuredMessage, opts BroadcastOptions) (*BroadcastResponse, error) {
 	if s.projectID == "" {
 		return nil, fmt.Errorf("broadcast requires a project-scoped agent service")
 	}
 	body := struct {
 		StructuredMessage *messages.StructuredMessage `json:"structured_message"`
 		Interrupt         bool                        `json:"interrupt,omitempty"`
+		ClientTimezone    string                      `json:"client_timezone,omitempty"`
 	}{
 		StructuredMessage: msg,
-		Interrupt:         interrupt,
+		Interrupt:         opts.Interrupt,
+		ClientTimezone:    opts.ClientTimezone,
 	}
 	resp, err := s.c.post(ctx, "/api/v1/projects/"+url.PathEscape(s.projectID)+"/broadcast", body, nil)
 	if err != nil {

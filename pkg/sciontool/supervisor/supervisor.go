@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/dirfd"
@@ -107,6 +110,13 @@ type Config struct {
 	// itself (see chownRecursive's doc comment) is unconditional — it is
 	// behaviour-preserving and has no legitimate dependent case.
 	RequirePrivilegeDrop bool
+	// WorkloadIsolation strips all SCION_* control environment variables from
+	// the child environment as the last step of childEnv (after HOME/USER,
+	// SCION_EXTRA_PATH, AuthEnv, EnvOverlay, and SecretOverrides), keeping
+	// only keys in workloadScionAllowlist (initially empty). Enabled for
+	// shell execution containers so tmux shells, Conduit SSH sessions, and
+	// approved commands run in a clean workstation environment.
+	WorkloadIsolation bool
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -219,7 +229,7 @@ func (s *Supervisor) Run(ctx context.Context, args []string) (int, error) {
 	// that the child process needs to write to. Without this, the child (running as
 	// UID/GID from the credential drop) gets permission denied on its own home.
 	if s.config.UID > 0 && s.config.GID > 0 && s.config.Username != "" {
-		home := "/home/" + s.config.Username
+		home := resolveSupervisorHomeDir(s.config.Username)
 		err := chownRecursive(home, s.config.UID, s.config.GID, s.config.RequirePrivilegeDrop)
 		if err != nil {
 			log.Error("Failed to chown home directory %s: %v", home, err)
@@ -519,7 +529,32 @@ func childEnv(cfg Config, base []string, applySecrets, logSteps bool) ([]string,
 	if cfg.NativeTelemetryPolicy != "" {
 		env = removeEnvVar(env, hooks.NativeTelemetryPolicyKey)
 	}
+	if cfg.WorkloadIsolation {
+		env = StripScionControlEnv(env)
+	}
 	return env, nil
+}
+
+// workloadScionAllowlist holds SCION_* variable names explicitly permitted to
+// cross the PID 1 -> workload boundary when Config.WorkloadIsolation is set.
+// Intentionally empty: all SCION_* control variables are stripped by prefix.
+var workloadScionAllowlist = map[string]bool{}
+
+// StripScionControlEnv removes every KEY=VALUE entry whose key starts with
+// "SCION_" unless the key is in workloadScionAllowlist.
+func StripScionControlEnv(env []string) []string {
+	result := make([]string, 0, len(env))
+	for _, e := range env {
+		key := e
+		if i := strings.IndexByte(e, '='); i >= 0 {
+			key = e[:i]
+		}
+		if strings.HasPrefix(key, "SCION_") && !workloadScionAllowlist[key] {
+			continue
+		}
+		result = append(result, e)
+	}
+	return result
 }
 
 // setEnvVar sets or replaces an environment variable in a list of KEY=VALUE strings.
@@ -669,3 +704,43 @@ func logChownEntryError(name string, cerr error) {
 // it) without needing a real mount to exercise. The production value is
 // fixed; only tests reassign it, and always restore it afterward.
 var checkMountSource = fsutil.CheckMountSource
+
+var (
+	homeBaseDirMu         sync.RWMutex
+	homeBaseDir           = "/home"
+	homeBaseDirOverridden bool
+)
+
+// SetHomeBaseDirForTest redirects Supervisor.Run's home-directory chown base
+// from "/home" to dir for the duration of a test (or TestMain), returning a
+// cleanup function that restores the previous value. Under `go test`,
+// Supervisor.Run panics if it attempts to chown "/home/<username>" without
+// this override active, preventing a root test runner from mutating the
+// container's real /home/scion (ptone/scion#10004).
+func SetHomeBaseDirForTest(dir string) func() {
+	homeBaseDirMu.Lock()
+	origDir := homeBaseDir
+	origOverridden := homeBaseDirOverridden
+	homeBaseDir = dir
+	homeBaseDirOverridden = true
+	homeBaseDirMu.Unlock()
+
+	return func() {
+		homeBaseDirMu.Lock()
+		homeBaseDir = origDir
+		homeBaseDirOverridden = origOverridden
+		homeBaseDirMu.Unlock()
+	}
+}
+
+func resolveSupervisorHomeDir(username string) string {
+	homeBaseDirMu.RLock()
+	base := homeBaseDir
+	overridden := homeBaseDirOverridden
+	homeBaseDirMu.RUnlock()
+
+	if testing.Testing() && !overridden {
+		panic(fmt.Sprintf("scion/supervisor: Supervisor.Run attempted to chown /home/%s during a test without supervisor.SetHomeBaseDirForTest()", username))
+	}
+	return filepath.Join(base, username)
+}

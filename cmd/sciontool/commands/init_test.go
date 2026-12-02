@@ -185,6 +185,9 @@ func TestInitCommand_Integration(t *testing.T) {
 	if os.Getenv("SCION_INTEGRATION_TEST") == "" {
 		t.Skip("skipping integration test: SCION_INTEGRATION_TEST not set")
 	}
+	if os.Geteuid() == 0 {
+		t.Skip("skipping integration test as root: subprocess runs real sciontool init against container paths")
+	}
 
 	// Clear Hub env vars so the subprocess cannot talk to the real Hub
 	// and corrupt agent state. See issue #123.
@@ -1007,7 +1010,8 @@ func TestWriteEnvFile_DirChownSurvivesSwapAfterWrite(t *testing.T) {
 	t.Cleanup(func() { scionDirOwnerUID = origOwnerUID })
 
 	t.Setenv("SCION_AGENT_NAME", "test-agent")
-	writeEnvFile(tmpHome, os.Getuid(), os.Getgid())
+	uid, gid := nonRootTestUIDGID()
+	writeEnvFile(tmpHome, uid, gid)
 
 	// The victim directory must be completely untouched: same mode, same
 	// change time (chowning even to the same uid/gid still bumps ctime, so
@@ -2793,13 +2797,14 @@ func scionEnvFileCtime(t *testing.T, tmpHome string) syscall.Timespec {
 // chown gate runs — not before the whole call — so the content-write's own
 // ctime bump doesn't get misread as evidence the chown ran.
 func TestWriteEnvFile_ChownGating(t *testing.T) {
+	targetUID, targetGID := nonRootTestUIDGID()
 	tests := []struct {
 		name      string
 		reportUID uint32
 		wantChown bool
 	}{
 		{name: "root-owned (uid 0) triggers chown", reportUID: 0, wantChown: true},
-		{name: "already owned by target uid: no-op skip", reportUID: uint32(os.Getuid()), wantChown: false},
+		{name: "already owned by target uid: no-op skip", reportUID: uint32(targetUID), wantChown: false},
 		{name: "unexpected other owner: refuse/skip", reportUID: 424242, wantChown: false},
 	}
 
@@ -2819,7 +2824,7 @@ func TestWriteEnvFile_ChownGating(t *testing.T) {
 			}
 			t.Cleanup(func() { writeEnvFileAfterWriteForTest = nil })
 
-			writeEnvFile(tmpHome, os.Getuid(), os.Getgid())
+			writeEnvFile(tmpHome, targetUID, targetGID)
 			after := scionEnvFileCtime(t, tmpHome)
 
 			gotChown := after != before
@@ -4066,4 +4071,40 @@ func TestScopedCredentialConfigArg_HostScoped(t *testing.T) {
 	if s := scopedCredentialConfigArg("github.com/org/repo"); !strings.HasPrefix(s, "credential.https://github.com.helper=") {
 		t.Errorf("schemeless URL must scope to the https host, got %q", s)
 	}
+}
+
+func TestCloneUserIDs_SingleUIDNamespace(t *testing.T) {
+	origLookup, origMapped := scionUserLookup, setupHostUserIsUIDMapped
+	t.Cleanup(func() {
+		scionUserLookup = origLookup
+		setupHostUserIsUIDMapped = origMapped
+	})
+
+	scionUserLookup = func(name string) (*user.User, error) {
+		return &user.User{Username: name, Uid: "1000", Gid: "1000", HomeDir: "/home/scion"}, nil
+	}
+
+	t.Run("unmapped scion UID keeps 0:0 in single-UID rootless namespace", func(t *testing.T) {
+		setupHostUserIsUIDMapped = func(uid int) bool { return uid == 0 }
+		uid, gid := cloneUserIDs(0, 0)
+		if uid != 0 || gid != 0 {
+			t.Errorf("cloneUserIDs(0, 0) = (%d, %d), want (0, 0) when UID 1000 is unmapped", uid, gid)
+		}
+	})
+
+	t.Run("mapped scion UID falls back to 1000:1000", func(t *testing.T) {
+		setupHostUserIsUIDMapped = func(int) bool { return true }
+		uid, gid := cloneUserIDs(0, 0)
+		if uid != 1000 || gid != 1000 {
+			t.Errorf("cloneUserIDs(0, 0) = (%d, %d), want (1000, 1000) when UID 1000 is mapped", uid, gid)
+		}
+	})
+
+	t.Run("explicit non-zero UID passes through unchanged", func(t *testing.T) {
+		setupHostUserIsUIDMapped = func(int) bool { return false }
+		uid, gid := cloneUserIDs(1002, 1003)
+		if uid != 1002 || gid != 1003 {
+			t.Errorf("cloneUserIDs(1002, 1003) = (%d, %d), want (1002, 1003)", uid, gid)
+		}
+	})
 }

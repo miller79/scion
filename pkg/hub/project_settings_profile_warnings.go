@@ -26,6 +26,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
 // Save-time warnings for per-profile default GCP service accounts
@@ -39,13 +40,15 @@ import (
 // the problem so the user learns about it at save time. Warnings never fail
 // the request, and an unknown state never warns.
 
-// projectSettingsWithWarnings is a project settings response plus advisory
-// warnings. Embedding keeps the JSON identical to a bare
-// hubclient.ProjectSettings when there are no warnings, so clients that
-// decode the settings fields are unaffected.
+// projectSettingsWithWarnings is a project settings response plus its
+// optimistic concurrency revision and advisory warnings. Embedding keeps the
+// settings fields at the top level, so clients that decode ProjectSettings are
+// unaffected.
 type projectSettingsWithWarnings struct {
 	*hubclient.ProjectSettings
-	Warnings []string `json:"warnings,omitempty"`
+	Revision          int64                                            `json:"revision"`
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
+	Warnings          []string                                         `json:"warnings,omitempty"`
 }
 
 // profileDefaultSAWarnings returns the warnings for the per-profile default

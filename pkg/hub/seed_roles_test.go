@@ -223,7 +223,9 @@ func TestBuiltInRoles_HubAdminConstraintPermissions(t *testing.T) {
 // (ptone/scion#4603).
 func TestBuiltInRoles_HubAdminRevision(t *testing.T) {
 	admin := builtInRoleByName(t, store.SystemRoleHubAdmin)
-	assert.Equal(t, 20, admin.Revision)
+	assert.Equal(t, 22, admin.Revision)
+	assert.Contains(t, admin.Permissions, "system_one.evaluate")
+	assert.Contains(t, admin.Permissions, "project.trajectory.read")
 	assert.Contains(t, admin.Permissions, "project.manage_system_one_instances")
 	assert.Contains(t, admin.Permissions, "broker.manage")
 	assert.NotContains(t, admin.Permissions, "broker.update")
@@ -1106,11 +1108,12 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 				"harness_config.create", "harness_config.delete",
 				"harness_config.list", "harness_config.read", "harness_config.update",
 				"project.chat_post", "project.delete", "project.list", "project.manage", "project.manage_message_policies", "project.manage_system_one_instances", "project.manage_visitors",
-				"project.read", "project.read_message_policies", "project.secret_read", "project.set_messaging_policy", "project.update",
+				"project.read", "project.read_message_policies", "project.secret_read", "project.set_messaging_policy", "project.trajectory.read", "project.update",
 				"scheduled_event.create", "scheduled_event.delete",
 				"scheduled_event.list", "scheduled_event.read", "scheduled_event.update",
 				"skill.create", "skill.delete", "skill.list", "skill.read",
 				"skill.register", "skill.update",
+				"system_one.evaluate",
 				"template.create", "template.delete", "template.list",
 				"template.read", "template.update",
 				"trigger.create", "trigger.delete", "trigger.list",
@@ -1135,11 +1138,12 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 				"harness_config.create",
 				"harness_config.list", "harness_config.read", "harness_config.update",
 				"project.chat_post", "project.list", "project.manage", "project.manage_message_policies", "project.manage_system_one_instances", "project.manage_visitors",
-				"project.read", "project.read_message_policies", "project.secret_read", "project.update",
+				"project.read", "project.read_message_policies", "project.secret_read", "project.trajectory.read", "project.update",
 				"scheduled_event.create",
 				"scheduled_event.list", "scheduled_event.read", "scheduled_event.update",
 				"skill.create", "skill.list", "skill.read",
 				"skill.register", "skill.update",
+				"system_one.evaluate",
 				"template.create", "template.list",
 				"template.read", "template.update",
 				"trigger.create", "trigger.list", "trigger.read", "trigger.update",
@@ -1159,6 +1163,7 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 				"project.chat_post", "project.list", "project.read", "project.read_message_policies",
 				"scheduled_event.create", "scheduled_event.list", "scheduled_event.read",
 				"skill.list", "skill.read",
+				"system_one.evaluate",
 				"template.create", "template.list", "template.read",
 				"trigger.create", "trigger.list", "trigger.read",
 				"webhook_endpoint.create", "webhook_endpoint.list", "webhook_endpoint.read",
@@ -1189,9 +1194,9 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 // TestProjectRoleRevisions verifies the current revision of each project role.
 func TestProjectRoleRevisions(t *testing.T) {
 	wantRevisions := map[string]int{
-		store.ProjectRoleOwner:   18,
-		store.ProjectRoleAdmin:   16,
-		store.ProjectRoleMember:  11,
+		store.ProjectRoleOwner:   20,
+		store.ProjectRoleAdmin:   18,
+		store.ProjectRoleMember:  12,
 		store.ProjectRoleVisitor: 1,
 		store.ProjectRoleViewer:  2,
 	}
@@ -1216,9 +1221,9 @@ func TestProjectRoleReconciliationConverges(t *testing.T) {
 		revision    int
 		permissions func() []string
 	}{
-		{store.ProjectRoleOwner, 18, projectOwnerPermissionIDs},
-		{store.ProjectRoleAdmin, 16, projectAdminPermissionIDs},
-		{store.ProjectRoleMember, 11, projectMemberCuratedPermissionIDs},
+		{store.ProjectRoleOwner, 20, projectOwnerPermissionIDs},
+		{store.ProjectRoleAdmin, 18, projectAdminPermissionIDs},
+		{store.ProjectRoleMember, 12, projectMemberCuratedPermissionIDs},
 		{store.ProjectRoleVisitor, 1, projectVisitorPermissionIDs},
 		{store.ProjectRoleViewer, 2, projectViewerPermissionIDs},
 	}

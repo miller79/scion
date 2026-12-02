@@ -49,12 +49,29 @@ type triggerRuntime struct {
 	queue                *durablequeue.StoreQueue
 	ruleMetrics          *trigger.OTelRuleEvalMetrics
 	templateRefusalAudit trigger.TemplateRefusalAuditSink
+	simulateAudit        trigger.SimulateAuditSink
+	simulateLastAt       map[string]time.Time // per-project 250ms simulate rate cap (§3.3)
+	simulateRateWindow   time.Duration        // zero uses defaultTriggerSimulateRateWindow (250ms); negative disables in tests
 	drainer              *durablequeue.Drainer
 	retryDrainer         *durablequeue.Drainer
 	cancel               context.CancelFunc
 	done                 chan struct{}
 	started              bool
-	projectCapNotify     map[string]time.Time // per-trigger 1h cooldown for project live-agent cap notification (§7.4)
+	projectCapNotify     map[string]time.Time // per-trigger 1h cooldown for project live-agent cap warning log (§7.4)
+	notifyNow            func() time.Time     // optional clock override for notify-on-failure tests
+	ackCommentTimeout    time.Duration        // optional override for AfterRecord ack timeout (defaults to trigger.DefaultPerFireTimeout)
+}
+
+func (s *Server) ackCommentTimeout() time.Duration {
+	if s != nil {
+		s.triggers.mu.Lock()
+		d := s.triggers.ackCommentTimeout
+		s.triggers.mu.Unlock()
+		if d > 0 {
+			return d
+		}
+	}
+	return trigger.DefaultPerFireTimeout
 }
 
 // SetTriggerTemplateRefusalAuditSink overrides the audit sink used for
@@ -123,15 +140,49 @@ type serverTriggerCore struct {
 }
 
 var (
-	_ trigger.Core                 = serverTriggerCore{}
-	_ trigger.FireAdmitter         = serverTriggerCore{}
-	_ trigger.SourceAuthorizer     = serverTriggerCore{}
-	_ trigger.SourceEnricher       = serverTriggerCore{}
-	_ trigger.PostEvaluationHook   = serverTriggerCore{}
-	_ trigger.ReuseMessageRenderer = serverTriggerCore{}
-	_ trigger.PreFireRefuser       = serverTriggerCore{}
-	_ trigger.RetryTargetChecker   = serverTriggerCore{}
+	_ trigger.Core                     = serverTriggerCore{}
+	_ trigger.FireAdmitter             = serverTriggerCore{}
+	_ trigger.SourceAuthorizer         = serverTriggerCore{}
+	_ trigger.RecordedAuthorityChecker = serverTriggerCore{}
+	_ trigger.SourceEnricher           = serverTriggerCore{}
+	_ trigger.PostEvaluationHook       = serverTriggerCore{}
+	_ trigger.ReuseMessageRenderer     = serverTriggerCore{}
+	_ trigger.PreFireRefuser           = serverTriggerCore{}
+	_ trigger.RetryTargetChecker       = serverTriggerCore{}
+	_ trigger.FireOutcomeNotifier      = serverTriggerCore{}
 )
+
+// CheckRecordedAuthority implements trigger.RecordedAuthorityChecker for System
+// One-bearing triggers before any model evaluation or egress (T2 M1). Delegates
+// to Server.checkRecordedTriggerCreateAuthority in firecore_authority.go so
+// resolveRecordedAuthority stays contained in firecore_*.go without referencing
+// store.Trigger there.
+func (c serverTriggerCore) CheckRecordedAuthority(ctx context.Context, tr *store.Trigger) (string, error) {
+	if c.srv == nil || tr == nil {
+		return "", errors.New("trigger recorded authority checker unavailable")
+	}
+	rec := hubfire.RecordedAuthority{
+		DefinitionKind: hubfire.DefinitionKindTrigger,
+		DefinitionID:   tr.ID,
+		Attribution:    tr.InitiatorAttribution,
+		Ceiling:        tr.AuthorityCeiling,
+	}
+	allowed, err := c.srv.checkRecordedTriggerCreateAuthority(ctx, tr.ProjectID, rec)
+	if err != nil {
+		return "", err
+	}
+	if !allowed {
+		return trigger.ErrFireRecordedAuthorityRefused, nil
+	}
+	return "", nil
+}
+
+func (c serverTriggerCore) NotifyFireOutcome(ctx context.Context, tr *store.Trigger, fire *store.TriggerFire, outcome hubfire.FireOutcome) {
+	if c.srv == nil {
+		return
+	}
+	c.srv.notifyTriggerFire(ctx, tr, fire, outcome)
+}
 
 func (c serverTriggerCore) PreFireRefusal(ctx context.Context, tr *store.Trigger, actionType string, ev *hubfire.FireEvent) (string, string, bool) {
 	if c.srv == nil || tr == nil || ev == nil {
@@ -431,7 +482,8 @@ func (s *Server) notifyTriggerProjectCapReached(ctx context.Context, req hubfire
 	rt.projectCapNotify[triggerID] = now
 	rt.mu.Unlock()
 
-	// P7 hook point: invoke notifyFireOutcome(ctx, req, FireOutcome{Status: skipped, Error: "project trigger-agent cap"}, ...) here.
+	// Hub user/agent failure notification (§10) is dispatched outside any WithTx
+	// by serverTriggerCore.NotifyFireOutcome once the skipped fire row commits.
 	slog.WarnContext(ctx, "trigger dispatch skipped: project live trigger-agent cap reached",
 		"project_id", req.ProjectID,
 		"trigger_id", triggerID,
@@ -574,6 +626,10 @@ func (c serverTriggerCore) Experiment(name string) bool {
 	return c.srv.experimentEnabled(name)
 }
 
+func (s *Server) preFireRefusal(ctx context.Context, triggerID, actionType string, ev *hubfire.FireEvent) (string, string, bool) {
+	return (serverTriggerCore{srv: s}).PreFireRefusal(ctx, &store.Trigger{ID: triggerID}, actionType, ev)
+}
+
 func (c serverTriggerCore) OnEventEvaluated(ctx context.Context, ev *store.TriggerEvent, outcome trigger.EventEvaluationOutcome, attempts int) {
 	if c.srv == nil || ev == nil {
 		return
@@ -592,22 +648,37 @@ func (c serverTriggerCore) OnEventEvaluated(ctx context.Context, ev *store.Trigg
 // authorizeGitHubAppAssociation (using existing caches). Definitive
 // errGitHubAssociationUnauthorized updates project.GitHubAppStatus to
 // association_unauthorized and returns (false, nil) so matched candidates
-// record refused "github association not authorized". Inconclusive
+// record refused "source association not authorized". Inconclusive
 // errGitHubAssociationCheckFailed updates project.GitHubAppStatus to
 // association_check_failed and returns an error so the durable queue backs off
 // and retries until MaxAge without refusing the event.
 func (c serverTriggerCore) AuthorizeEventSource(ctx context.Context, ev *store.TriggerEvent) (bool, error) {
+	if c.srv == nil {
+		if ev == nil || ev.SourceKind != store.TriggerSourceKindGitHub {
+			return true, nil
+		}
+		return false, nil
+	}
+	return c.srv.authorizeGitHubEventSource(ctx, ev, true)
+}
+
+// authorizeGitHubEventSource checks whether a github event's installation
+// association is authorized on its project. When persistStatus is true (live
+// dispatch), definitive/inconclusive failures update project.GitHubAppStatus
+// and successes clear prior error status; when false (dry-run simulate), the
+// check is strictly read-only.
+func (s *Server) authorizeGitHubEventSource(ctx context.Context, ev *store.TriggerEvent, persistStatus bool) (bool, error) {
 	if ev == nil || ev.SourceKind != store.TriggerSourceKindGitHub {
 		return true, nil
 	}
-	if c.srv == nil || c.srv.store == nil {
+	if s == nil || s.store == nil {
 		return false, nil
 	}
 	instID, err := strconv.ParseInt(strings.TrimSpace(ev.SourceID), 10, 64)
 	if err != nil || instID <= 0 {
 		return false, nil
 	}
-	project, err := c.srv.store.GetProject(ctx, ev.ProjectID)
+	project, err := s.store.GetProject(ctx, ev.ProjectID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -620,23 +691,31 @@ func (c serverTriggerCore) AuthorizeEventSource(ctx context.Context, ev *store.T
 	if project == nil || project.GitHubInstallationID == nil || *project.GitHubInstallationID != instID {
 		return false, nil
 	}
-	if _, authzErr := c.srv.authorizeGitHubAppAssociation(ctx, project, instID); authzErr != nil {
+	if _, authzErr := s.authorizeGitHubAppAssociation(ctx, project, instID); authzErr != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		errCode := githubAssociationErrorCode(authzErr)
-		c.srv.updateProjectGitHubAppStatus(ctx, project, store.GitHubAppStateError,
-			errCode, githubAppStatusMessage(errCode))
+		if persistStatus {
+			errCode := githubAssociationErrorCode(authzErr)
+			s.updateProjectGitHubAppStatus(ctx, project, store.GitHubAppStateError,
+				errCode, githubAppStatusMessage(errCode))
+		}
 		if errors.Is(authzErr, errGitHubAssociationCheckFailed) {
-			slog.WarnContext(ctx, "GitHub trigger fire deferred: installation association check inconclusive; will retry",
-				"project_id", project.ID, "installation_id", instID, "event_id", ev.ID, "error", authzErr)
+			if persistStatus {
+				slog.WarnContext(ctx, "GitHub trigger fire deferred: installation association check inconclusive; will retry",
+					"project_id", project.ID, "installation_id", instID, "event_id", ev.ID, "error", authzErr)
+			}
 			return false, authzErr
 		}
-		slog.WarnContext(ctx, "GitHub trigger fire refused: installation association not authorized",
-			"project_id", project.ID, "installation_id", instID, "event_id", ev.ID, "error", authzErr)
+		if persistStatus {
+			slog.WarnContext(ctx, "GitHub trigger fire refused: installation association not authorized",
+				"project_id", project.ID, "installation_id", instID, "event_id", ev.ID, "error", authzErr)
+		}
 		return false, nil
 	}
-	c.srv.clearProjectGitHubAssociationErrorStatus(ctx, project)
+	if persistStatus {
+		s.clearProjectGitHubAssociationErrorStatus(ctx, project)
+	}
 	return true, nil
 }
 
@@ -882,7 +961,7 @@ func (s *Server) newTriggerDispatcher(queue *durablequeue.StoreQueue) (*trigger.
 		TxRunner:      txRunner,
 		Core:          core,
 		Storage:       s.GetStorage,
-		SubjectClaims: trigger.NewSubjectClaims(s.store, s.store, nil),
+		SubjectClaims: trigger.NewSubjectClaims(s.store, s.store, nil).WithMetrics(metrics),
 		Rules:         s.TriggerRules(),
 		RuleMetrics:   s.triggers.ruleMetrics,
 		Metrics:       metrics,
@@ -952,6 +1031,11 @@ func (s *Server) runTriggerMaintenance(ctx context.Context) {
 		Logger: logging.Subsystem("hub.triggers"),
 	})
 	serverTriggerMetrics{srv: s}.RecordReaperRun(res.FiresReaped, runAt, err)
+	if res.ClaimsReleased > 0 {
+		m := serverTriggerMetrics{srv: s}
+		m.RecordSubjectClaim(SubjectClaimStateActive, -int64(res.ClaimsReleased))
+		m.RecordSubjectClaim(SubjectClaimStateReleased, int64(res.ClaimsReleased))
+	}
 	if err != nil {
 		slog.Error("Scheduler: trigger maintenance failed", "error", err)
 	}

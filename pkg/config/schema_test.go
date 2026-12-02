@@ -1805,7 +1805,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       egress_trust_bundle: egress-mitm.ate.dev
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1821,7 +1821,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       egress_trust_bundle: ""
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1837,7 +1837,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       egress_trust_bundle: some-other-bundle
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1853,7 +1853,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       bogus_field: "nope"
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -2041,4 +2041,19 @@ func TestValidateSchemas_RequiredSecretTypes(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestValidateSettings_UnknownKeyInsideRef(t *testing.T) {
+	// server.maintenance is defined via "$ref": "#/$defs/serverMaintenance" with
+	// "additionalProperties": false. An unknown key inside it must report both
+	// the object path and the offending key name (ptone/scion#3049).
+	doc := []byte("schema_version: \"1\"\nserver:\n  maintenance:\n    bogus_key: true\n")
+	errs, err := ValidateSettings(doc, "1")
+	require.NoError(t, err)
+	require.Len(t, errs, 1, "expected a single leaf validation error, got: %v", errs)
+	assert.Equal(t, "server/maintenance", errs[0].Path)
+	assert.Contains(t, errs[0].Message, "bogus_key")
+	assert.NotContains(t, errs[0].Message, "validation failed")
+	assert.Contains(t, errs[0].Error(), "server/maintenance")
+	assert.Contains(t, errs[0].Error(), "bogus_key")
 }

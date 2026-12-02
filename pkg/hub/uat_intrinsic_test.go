@@ -288,15 +288,18 @@ func TestUATIntrinsic_RegistryTableNotWidened(t *testing.T) {
 func TestUATIntrinsic_CeilingReadersUseHopCeiling(t *testing.T) {
 	allowed := map[string]map[string]bool{
 		"EffectCeilingAllows": {
-			"uatIntrinsicDecides":        true, // compares the stored and the hop ceiling
-			"deliverIDsAllowedByChain":   true, // a chain fold
-			"authorizeMessageFire":       true, // scheduler/deferred ceiling: not a token hop
-			"authorizeScheduledWake":     true, // scheduler ceiling: not a token hop
-			"authorizeExecFire":          true, // scheduler/deferred ceiling: not a token hop
-			"authorizeGitHubCommentFire": true, // deferred trigger ceiling: not a token hop
+			"uatIntrinsicDecides":                 true, // compares the stored and the hop ceiling
+			"deliverIDsAllowedByChain":            true, // a chain fold
+			"authorizeMessageFire":                true, // scheduler/deferred ceiling: not a token hop
+			"authorizeScheduledWake":              true, // scheduler ceiling: not a token hop
+			"authorizeExecFire":                   true, // scheduler/deferred ceiling: not a token hop
+			"authorizeProviderFire":               true, // deferred trigger ceiling: not a token hop
+			"checkRecordedTriggerCreateAuthority": true, // deferred trigger ceiling: not a token hop (M1 pre-egress)
 		},
 		"childRoleWithinCeiling": {
-			"planAgentDelegatorReissue": true, // an agent parent's ceiling (agentRowEffectCeiling)
+			"planAgentDelegatorReissue":             true, // an agent parent's ceiling (agentRowEffectCeiling)
+			"BackfillInstallationTriggerAgentRoles": true, // deferred trigger ceiling (tr.AuthorityCeiling): not a token hop; only lowers: min(stored/requested, recorded ceiling, live caps), never raises (proved by the §4.2/O2 cap tests)
+			"effectiveDispatchAgentRole":            true, // deferred trigger ceiling (tr.AuthorityCeiling): not a token hop; only lowers: min(stored/requested, recorded ceiling, live caps), never raises (proved by the §4.2/O2 cap tests)
 		},
 		// No exceptions: every caller passes uatHopEffectCeiling inline, so
 		// missingRoleSelectors (below) always reads a hop ceiling.

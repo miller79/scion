@@ -338,10 +338,7 @@ func TestUnreachableNC_DM_DeletedPeerAgent(t *testing.T) {
 	if err := s.CreateAgent(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	agent.DeletedAt = time.Now()
-	if err := s.UpdateAgent(ctx, agent); err != nil {
-		t.Fatal(err)
-	}
+	markAgentSoftDeletedAt(t, ctx, s, agent.ID, time.Now())
 
 	dmKey := "dm:agent:" + agent.ID + ":user:" + DevUserID
 	setDMConversationID(t, s, dmKey, proj.ID)
@@ -426,7 +423,7 @@ func TestUnreachableNC_DispatchErrorBranch_ResponseReasonSanitizedLikeRow(t *tes
 func TestUnreachableNC_RoutingPlanError_DeletedDefault_NotMislabelledUnreachable(t *testing.T) {
 	d := &brokerMockDispatcher{}
 	srv, s, topic, _ := unreachableTestSetup(t, "running", true, d)
-	srv.store = &errListAgentsStore{Store: s, err: errors.New("list agents: connection reset by peer")}
+	srv.store = newErrListAgentsStore(s, errors.New("list agents: connection reset by peer"))
 
 	code, resp, m := unreachableSend(t, srv, s, topic, "hello")
 	if code != http.StatusCreated {
@@ -467,7 +464,7 @@ func TestUnreachableNC_TransientDefaultLookupError_FallsThroughToHumanToHuman(t 
 	}
 	setTopicConversationID(t, db, s, topicID, proj.ID)
 
-	srv.store = &transientAgentLookupStore{Store: s, failSlug: "ghost-agent", err: errors.New("connection reset by peer")}
+	srv.store = newTransientAgentLookupStore(s, "ghost-agent", errors.New("connection reset by peer"))
 
 	code, resp, m := unreachableSend(t, srv, s, topicID, "hello")
 	if code != http.StatusCreated {
@@ -547,8 +544,7 @@ func TestUnreachableNC_DM_DeletedAndMissingAgentSameOutcome(t *testing.T) {
 	soft := &store.Agent{ID: tid("dm-soft-gone"), ProjectID: proj.ID, Name: "Soft", Slug: "soft-gone",
 		Phase: "running", OwnerID: DevUserID, CreatedBy: DevUserID}
 	require.NoError(t, s.CreateAgent(ctx, soft))
-	soft.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, soft))
+	markAgentSoftDeletedAt(t, ctx, s, soft.ID, time.Now())
 
 	hard := &store.Agent{ID: tid("dm-hard-gone"), ProjectID: proj.ID, Name: "Hard", Slug: "hard-gone",
 		Phase: "running", OwnerID: DevUserID, CreatedBy: DevUserID}

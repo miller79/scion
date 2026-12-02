@@ -223,6 +223,72 @@ func (s *Server) removeAgentScopedSecretsCtx(ctx context.Context, backend secret
 	return ok
 }
 
+// removeProjectScopedSecrets removes project-scope secrets (including internal
+// secrets such as SCION_GIT_SSH_KEY) from the external secret backend after a
+// project hard-delete transaction commits. It uses a detached cleanup context
+// with one retry and logs the backend's external secret name when removal
+// still fails, matching removeAgentScopedSecretsCtx.
+func (s *Server) removeProjectScopedSecrets(ctx context.Context, projectID string, keys []string) bool {
+	if projectID == "" || len(keys) == 0 {
+		return true
+	}
+	backend := s.GetSecretBackend()
+	if backend == nil {
+		return true
+	}
+	return s.removeProjectScopedSecretsCtx(ctx, backend, projectID, keys)
+}
+
+func (s *Server) removeProjectScopedSecretsCtx(ctx context.Context, backend secret.SecretBackend, projectID string, keys []string) bool {
+	cctx, cancel := detachedCleanupContext(ctx, agentScopedSecretCleanupTimeout)
+	defer cancel()
+
+	seen := make(map[string]struct{}, len(keys))
+	unique := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			unique = append(unique, k)
+		}
+	}
+
+	namer, _ := backend.(externalSecretNamer)
+	ok := true
+	removed := 0
+	for _, key := range unique {
+		var delErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			delErr = backend.Delete(cctx, key, secret.ScopeProject, projectID)
+			if delErr == nil || errors.Is(delErr, store.ErrNotFound) {
+				delErr = nil
+				break
+			}
+			if cctx.Err() != nil {
+				break
+			}
+		}
+		if delErr != nil {
+			ok = false
+			attrs := []any{
+				"project_id", projectID,
+				"name", key,
+				"error", delErr,
+			}
+			if namer != nil {
+				attrs = append(attrs, "secret_name", namer.ExternalSecretName(key, secret.ScopeProject, projectID))
+			}
+			slog.Error("project delete: failed to remove project-scope secret from backend after retry; remove manually", attrs...)
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		slog.Info("project delete: removed project-scope secrets from backend",
+			"project_id", projectID, "count", removed)
+	}
+	return ok
+}
+
 // withAgentSecretCleanup runs fn (a hard-delete, purge, env-gather recreate,
 // or create compensation transaction) with an in-transaction key collector
 // attached to txCtx so agentHardDeleteWork captures the exact agent-scope key
@@ -353,6 +419,7 @@ func (s *Server) emitPostCommitDeletedAgentCommandRequests(ctx context.Context, 
 	}
 	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentScopedSecretCleanupTimeout)
 	defer cancel()
+	withdrawn := make([]*store.CommandRequest, 0, len(order))
 	for _, id := range order {
 		cr := byID[id]
 		if cr.Status != store.CommandRequestStatusWithdrawn ||
@@ -360,6 +427,7 @@ func (s *Server) emitPostCommitDeletedAgentCommandRequests(ctx context.Context, 
 			cr.WithdrawnReason != "agent deleted" {
 			continue
 		}
+		withdrawn = append(withdrawn, cr)
 		s.publishCommandRequestUpdated(postCtx, cr, nil)
 		ts := time.Now().UTC()
 		if cr.ResolvedAt != nil {
@@ -384,6 +452,7 @@ func (s *Server) emitPostCommitDeletedAgentCommandRequests(ctx context.Context, 
 			Timestamp: ts,
 		})
 	}
+	s.publishCommandRequestInboxHintsOnce(postCtx, withdrawn)
 }
 
 // snapshotAgentSecrets reads the metadata and values of all agent-scoped

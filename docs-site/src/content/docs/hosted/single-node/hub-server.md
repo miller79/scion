@@ -106,7 +106,7 @@ server:
   auth:
     dev_mode: true
 ```
-Dev auth requires a loopback listen host (`127.0.0.1`, `::1`, or `localhost`), both when the web server is enabled and when the Hub API runs standalone without `--enable-web`. The token is written to `~/.scion/dev-token` on startup. The CLI automatically uses this token for a loopback Hub, and browser sign-in uses a single-use launch link opened or printed by `scion server start` or `scion server open` (`POST /auth/dev-launch` and `GET /auth/dev-signin`).
+Dev auth requires a loopback listen host (`127.0.0.1`, `::1`, or `localhost`), both when the web server is enabled and when the Hub API runs standalone without `--enable-web`. The token is written to `~/.scion/dev-token` on startup. The CLI automatically uses this token for a loopback Hub, and browser sign-in uses a single-use launch link opened or printed by `scion server start` or `scion server open` (`POST /auth/dev-launch`, confirmation page on `GET /auth/dev-signin`, and redemption on `POST /auth/dev-signin`).
 
 ### User Access Tokens (Programmatic)
 
@@ -315,7 +315,7 @@ server:
 
 Setting `driver: postgres` marks the Hub as an HA deployment. Events and Runtime Broker commands then reach every Hub replica through Postgres `LISTEN/NOTIFY`. In hosted mode (`--hosted`, or server mode `hosted` or its legacy spelling `production` in `settings.yaml` or `SCION_SERVER_MODE`), the Hub then runs the HA startup checks and refuses to start without an explicit `server.hub.hub_id`, a `server.database.url`, GCS storage (`server.storage.provider: gcs` with a bucket) and a durable session secret, plus the IAP settings when `server.auth.mode` is `proxy` (see [Deploy on GCP](/scion/hosted/ha/setup-gcp/)). See [Database (`server.database`)](/scion/reference/server-config/#database-serverdatabase) for the fields.
 
-To move an existing SQLite Hub to Postgres, run `scion server migrate`:
+To move an existing SQLite Hub to Postgres, stop the source Hub and run `scion server migrate` against an empty PostgreSQL database:
 
 ```bash
 scion server migrate \
@@ -323,7 +323,23 @@ scion server migrate \
   --to "postgres://scion:secret@db.example.com:5432/scion?sslmode=require"
 ```
 
-The copy reads the SQLite file without changing it, skips rows already in the destination (so a failed run can be restarted), and compares row counts after each table. A restart expects the destination to hold only rows from an earlier run; rows changed or deleted in the source since then are not reconciled, and a row-count mismatch stops the run. The SQLite file is kept unless you pass `--drop-source`.
+**Preconditions and guarantees:**
+
+- **Source stopped:** The SQLite file is opened read-only (`PRAGMA query_only`) and read inside a single snapshot transaction. The command refuses to run if `hub_instances` shows a live Hub heartbeat; stop the source Hub first (or pass `--source-running-ok` if a crashed Hub never recorded `stopped_at`).
+- **Source schema current:** Before copying, the command verifies that every Ent table/column and non-Ent migration ledger (`webchat_migrations`, `artifact_migrations`) matches the current `scion` version. If the source schema is older, start the Hub once on the SQLite database with this `scion` version, stop it, and re-run `scion server migrate`. A source database written by a newer `scion` version is refused.
+- **Empty target & atomic rollback:** `scion server migrate` only copies into an empty PostgreSQL database (a populated target is refused). All Ent tables, M2M join tables, `webchat_*`, and `artifact*` tables are copied in foreign-key order inside a single PostgreSQL transaction, all PostgreSQL sequences are reset, and per-table `COUNT(*)` totals are verified before commit. Any failure rolls back cleanly, leaving target data tables empty so re-running is safe.
+- **External state:** Secrets ciphertext, secret references, and artifact metadata are copied verbatim without decrypting or moving external blobs. Configure the PostgreSQL Hub with the same secret backend, encryption keys, and artifact storage as the source Hub.
+- **Reporting & options:** On completion, the command prints a per-table report (source, filtered, target, status), reset sequences, and a summary line; pass `--json` for machine-readable JSON output on stdout, and `--ignore-source-table=<name>` (repeatable) to acknowledge any legacy unclassified SQLite tables. The SQLite file is kept unless you pass `--drop-source`.
+
+When the Hub switches to `driver: postgres`, hub-managed chat plugins (such as `scion-plugin-discord`) automatically receive the Postgres connection settings on next start. If you run the Discord plugin against SQLite, migrate its database into the same Postgres instance before restarting the Hub:
+
+```bash
+scion-plugin-discord migrate \
+  --from /var/lib/scion/discord.db \
+  --to "postgres://scion:secret@db.example.com:5432/scion?sslmode=require"
+```
+
+The plugin migration opens the SQLite file strictly read-only, copies all durable tables (`channel_links`, `user_mappings`, `thread_defaults`, `notification_prefs`) and `conversation_context` with idempotent upserts, skips ephemeral cache/TTL tables (`user_project_agents`, `pending_ask_users`, `callback_lookups`), and verifies per-table `COUNT(*)` equality between source and target.
 
 ## Storage Backends
 

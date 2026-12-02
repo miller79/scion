@@ -74,6 +74,9 @@ func (TrajectorySegment) Fields() []ent.Field {
 			NotEmpty(),
 		field.Int64("compressed_size").
 			Positive(),
+		field.Int64("charged_bytes").
+			NonNegative().
+			Default(0),
 		field.String("compressed_sha256").
 			NotEmpty(),
 		field.Bool("incomplete_tail").
@@ -81,6 +84,18 @@ func (TrajectorySegment) Fields() []ent.Field {
 		field.String("session_id").
 			Optional().
 			Default(""),
+		field.Int64("artifact_size").
+			Optional().
+			Nillable(),
+		field.String("artifact_sha256").
+			Optional().
+			Nillable(),
+		field.String("snapshot_method").
+			Optional().
+			Nillable(),
+		field.String("upload_source").
+			NotEmpty().
+			Default("agent"),
 		field.String("object_path").
 			NotEmpty().
 			Immutable(),

@@ -48,6 +48,7 @@ Auth type can be explicitly set via `auth_selectedType` in your Scion settings p
 - **Model Aliases**: Supports both traditional alias sizes and single-letter model alias mappings (`S` / `M` / `L` for Small / Medium / Large). The `provision.py` script automatically maps and handles fallback alias resolution during startup.
 - **Default model**: the harness-config declares `model: medium`, so an agent started without a model runs on the model that the `medium` alias maps to in `model_aliases` (see `harnesses/gemini-cli/config.yaml`). The broker resolves that tier before it sets `SCION_MODEL`. The container image does not pin a model in `settings.json`.
 - **Model selection**: the model is resolved in this order: the agent's resolved model (`SCION_MODEL`, which also reaches the CLI as `--model`: the request's `--model`, the project default, the template's `model:` or the Hub default, in that order), then `harness_config.model`. Tier aliases (`small`, `medium`, `large`, `extra-large`, and `S` / `M` / `L` / `XL`) are resolved through the harness's `model_aliases` table. The provisioner writes the resolved model to `model.name` in `~/.gemini/settings.json` on every provision. If neither source gives a model, it removes any existing `model.name`, so a stale value is never kept and the Gemini CLI uses its own built-in default.
+- **MCP**: Universal `mcp_servers` entries are merged into `~/.gemini/settings.json` under `mcpServers`, preserving existing settings and user-defined servers (`stdio` via `command`/`args`/`env`, `sse` via `url`/`headers`, and `streamable-http` via `httpUrl`/`headers`). Project-scoped servers are demoted to global `~/.gemini/settings.json` to avoid dirtying the workspace.
 
 ### Known Limitations
 - The `gemini` CLI tool must be installed in the container image (included in default images).
@@ -109,7 +110,7 @@ When the level is unset or blank, the variable is not set, so Claude Code keeps 
 
 ---
 
-## 3. OpenCode (`opencode`) [Experimental]
+## 3. OpenCode (`opencode`)
 
 The OpenCode TUI.
 
@@ -237,6 +238,7 @@ with `capture_auth.py`.
 - **Model Resolution**: Integrates with the `SCION_MODEL` environment variable for fallback model alias resolution. The `provision.py` script resolves it with `scion_harness.resolve_model`, which maps size aliases to the provider/model strings above.
 
 ### Known Limitations
+- **Initial / Resume Prompts**: `hermes-agent` `0.19.0` (`hermes chat`) has no interactive initial-prompt CLI flag or positional prompt argument (`-q`/`--query` is non-interactive single-query mode, and `-c` treats a trailing positional argument as a session name). Scion refuses starting or resuming a Hermes agent with a prompt; start or resume without a task and send prompts with `scion message`.
 - **System Prompt**: approximated via `AGENTS.md` (no native override).
 - **No hooks / no OpenTelemetry**: Hermes has a Langfuse integration but no native OTEL, and no Scion hook dialect is wired.
 - **No project-scoped MCP**.
@@ -273,7 +275,7 @@ the Antigravity bundle's `capture_auth.py` (which can also extract the token fro
 - **MCP**: `~/.gemini/config/mcp_config.json`.
 - **Hooks**: Antigravity ships a hook dialect (`dialect.yaml`) mapping `agy` events to Scion lifecycle events. Hooks fire **project-locally** (wired via `/workspace/.agents/hooks.json`).
 - **Runtime**: requires gnome-keyring and D-Bus in the container (provided by the base image); a generated wrapper script bootstraps the keyring and injects the token before launching `agy`.
-- **Model selection**: the model is resolved in this order: the agent's model (`--model` / `SCION_MODEL`), then `harness_config.model`, then the operator-set `AGY_MODEL` env var, then the `medium` alias from the harness's `model_aliases` table in `config.yaml` (with `Gemini 3.8 Flash (Medium)` only as a last-resort fallback if `model_aliases.medium` is absent). Tier aliases (`small`, `medium`, `large`, `extra-large`) are resolved through `model_aliases`. The resolved model is written into `settings.json` on every provision, including into an existing `settings.json`, so changing the model takes effect on the next start.
+- **Model selection**: the harness-config declares `model: medium` in `config.yaml`, resolved through `model_aliases` (`small`, `medium`, `large`, `extra-large`). Precedence is explicit `--model` (passed on `agy` argv or via `SCION_MODEL`) > template/profile model > harness default (`model: medium` in `config.yaml`, falling back to `model_aliases.medium` and then `Gemini 3.8 Flash (Medium)` if absent). The resolved model is passed to `agy` via `--model` on argv (by the Runtime Broker, with `agy-wrapper.sh` injecting `--model` as a fallback when caller argv omits it). `settings.json` is not given a `"model"` key, leaving any display label in `settings.json` untouched. The legacy `AGY_MODEL` environment variable is no longer read.
 
 ### Effort (Thinking Level)
 When `SCION_THINKING_LEVEL` is set (0–100, from `--thinking-level` on `scion start` or Hub agent defaults), the provisioner adds `--effort <tier>` to the `agy` command in the generated wrapper script (`~/.scion/harness/agy-wrapper.sh`). The table comes from the `thinking:` block in the bundle's `config.yaml` (see [Thinking Level Map](/scion/reference/harness-settings/#thinking-level-map-thinking)):
@@ -394,7 +396,7 @@ A harness for the [pi](https://pi.dev) multi-provider terminal coding agent. Opt
 With no credentials the agent drops to a shell — run `pi` and use `/login`.
 
 ### Configuration
-- **Config directory**: `~/.pi/agent/` (`settings.json`, `AGENTS.md`, `APPEND_SYSTEM.md`), staged by the container-script harness bundle (pinned to pi `1.3.0`).
+- **Config directory**: `~/.pi/agent/` (`settings.json`, `AGENTS.md`, `APPEND_SYSTEM.md`), staged by the container-script harness bundle (pinned to pi `1.6.1`).
 - **Model selection**: `SCION_MODEL` (and `SCION_PI_PROVIDER`) populate `defaultProvider` and `defaultModel` in `~/.pi/agent/settings.json`. Model IDs containing colons (such as Ollama tags like `ollama/qwen3:8b`, Bedrock `-v2:0` versions, or OpenRouter `:free` variants) are preserved intact; only a trailing pi thinking-level suffix (`:off`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`, `:max`) is stripped from `defaultModel`.
 - **System prompt**: written to `~/.pi/agent/APPEND_SYSTEM.md`, which pi appends to its default system prompt (it does not replace it). With `SCION_PI_PROJECT_TRUST=always`, a repository's `.pi/APPEND_SYSTEM.md` can override Scion's prompt.
 - **Project trust**: defaults to `never` (`SCION_PI_PROJECT_TRUST=never|ask|always`).
@@ -411,7 +413,7 @@ The following table summarizes the capabilities supported by each agent harness 
 | Capability | Gemini | Claude | OpenCode | Codex | Copilot | Hermes | Antigravity | Grok Build | Muse Code | Pi³ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Resume** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
-| With Prompt | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ? |
+| With Prompt | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ❌ | ? |
 | Custom Session ID | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Interject** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? |
 | Interrupt Key | C-c | C-c | Esc / C-c | C-c | C-c | C-c | C-c | C-c | Esc | Esc |
@@ -419,6 +421,7 @@ The following table summarizes the capabilities supported by each agent harness 
 | **Hooks** | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | Support | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ? |
 | **OpenTelemetry** | ✅ | ✅  | ❌ | ✅  | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| **MCP** | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | **System Prompt Override** | ✅ | ✅ | ❌ | ❌ | ◐ | ◐ | ◐ | ✅ | ◐ | ◐ |
 | **Auth: API Key** | ✅ | ✅ | ✅ | ✅ | ✅¹ | ✅ | ❌ | ✅ | ✅ | ✅ |
 | **Auth: OAuth Token** | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -430,6 +433,7 @@ The following table summarizes the capabilities supported by each agent harness 
 * **Enqueue**: Ability to send messages to the agent while it's running (supported via the built-in Tmux session).
 * **Hooks**: Support for lifecycle hooks (e.g., `SessionStart`, `AfterTool`).
 * **OpenTelemetry**: Specific events vary by harness and native emitter schema.
+* **MCP**: Universal `mcp_servers` provisioning via each harness's `provision.py`. Only Claude Code (`claude`) supports project-scoped MCP (`~/.claude.json`); all other MCP-capable harnesses merge project-scoped entries into their user-level global MCP config. ◐ = *partial*: Codex and Muse Code map `sse` onto their HTTP / `streamable_http` transport, and pi supports `stdio` and `streamable-http` only (skipping legacy `sse`).
 * **System Prompt Override**: Support for providing a custom system prompt to the agent (e.g. via `system_prompt.md`). The `gemini-cli` harness has full support via `~/.gemini/system_prompt.md`. ◐ = *partial* — the harness has no native system-prompt flag, so Scion prepends the system prompt to the harness's instructions file: `AGENTS.md` for Hermes and Muse Code, `GEMINI.md` for Antigravity, and `copilot-instructions.md` for Copilot. pi is also ◐ for a different reason: it reads the system prompt natively from `~/.pi/agent/APPEND_SYSTEM.md`, which pi *appends to its own default system prompt* rather than replacing it.
 * **Auth types**: The universal auth types (`api-key`, `oauth-token`, `auth-file`, `vertex-ai`) each harness accepts. Set an explicit type with `--harness-auth` or `auth_selectedType`; otherwise Scion auto-detects. See [Harness Authentication](/scion/local/agent-credentials/).
     * ¹ **Copilot** authenticates with a **GitHub token** (`COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`) under the `api-key` type, not an LLM-provider key.

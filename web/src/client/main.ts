@@ -33,7 +33,6 @@ import { configureReadinessMarks, readinessNavigationStarted } from './readiness
 import { legacyAgentRedirect } from './agent-routes.js';
 import { legacyIntegrationRedirect } from '../components/pages/admin-integrations-tabs.js';
 import { CHAT_DM_ROUTE, CHAT_SPACE_ROUTE, CHAT_THREAD_ROUTE } from './chat-routes.js';
-import { chatNotifications } from './chat-notifications.js';
 import { chatUnread, startChatUnreadIfEligible } from './chat-unread.js';
 import type { TerminalCoordinator } from './terminal-coordinator.js';
 import type { TerminalWorkspaceRoot } from './terminal-workspace-root.js';
@@ -705,6 +704,11 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/profile-agent-secrets.js'),
   },
   {
+    pattern: /^\/profile\/agent-executions$/,
+    tag: 'scion-page-profile-agent-executions',
+    load: () => import('../components/pages/profile-agent-executions.js'),
+  },
+  {
     pattern: /^\/profile\/env$/,
     tag: 'scion-page-profile-env-vars',
     load: () => import('../components/pages/profile-env-vars.js'),
@@ -718,6 +722,11 @@ const ROUTES: RouteConfig[] = [
     pattern: /^\/profile\/settings$/,
     tag: 'scion-page-profile-settings',
     load: () => import('../components/pages/profile-settings.js'),
+  },
+  {
+    pattern: /^\/profile\/budgets$/,
+    tag: 'scion-page-profile-budgets',
+    load: () => import('../components/pages/profile-budgets.js'),
   },
   {
     pattern: /^\/profile\/tokens$/,
@@ -738,6 +747,11 @@ const ROUTES: RouteConfig[] = [
     pattern: /^\/profile\/discord$/,
     tag: 'scion-page-profile-discord',
     load: () => import('../components/pages/profile-discord.js'),
+  },
+  {
+    pattern: /^\/profile\/slack$/,
+    tag: 'scion-page-profile-slack',
+    load: () => import('../components/pages/profile-slack.js'),
   },
   {
     pattern: /^\/profile\/skills$/,
@@ -803,10 +817,22 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/project-schedules.js'),
   },
   {
+    // Project GitHub page (shown when remote is on App host and App is configured; renders 404 otherwise).
+    pattern: /^\/projects\/[^/]+\/github$/,
+    tag: 'scion-page-project-github',
+    load: () => import('../components/pages/project-github.js'),
+  },
+  {
     // Project Triggers page (experiment hub.triggers; renders 404 when off).
     pattern: /^\/projects\/[^/]+\/triggers$/,
     tag: 'scion-page-project-triggers',
     load: () => import('../components/pages/project-triggers.js'),
+  },
+  {
+    // Project Message Policies page (experiment hub.message_policies; renders 404 when off).
+    pattern: /^\/projects\/[^/]+\/message-policies$/,
+    tag: 'scion-page-project-message-policies',
+    load: () => import('../components/pages/project-message-policies.js'),
   },
   {
     // Project Decisions page (experiment web.decisions; renders 404 when off).
@@ -910,13 +936,16 @@ const PROFILE_ROUTES = new Set([
   'scion-page-profile-inbox',
   'scion-page-profile-decisions',
   'scion-page-profile-agent-secrets',
+  'scion-page-profile-agent-executions',
   'scion-page-profile-env-vars',
   'scion-page-profile-secrets',
   'scion-page-profile-settings',
+  'scion-page-profile-budgets',
   'scion-page-profile-tokens',
   'scion-page-profile-telegram',
   'scion-page-profile-teams',
   'scion-page-profile-discord',
+  'scion-page-profile-slack',
   'scion-page-profile-skills',
   'scion-page-profile-templates',
 ]);
@@ -1085,12 +1114,23 @@ async function init(): Promise<void> {
   if (currentUser?.id) {
     stateManager.setCurrentUserId(currentUser.id);
     // Chat message popups are driven off those events. Started here rather
-    // than from the chat page because a DM has to reach you on any page.
-    chatNotifications.start({
+    // than from the chat page because a DM has to reach you on any page,
+    // but loaded lazily so chat-notifications (and audio/list-cache helpers)
+    // stay out of the initial entry bundle (ptone/scion#10290).
+    const chatNotificationIdentity = {
       id: currentUser.id,
       email: currentUser.email,
       name: currentUser.name,
-    });
+    };
+    void import('./chat-notifications.js')
+      .then(({ chatNotifications }) => {
+        if (!accountTornDown && currentUser?.id === chatNotificationIdentity.id) {
+          chatNotifications.start(chatNotificationIdentity);
+        }
+      })
+      .catch((err) => {
+        console.warn('[Scion] Failed to load chat notifications:', err);
+      });
     // The recent-files index (native chat quick palette "Documents") is
     // scoped to this identity + hub/base path; initialize only now that the
     // user is known.
@@ -1502,11 +1542,13 @@ async function renderRoute(path: string, options?: RouteNavigationOptions): Prom
     // A failed import is reported by the await below; a denied user is
     // redirected first and never reaches it.
     loadsReady.catch(() => undefined);
-    cachedAdminStatus = await loadAdminStatus(currentUser?.id, { fresh: true });
+    const adminStatus = await loadAdminStatus(currentUser?.id, { fresh: true });
     // A newer navigation started while the check ran: its result, allow or
     // deny, no longer applies (a deny must not redirect away from the newer
-    // page, ptone/scion#3767).
+    // page, ptone/scion#3767, and it must not overwrite cachedAdminStatus,
+    // ptone/scion#5887).
     if (thisNav !== navigationId) return;
+    cachedAdminStatus = adminStatus;
 
     if (SUPERADMIN_ROUTES.has(tag)) {
       if (!cachedAdminStatus?.isSuperAdmin) {
@@ -1637,8 +1679,8 @@ function setupRouter(): void {
     // window. The browser would open the raw app path, which misses a
     // non-root base path, so open the base-prefixed URL instead
     // (ptone/scion#4196), the same URL a full page load of the path gets.
-    // Served at the root, or for a relative href, the two agree: leave the
-    // browser's own handling alone.
+    // Served at the root, the two agree: leave the browser's own handling
+    // alone.
     const opensElsewhere =
       e.button === 1 || (e.button === 0 && (e.metaKey || e.ctrlKey || e.shiftKey));
     if (opensElsewhere) {
@@ -1705,14 +1747,13 @@ function setupRouter(): void {
 
 /**
  * The app path of an in-app link's href attribute, which the router
- * handles; null for anything the browser must load itself: an external,
- * protocol-relative, javascript: or fragment-only link, or a server route
+ * handles; null for anything the browser must load itself: anything that
+ * does not start with a single `/` (external, protocol-relative, relative,
+ * mailto:, tel:, javascript:, or fragment-only links) or a server route
  * (/api/, /auth/, /events).
  */
 function inAppLinkPath(href: string | null): string | null {
-  if (!href) return null;
-  if (href.startsWith('http') || href.startsWith('//')) return null;
-  if (href.startsWith('javascript:') || href.startsWith('#')) return null;
+  if (!href || !href.startsWith('/') || href.startsWith('//')) return null;
   if (href.startsWith('/api/') || href.startsWith('/auth/') || href.startsWith('/events')) {
     return null;
   }
@@ -1812,5 +1853,18 @@ if (document.readyState === 'loading') {
 // can reach them through the entry module without importing a second path.
 export { openTerminal, terminalHref } from './open-terminal.js';
 
+/** @internal Read-only accessor for unit tests verifying route-guard cache updates. */
+function getCachedAdminStatusForTests(): AdminStatus | null {
+  return cachedAdminStatus;
+}
+
 // Export for use in components and tests
-export { getInitialData, navigateTo, pushRoute, replaceRoute, stateManager };
+export {
+  getCachedAdminStatusForTests,
+  getInitialData,
+  inAppLinkPath,
+  navigateTo,
+  pushRoute,
+  replaceRoute,
+  stateManager,
+};

@@ -325,6 +325,14 @@ func resolveOwnerID(ctx context.Context, client hubclient.Client, ownerRef strin
 	// Try as a direct user ID first.
 	if user, err := client.Users().Get(ctx, ownerRef); err == nil {
 		return user.ID, nil
+	} else if apiclient.IsForbiddenError(err) {
+		if _, uerr := uuid.Parse(ownerRef); uerr == nil {
+			return ownerRef, nil
+		}
+		if resolveMode() == ModeAgent {
+			return "", fmt.Errorf("--owner %q: owner lookup by email or name is not available to agents; use the user ID or --owner me", ownerRef)
+		}
+		return "", fmt.Errorf("failed to resolve --owner %q: %w", ownerRef, err)
 	} else if !apiclient.IsNotFoundError(err) {
 		return "", fmt.Errorf("failed to resolve --owner %q: %w", ownerRef, err)
 	}
@@ -345,6 +353,9 @@ func resolveOwnerID(ctx context.Context, client hubclient.Client, ownerRef strin
 			Page:   apiclient.PageOptions{Cursor: cursor},
 		})
 		if err != nil {
+			if apiclient.IsForbiddenError(err) && resolveMode() == ModeAgent {
+				return "", fmt.Errorf("--owner %q: owner lookup by email or name is not available to agents; use the user ID or --owner me", ownerRef)
+			}
 			return "", fmt.Errorf("failed to search for user %q: %w", ownerRef, err)
 		}
 		for _, u := range resp.Users {
@@ -676,6 +687,7 @@ func hubAgentToAgentInfo(a hubclient.Agent) api.AgentInfo {
 		ContainerStatus:     a.ContainerStatus,
 		Image:               a.Image,
 		Generation:          a.Generation,
+		LastReincarnatedAt:  a.LastReincarnatedAt,
 		Detached:            a.Detached,
 		Runtime:             a.Runtime,
 		RuntimeBrokerID:     a.RuntimeBrokerID,

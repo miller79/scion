@@ -402,7 +402,7 @@ func TestProgenyPair_DelegationCeilingFailsClosed(t *testing.T) {
 
 	t.Run("edge lookup error", func(t *testing.T) {
 		fs := &materialFailingStore{Store: f.store, getDelegationEdgesForDelegateErr: errors.New("edge store unavailable")}
-		a := NewAuthzService(fs, slog.Default())
+		a := NewAuthzService(fs.asStore(), slog.Default())
 		a.sourceResolver = stubSourceResolver{user: owner}
 		d := decideWith(a, ActionUse, "secret.use")
 		assertReachedCeiling(t, d)
@@ -422,7 +422,7 @@ func TestProgenyPair_DelegationCeilingFailsClosed(t *testing.T) {
 			}
 		}
 		fs := &materialFailingStore{Store: f.store, delegationEdgesOverride: []*store.DelegationEdge{edge(tid("pp-e1")), edge(tid("pp-e2"))}}
-		a := NewAuthzService(fs, slog.Default())
+		a := NewAuthzService(fs.asStore(), slog.Default())
 		a.sourceResolver = stubSourceResolver{user: owner}
 		d := decideWith(a, ActionUse, "secret.use")
 		assertReachedCeiling(t, d)
@@ -497,7 +497,8 @@ func TestProgenyPair_EnvVarMapping(t *testing.T) {
 	_, envvarPerms := f.authz.progenyAdapter("envvar")
 	assert.Empty(t, envvarPerms, "the original env string carries no Decide permission")
 
-	src, ok, detail := f.authz.progenySourceFor(ctx, agent, "env_var", envID, "env_var.deliver")
+	src, ok, detail, err := f.authz.progenySourceFor(ctx, agent, "env_var", envID, "env_var.deliver")
+	require.NoError(t, err)
 	assert.True(t, ok, detail)
 	require.NotNil(t, src)
 	assert.Equal(t, f.projectOwnerID, src.OwnerID)

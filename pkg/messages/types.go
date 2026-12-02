@@ -170,30 +170,32 @@ var validTypes = map[string]bool{
 
 // StructuredMessage represents a formatted Scion message.
 type StructuredMessage struct {
-	Version        int               `json:"version"`
-	Timestamp      string            `json:"timestamp"`
-	Sender         string            `json:"sender"`
-	SenderID       string            `json:"sender_id,omitempty"`
-	Recipient      string            `json:"recipient"`
-	RecipientID    string            `json:"recipient_id,omitempty"`
-	Recipients     string            `json:"recipients,omitempty"`
-	Msg            string            `json:"msg"`
-	Type           string            `json:"type"`
-	Plain          bool              `json:"plain,omitempty"`
-	Urgent         bool              `json:"urgent,omitempty"`
-	Broadcasted    bool              `json:"broadcasted,omitempty"`
-	ObserverOnly   bool              `json:"observer_only,omitempty"`
-	Status         string            `json:"status,omitempty"`
-	Attachments    []string          `json:"attachments,omitempty"`
-	Metadata       map[string]string `json:"metadata,omitempty"`
-	Channel        string            `json:"channel,omitempty"`
-	ThreadID       string            `json:"thread_id,omitempty"`
-	ConversationID string            `json:"conversation_id,omitempty"`
+	Version     int    `json:"version"`
+	Timestamp   string `json:"timestamp"`
+	Sender      string `json:"sender"`
+	SenderID    string `json:"sender_id,omitempty"`
+	Recipient   string `json:"recipient,omitempty"`
+	RecipientID string `json:"recipient_id,omitempty"`
+	// Recipients is hub-internal group fan-out bookkeeping; never serialized
+	// on the wire or accepted from client JSON.
+	Recipients  string `json:"-"`
+	Msg         string `json:"msg"`
+	Type        string `json:"type"`
+	Plain       bool   `json:"plain,omitempty"`
+	Urgent      bool   `json:"urgent,omitempty"`
+	Broadcasted bool   `json:"broadcasted,omitempty"`
+	// ObserverOnly is hub-internal loop prevention for observer copies; never
+	// serialized on the wire or accepted from client JSON.
+	ObserverOnly bool              `json:"-"`
+	Status       string            `json:"status,omitempty"`
+	Attachments  []string          `json:"attachments,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	// Channel is the hub-computed delivery channel (target spoke ID, including
+	// reply affinity). Never client-set on agent/user message ingress.
+	Channel        string `json:"channel,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
 	// Conversation carries the resolved conversation metadata for broker
-	// plugin routing (surface, external_ref, parent_ref, display_name).
-	// Populated by the hub alongside the legacy Channel/ThreadID fields
-	// during Phase 11 so plugins can route by conversation while older
-	// plugin binaries keep reading Channel/ThreadID.
+	// plugin routing (surface, external_ref, parent_ref, display_name, kind).
 	Conversation *Conversation `json:"conversation,omitempty"`
 
 	// ConversationAsserted records that ConversationID was NAMED BY THE CALLER
@@ -258,6 +260,15 @@ type StructuredMessage struct {
 	// never serialized.
 	AttachmentMounts map[string]string `json:"-"`
 
+	// HubStampedSenderTimezone and HubStampedSenderTimezoneSource carry a
+	// hub-resolved sender time zone across the in-process message broker
+	// boundary (ptone/scion#6917) so MessageBrokerProxy.deliverToAgent can
+	// re-apply it after stripping untrusted metadata from the bus.
+	// Hub-internal like ConversationAsserted: never rendered, never accepted
+	// from request JSON, so plugin traffic on the same bus cannot spoof it.
+	HubStampedSenderTimezone       string `json:"-"`
+	HubStampedSenderTimezoneSource string `json:"-"`
+
 	// Event carries the structured EventBody JSON for TypeSystem deliveries
 	// (such as trigger fires) through the legacy StructuredMessage path.
 	Event json.RawMessage `json:"event,omitempty"`
@@ -276,6 +287,7 @@ type Conversation struct {
 	ExternalRef string `json:"external_ref,omitempty"`
 	ParentRef   string `json:"parent_ref,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
+	Kind        string `json:"kind,omitempty"`
 }
 
 // LogTypeOther is what LogType returns for a type outside the closed enum.
@@ -336,9 +348,6 @@ func (m *StructuredMessage) Validate() error {
 		if len(v) > MaxMetadataValueSize {
 			return fmt.Errorf("metadata value for key %q exceeds maximum size of %d bytes", k, MaxMetadataValueSize)
 		}
-	}
-	if m.ThreadID != "" && m.Channel == "" {
-		return fmt.Errorf("thread_id requires channel to be set")
 	}
 	if m.Channel != "" {
 		if len(m.Channel) > MaxChannelLength {
@@ -466,9 +475,6 @@ func (m *StructuredMessage) LogAttrs() []any {
 	if m.Channel != "" {
 		attrs = append(attrs, "channel", m.Channel)
 	}
-	if m.ThreadID != "" {
-		attrs = append(attrs, "thread_id", m.ThreadID)
-	}
 	if m.ConversationID != "" {
 		attrs = append(attrs, "conversation_id", m.ConversationID)
 	}
@@ -502,12 +508,6 @@ type AttachmentDelivery struct {
 	MimeType   string
 	Size       int64
 	SHA256     string
-	// ProjectedPath, when set, is the container path of the attachment's
-	// projection into shared dir ProjectedMount (the scratchpad,
-	// ptone/scion#5830), where sibling agents of the project find it. It is
-	// listed after the inbox path, never instead of it.
-	ProjectedPath  string
-	ProjectedMount string
 }
 
 // Attachment plan states (ptone/scion#4596): what the hub decided, for one
@@ -535,12 +535,6 @@ type AttachmentPlanEntry struct {
 	// Name is the hub-reduced file name.
 	Name  string
 	State string
-	// ProjectedPath and ProjectedMount are the delivery's projection into a
-	// shared dir (AttachmentDelivery.ProjectedPath), set for every state
-	// but withheld. The envelope lists the projection as a second,
-	// self-describing entry after the inbox path.
-	ProjectedPath  string
-	ProjectedMount string
 }
 
 // WireAttachment is one attachment of a message request the hub sends to

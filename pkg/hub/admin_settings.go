@@ -70,8 +70,9 @@ type ServerConfigResponse struct {
 	DefaultThinkingLevel *int   `json:"default_thinking_level,omitempty"`
 
 	// Default agent authorization
-	DefaultMaxAgentRole string `json:"default_max_agent_role,omitempty"`
-	DefaultAgentRole    string `json:"default_agent_role,omitempty"`
+	DefaultMaxAgentRole          string `json:"default_max_agent_role,omitempty"`
+	DefaultAgentRole             string `json:"default_agent_role,omitempty"`
+	DefaultInstallationAgentRole string `json:"default_installation_agent_role,omitempty"`
 
 	// Default runtime broker (hub-level)
 	DefaultRuntimeBroker string `json:"default_runtime_broker,omitempty"`
@@ -154,6 +155,12 @@ type ServerConfigResponse struct {
 	// definitions eligible for server.auth.default_user_role when the
 	// hub.custom_default_user_role experiment is enabled (ptone/scion#8288).
 	EligibleDefaultRoles []EligibleDefaultRole `json:"eligible_default_roles,omitempty"`
+
+	// IneligibleDefaultRoles lists, read-only, custom system-scope role
+	// definitions that cannot be selected for server.auth.default_user_role
+	// (along with their blocking permissions and reason) when the
+	// hub.custom_default_user_role experiment is enabled (ptone/scion#10375).
+	IneligibleDefaultRoles []IneligibleDefaultRole `json:"ineligible_default_roles,omitempty"`
 }
 
 // ServerConfigUpdateRequest is the payload for updating settings.
@@ -181,8 +188,9 @@ type ServerConfigUpdateRequest struct {
 	DefaultThinkingLevel *int    `json:"default_thinking_level,omitempty"`
 
 	// Default agent authorization
-	DefaultMaxAgentRole *string `json:"default_max_agent_role,omitempty"`
-	DefaultAgentRole    *string `json:"default_agent_role,omitempty"`
+	DefaultMaxAgentRole          *string `json:"default_max_agent_role,omitempty"`
+	DefaultAgentRole             *string `json:"default_agent_role,omitempty"`
+	DefaultInstallationAgentRole *string `json:"default_installation_agent_role,omitempty"`
 
 	// Default runtime broker (hub-level)
 	DefaultRuntimeBroker *string `json:"default_runtime_broker,omitempty"`
@@ -640,6 +648,12 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if rejectInvalidThinkingLevel(w, req.DefaultThinkingLevel) {
 		return
 	}
+	if req.DefaultMaxDuration != nil {
+		if err := api.ValidateDurationLimit("default_max_duration", *req.DefaultMaxDuration); err != nil {
+			writeSettingsFieldError(w, "default_max_duration", err.Error())
+			return
+		}
+	}
 	if rejectNullFederation(w, rawBody) {
 		return
 	}
@@ -810,6 +824,18 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// telemetry.trajectory.allow_project_opt_out is opsettings-only
+	// (database-backed hubs) and gated by experiment
+	// tokenomics.trajectory_capture (ptone/scion#9250).
+	if req.Telemetry != nil && req.Telemetry.Trajectory != nil && req.Telemetry.Trajectory.AllowProjectOptOut != nil {
+		if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+			writeTrajectoryCaptureExperimentDisabled(w, "telemetry.trajectory.allow_project_opt_out")
+			return
+		}
+		writeSettingsFieldError(w, "telemetry.trajectory.allow_project_opt_out", "telemetry.trajectory.allow_project_opt_out is only supported on database-backed hubs")
+		return
+	}
+
 	// GET masks secrets and clients send the GET body back on save: restore
 	// every still-masked field before anything is written. The stored view
 	// is decoded from the same read that is merged and written below, so the
@@ -875,6 +901,17 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(sectionBodyPresence(opsettings.BrandingSectionName, rawBody).sentKeys()) > 0 {
 			if !validateFileModeMergedBranding(w, raw) {
+				return
+			}
+		}
+		if req.Server.Jira != nil {
+			jiraDoc, mErr := json.Marshal(req.Server.Jira)
+			if mErr != nil {
+				writeSettingsFieldError(w, "server.jira", fmt.Sprintf("invalid jira settings: %v", mErr))
+				return
+			}
+			if errs := opsettings.Validate("jira", jiraDoc); len(errs) > 0 {
+				writeSettingsValidation(w, "", sectionValidationEntries("jira", errs), nil)
 				return
 			}
 		}
@@ -1222,6 +1259,7 @@ func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigU
 	}
 	setOrDeleteString(raw, "default_max_agent_role", req.DefaultMaxAgentRole)
 	setOrDeleteString(raw, "default_agent_role", req.DefaultAgentRole)
+	setOrDeleteString(raw, "default_installation_agent_role", req.DefaultInstallationAgentRole)
 	setOrDeleteString(raw, "default_runtime_broker", req.DefaultRuntimeBroker)
 	if req.DefaultTimezone != nil {
 		if *req.DefaultTimezone != "" {

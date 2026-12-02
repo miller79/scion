@@ -1,0 +1,817 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package hubstorefakes provides reusable store.Store test doubles for pkg/hub
+// tests. It is declared as testsupport in hack/areadag/dag.txt and is kept
+// separate from pkg/hub/internal/hubtestutil so hubtestutil remains free of
+// store.Store embeddings.
+package hubstorefakes
+
+import (
+	"context"
+	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubtestutil"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
+)
+
+// HookStore wraps a store.Store with optional per-method hook functions.
+// Consolidating test wrappers onto HookStore avoids the ~1,976 promoted
+// wrapper methods that cmd/compile generates for every distinct struct
+// embedding store.Store in pkg/hub test shards.
+//
+// When Fault is non-nil and not active (Fault.Active() == false), all hooks
+// are bypassed and calls delegate directly to the embedded Store. A nil Fault
+// is always active.
+type HookStore struct {
+	store.Store
+	Fault *hubtestutil.StoreFaultSwitch
+
+	OnAddGroupMember                          func(ctx context.Context, member *store.GroupMember) error
+	OnAddParticipant                          func(ctx context.Context, p *store.ConversationParticipant) error
+	OnClaimAgentStart                         func(ctx context.Context, agentID, opID string, kind store.StartClaimKind, owner string, lease time.Duration) (store.StartClaim, error)
+	OnClose                                   func() error
+	OnCountAgents                             func(ctx context.Context, filter store.AgentFilter) (int, error)
+	OnCountAgentsByPhaseIDs                   func(ctx context.Context, filter store.AgentFilter) ([]store.IDPhase, error)
+	OnCreateAgent                             func(ctx context.Context, agent *store.Agent) error
+	OnCreateAgentDelegatedCredential          func(ctx context.Context, cred *store.AgentDelegatedCredential) error
+	OnCreateAgentDelegationGrant              func(ctx context.Context, grant *store.AgentDelegationGrant) error
+	OnCreateFederatedUser                     func(ctx context.Context, user *store.User) error
+	OnCreateMessage                           func(ctx context.Context, msg *store.Message) error
+	OnCreateMutationAudit                     func(ctx context.Context, r *store.MutationAuditRecord) error
+	OnCreateNotification                      func(ctx context.Context, notif *store.Notification) error
+	OnCreateNotificationSubscription          func(ctx context.Context, sub *store.NotificationSubscription) error
+	OnCreateProjectGitSSHKey                  func(ctx context.Context, key *store.ProjectGitSSHKey) (*store.ProjectGitSSHKey, error)
+	OnCreateUser                              func(ctx context.Context, user *store.User) error
+	OnCreateUserAccessToken                   func(ctx context.Context, token *store.UserAccessToken) error
+	OnCreateVisitorRoleBinding                func(ctx context.Context, rb *store.RoleBinding) (*store.RoleBinding, error)
+	OnDeactivateAgentServiceAccountAssigns    func(ctx context.Context, agentID string, d store.Deactivation) (int, error)
+	OnDeactivateDelegationEdgesForDelegate    func(ctx context.Context, delegateType, delegateID string, d store.Deactivation) (int, error)
+	OnDeleteAgent                             func(ctx context.Context, id string) error
+	OnDeleteUser                              func(ctx context.Context, id string) error
+	OnEnsureParticipant                       func(ctx context.Context, p *store.ConversationParticipant) error
+	OnFinalizeAgentDeletion                   func(ctx context.Context, id string, pred store.DeletionPredicate, mode store.DeletionFinalizeMode, set store.DeletionFields, hook store.DeletionFinalizeHook) (int, error)
+	OnGetActiveAgentServiceAccountAssignments func(ctx context.Context, agentID string) ([]store.AgentServiceAccountAssignment, error)
+	OnGetAgent                                func(ctx context.Context, id string) (*store.Agent, error)
+	OnGetAgentBySlug                          func(ctx context.Context, projectID, slug string) (*store.Agent, error)
+	OnGetAgentCredentialByJTIHash             func(ctx context.Context, jtiHash string) (*store.AgentCredential, error)
+	OnGetAgentDelegatedCredentialByKeyHash    func(ctx context.Context, keyHash string) (*store.AgentDelegatedCredential, error)
+	OnGetAgentDelegationGrant                 func(ctx context.Context, id string) (*store.AgentDelegationGrant, error)
+	OnGetAgentsByIDs                          func(ctx context.Context, ids []string) (map[string]*store.Agent, error)
+	OnGetBrokerSecret                         func(ctx context.Context, brokerID string) (*store.BrokerSecret, error)
+	OnGetConversation                         func(ctx context.Context, id string) (*store.Conversation, error)
+	OnGetConversationByExternalRef            func(ctx context.Context, surface, externalRef string) (*store.Conversation, error)
+	OnGetConversationsByExternalRefs          func(ctx context.Context, surface string, refs []string) (map[string]*store.Conversation, error)
+	OnGetDelegationEdgesForDelegate           func(ctx context.Context, delegateType, delegateID string) ([]*store.DelegationEdge, error)
+	OnGetEffectiveGroups                      func(ctx context.Context, userID string) ([]string, error)
+	OnGetEffectiveGroupsForAgent              func(ctx context.Context, agentID string) ([]string, error)
+	OnGetEnvVar                               func(ctx context.Context, key, scope, scopeID string) (*store.EnvVar, error)
+	OnGetGCPServiceAccount                    func(ctx context.Context, id string) (*store.GCPServiceAccount, error)
+	OnGetGroupBySlug                          func(ctx context.Context, slug string) (*store.Group, error)
+	OnGetGroupMembers                         func(ctx context.Context, groupID string) ([]store.GroupMember, error)
+	OnGetGroupMembership                      func(ctx context.Context, groupID, memberType, memberID string) (*store.GroupMember, error)
+	OnGetLimitDefinitionByName                func(ctx context.Context, name string) (*store.LimitDefinition, error)
+	OnGetMessage                              func(ctx context.Context, id string) (*store.Message, error)
+	OnGetProject                              func(ctx context.Context, id string) (*store.Project, error)
+	OnGetProjectGitSSHKey                     func(ctx context.Context, projectID string) (*store.ProjectGitSSHKey, error)
+	OnGetRoleDefinition                       func(ctx context.Context, id string) (*store.RoleDefinition, error)
+	OnGetRoleDefinitionByName                 func(ctx context.Context, name, scopeType string) (*store.RoleDefinition, error)
+	OnGetRoleDefinitionsByIDs                 func(ctx context.Context, ids []string) (map[string]*store.RoleDefinition, error)
+	OnGetRuntimeBroker                        func(ctx context.Context, id string) (*store.RuntimeBroker, error)
+	OnGetSystemOneInstanceByName              func(ctx context.Context, name string) (*store.SystemOneInstance, error)
+	OnGetUser                                 func(ctx context.Context, id string) (*store.User, error)
+	OnGetUserAccessToken                      func(ctx context.Context, id string) (*store.UserAccessToken, error)
+	OnGetUserByEmail                          func(ctx context.Context, email string) (*store.User, error)
+	OnGetUsersByIDs                           func(ctx context.Context, ids []string) (map[string]*store.User, error)
+	OnHasActiveAgentHold                      func(ctx context.Context, agentID string) (bool, error)
+	OnHasOutstandingBrokerDispatch            func(ctx context.Context, agentID, op string) (bool, error)
+	OnIsEmailAllowListed                      func(ctx context.Context, email string) (bool, error)
+	OnIsUserInvitedOrActive                   func(ctx context.Context, email string) (bool, error)
+	OnLinkFederatedIdentity                   func(ctx context.Context, userID, issuer, subject, email string) (*store.ExternalIdentityBinding, error)
+	OnLinkPendingFederatedUser                func(ctx context.Context, userID, issuer, subject, email string) (*store.User, error)
+	OnListAccessConstraints                   func(ctx context.Context, limit, offset int) ([]*store.AccessConstraint, error)
+	OnListAgentMembers                        func(ctx context.Context, filter store.AgentFilter, sort, dir string, max int) ([]store.AgentMember, error)
+	OnListAgents                              func(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error)
+	OnListDecisionFacets                      func(ctx context.Context, projectIDs, chatKeys []string) ([]store.ProjectDecisionActor, []store.ProjectDecisionActor, []string, error)
+	OnListGroups                              func(ctx context.Context, filter store.GroupFilter, opts store.ListOptions) (*store.ListResult[store.Group], error)
+	OnListHubInstances                        func(ctx context.Context, window time.Duration) ([]store.HubInstance, time.Time, error)
+	OnListMessages                            func(ctx context.Context, filter store.MessageFilter, opts store.ListOptions) (*store.ListResult[store.Message], error)
+	OnListProgenySecrets                      func(ctx context.Context, ancestorIDs []string) ([]store.Secret, error)
+	OnListProjectMembers                      func(ctx context.Context, projectID string) ([]*store.ProjectMembership, error)
+	OnListProjects                            func(ctx context.Context, filter store.ProjectFilter, opts store.ListOptions) (*store.ListResult[store.Project], error)
+	OnListRoleBindingsForPrincipal            func(ctx context.Context, principalType, principalID string) ([]*store.RoleBinding, error)
+	OnListRoleBindingsForPrincipals           func(ctx context.Context, principals []store.PrincipalRef, scopeTypes, scopeIDs []string) ([]*store.RoleBinding, error)
+	OnListRuntimeBrokers                      func(ctx context.Context, filter store.RuntimeBrokerFilter, opts store.ListOptions) (*store.ListResult[store.RuntimeBroker], error)
+	OnListTriggers                            func(ctx context.Context, filter store.TriggerFilter, opts store.ListOptions) (*store.ListResult[store.Trigger], error)
+	OnListUsers                               func(ctx context.Context, filter store.UserFilter, opts store.ListOptions) (*store.ListResult[store.User], error)
+	OnLockAgentDelegationGrant                func(ctx context.Context, id string) (*store.AgentDelegationGrant, error)
+	OnLockUserRow                             func(ctx context.Context, id string, exclusive bool) error
+	OnMigrate                                 func(ctx context.Context) error
+	OnPing                                    func(ctx context.Context) error
+	OnRefreshRuntimeBrokerState               func(ctx context.Context, id string, refresh func(*store.RuntimeBroker) bool) error
+	OnRevokeAgentCredentialsByAgent           func(ctx context.Context, agentID, revokedBy, reason string) (int, error)
+	OnRevokeAgentDelegationGrant              func(ctx context.Context, id, revokedBy, reason, auditID string, at time.Time) (bool, error)
+	OnSwapAutoSuspendRunIntent                func(ctx context.Context, agentID string, intent store.RunIntent, clear bool) (store.RunIntent, time.Time, error)
+	OnSwapRunIntent                           func(ctx context.Context, agentID string, intent store.RunIntent) (store.RunIntent, time.Time, error)
+	OnSwapSystemRunIntent                     func(ctx context.Context, agentID string, intent store.RunIntent) (store.RunIntent, time.Time, error)
+	OnUpdateAgentDeletion                     func(ctx context.Context, id string, pred store.DeletionPredicate, set store.DeletionFields) (int, error)
+	OnUpdateAgentStatus                       func(ctx context.Context, id string, status store.AgentStatusUpdate) error
+	OnUpdateNotificationState                 func(ctx context.Context, id, message, resourceID string, acknowledged bool) error
+	OnUpdateNotificationStateIfAcknowledged   func(ctx context.Context, id, message, resourceID string, observedAcknowledged bool) error
+	OnUpdateRuntimeBroker                     func(ctx context.Context, broker *store.RuntimeBroker) error
+	OnUpdateTrigger                           func(ctx context.Context, trigger *store.Trigger, fields store.TriggerFieldMask, prevRevision int, prevRevisionKnown bool, attribution *store.InitiatorAttribution) error
+	OnUpdateUser                              func(ctx context.Context, user *store.User) error
+	OnUpdateUserLastLogin                     func(ctx context.Context, id string, t time.Time) error
+	OnUpsertConversationByExternalRef         func(ctx context.Context, conv *store.Conversation) (*store.Conversation, error)
+	OnWithTx                                  func(ctx context.Context, fn func(tx store.Store) error) error
+}
+
+func (h *HookStore) AddGroupMember(ctx context.Context, member *store.GroupMember) error {
+	if h.OnAddGroupMember != nil && h.Fault.Active() {
+		return h.OnAddGroupMember(ctx, member)
+	}
+	return h.Store.AddGroupMember(ctx, member)
+}
+
+func (h *HookStore) AddParticipant(ctx context.Context, p *store.ConversationParticipant) error {
+	if h.OnAddParticipant != nil && h.Fault.Active() {
+		return h.OnAddParticipant(ctx, p)
+	}
+	return h.Store.AddParticipant(ctx, p)
+}
+
+func (h *HookStore) ClaimAgentStart(ctx context.Context, agentID, opID string, kind store.StartClaimKind, owner string, lease time.Duration) (store.StartClaim, error) {
+	if h.OnClaimAgentStart != nil && h.Fault.Active() {
+		return h.OnClaimAgentStart(ctx, agentID, opID, kind, owner, lease)
+	}
+	return h.Store.ClaimAgentStart(ctx, agentID, opID, kind, owner, lease)
+}
+
+func (h *HookStore) Close() error {
+	if h.OnClose != nil && h.Fault.Active() {
+		return h.OnClose()
+	}
+	return h.Store.Close()
+}
+
+func (h *HookStore) CountAgents(ctx context.Context, filter store.AgentFilter) (int, error) {
+	if h.OnCountAgents != nil && h.Fault.Active() {
+		return h.OnCountAgents(ctx, filter)
+	}
+	return h.Store.CountAgents(ctx, filter)
+}
+
+func (h *HookStore) CountAgentsByPhaseIDs(ctx context.Context, filter store.AgentFilter) ([]store.IDPhase, error) {
+	if h.OnCountAgentsByPhaseIDs != nil && h.Fault.Active() {
+		return h.OnCountAgentsByPhaseIDs(ctx, filter)
+	}
+	return h.Store.CountAgentsByPhaseIDs(ctx, filter)
+}
+
+func (h *HookStore) CreateAgent(ctx context.Context, agent *store.Agent) error {
+	if h.OnCreateAgent != nil && h.Fault.Active() {
+		return h.OnCreateAgent(ctx, agent)
+	}
+	return h.Store.CreateAgent(ctx, agent)
+}
+
+func (h *HookStore) CreateAgentDelegatedCredential(ctx context.Context, cred *store.AgentDelegatedCredential) error {
+	if h.OnCreateAgentDelegatedCredential != nil && h.Fault.Active() {
+		return h.OnCreateAgentDelegatedCredential(ctx, cred)
+	}
+	return h.Store.CreateAgentDelegatedCredential(ctx, cred)
+}
+
+func (h *HookStore) CreateAgentDelegationGrant(ctx context.Context, grant *store.AgentDelegationGrant) error {
+	if h.OnCreateAgentDelegationGrant != nil && h.Fault.Active() {
+		return h.OnCreateAgentDelegationGrant(ctx, grant)
+	}
+	return h.Store.CreateAgentDelegationGrant(ctx, grant)
+}
+
+func (h *HookStore) CreateMessage(ctx context.Context, msg *store.Message) error {
+	if h.OnCreateMessage != nil && h.Fault.Active() {
+		return h.OnCreateMessage(ctx, msg)
+	}
+	return h.Store.CreateMessage(ctx, msg)
+}
+
+func (h *HookStore) CreateMutationAudit(ctx context.Context, r *store.MutationAuditRecord) error {
+	if h.OnCreateMutationAudit != nil && h.Fault.Active() {
+		return h.OnCreateMutationAudit(ctx, r)
+	}
+	return h.Store.CreateMutationAudit(ctx, r)
+}
+
+func (h *HookStore) CreateNotification(ctx context.Context, notif *store.Notification) error {
+	if h.OnCreateNotification != nil && h.Fault.Active() {
+		return h.OnCreateNotification(ctx, notif)
+	}
+	return h.Store.CreateNotification(ctx, notif)
+}
+
+func (h *HookStore) CreateNotificationSubscription(ctx context.Context, sub *store.NotificationSubscription) error {
+	if h.OnCreateNotificationSubscription != nil && h.Fault.Active() {
+		return h.OnCreateNotificationSubscription(ctx, sub)
+	}
+	return h.Store.CreateNotificationSubscription(ctx, sub)
+}
+
+func (h *HookStore) CreateProjectGitSSHKey(ctx context.Context, key *store.ProjectGitSSHKey) (*store.ProjectGitSSHKey, error) {
+	if h.OnCreateProjectGitSSHKey != nil && h.Fault.Active() {
+		return h.OnCreateProjectGitSSHKey(ctx, key)
+	}
+	return h.Store.CreateProjectGitSSHKey(ctx, key)
+}
+
+func (h *HookStore) CreateUser(ctx context.Context, user *store.User) error {
+	if h.OnCreateUser != nil && h.Fault.Active() {
+		return h.OnCreateUser(ctx, user)
+	}
+	return h.Store.CreateUser(ctx, user)
+}
+
+func (h *HookStore) CreateUserAccessToken(ctx context.Context, token *store.UserAccessToken) error {
+	if h.OnCreateUserAccessToken != nil && h.Fault.Active() {
+		return h.OnCreateUserAccessToken(ctx, token)
+	}
+	return h.Store.CreateUserAccessToken(ctx, token)
+}
+
+func (h *HookStore) DeactivateAgentServiceAccountAssignments(ctx context.Context, agentID string, d store.Deactivation) (int, error) {
+	if h.OnDeactivateAgentServiceAccountAssigns != nil && h.Fault.Active() {
+		return h.OnDeactivateAgentServiceAccountAssigns(ctx, agentID, d)
+	}
+	return h.Store.DeactivateAgentServiceAccountAssignments(ctx, agentID, d)
+}
+
+func (h *HookStore) DeactivateDelegationEdgesForDelegate(ctx context.Context, delegateType, delegateID string, d store.Deactivation) (int, error) {
+	if h.OnDeactivateDelegationEdgesForDelegate != nil && h.Fault.Active() {
+		return h.OnDeactivateDelegationEdgesForDelegate(ctx, delegateType, delegateID, d)
+	}
+	return h.Store.DeactivateDelegationEdgesForDelegate(ctx, delegateType, delegateID, d)
+}
+
+func (h *HookStore) DeleteAgent(ctx context.Context, id string) error {
+	if h.OnDeleteAgent != nil && h.Fault.Active() {
+		return h.OnDeleteAgent(ctx, id)
+	}
+	return h.Store.DeleteAgent(ctx, id)
+}
+
+func (h *HookStore) DeleteUser(ctx context.Context, id string) error {
+	if h.OnDeleteUser != nil && h.Fault.Active() {
+		return h.OnDeleteUser(ctx, id)
+	}
+	return h.Store.DeleteUser(ctx, id)
+}
+
+func (h *HookStore) EnsureParticipant(ctx context.Context, p *store.ConversationParticipant) error {
+	if h.OnEnsureParticipant != nil && h.Fault.Active() {
+		return h.OnEnsureParticipant(ctx, p)
+	}
+	return h.Store.EnsureParticipant(ctx, p)
+}
+
+func (h *HookStore) FinalizeAgentDeletion(ctx context.Context, id string, pred store.DeletionPredicate, mode store.DeletionFinalizeMode, set store.DeletionFields, hook store.DeletionFinalizeHook) (int, error) {
+	if h.OnFinalizeAgentDeletion != nil && h.Fault.Active() {
+		return h.OnFinalizeAgentDeletion(ctx, id, pred, mode, set, hook)
+	}
+	return h.Store.FinalizeAgentDeletion(ctx, id, pred, mode, set, hook)
+}
+
+func (h *HookStore) GetActiveAgentServiceAccountAssignments(ctx context.Context, agentID string) ([]store.AgentServiceAccountAssignment, error) {
+	if h.OnGetActiveAgentServiceAccountAssignments != nil && h.Fault.Active() {
+		return h.OnGetActiveAgentServiceAccountAssignments(ctx, agentID)
+	}
+	return h.Store.GetActiveAgentServiceAccountAssignments(ctx, agentID)
+}
+
+func (h *HookStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
+	if h.OnGetAgent != nil && h.Fault.Active() {
+		return h.OnGetAgent(ctx, id)
+	}
+	return h.Store.GetAgent(ctx, id)
+}
+
+func (h *HookStore) GetAgentBySlug(ctx context.Context, projectID, slug string) (*store.Agent, error) {
+	if h.OnGetAgentBySlug != nil && h.Fault.Active() {
+		return h.OnGetAgentBySlug(ctx, projectID, slug)
+	}
+	return h.Store.GetAgentBySlug(ctx, projectID, slug)
+}
+
+func (h *HookStore) GetAgentCredentialByJTIHash(ctx context.Context, jtiHash string) (*store.AgentCredential, error) {
+	if h.OnGetAgentCredentialByJTIHash != nil && h.Fault.Active() {
+		return h.OnGetAgentCredentialByJTIHash(ctx, jtiHash)
+	}
+	return h.Store.GetAgentCredentialByJTIHash(ctx, jtiHash)
+}
+
+func (h *HookStore) GetAgentDelegatedCredentialByKeyHash(ctx context.Context, keyHash string) (*store.AgentDelegatedCredential, error) {
+	if h.OnGetAgentDelegatedCredentialByKeyHash != nil && h.Fault.Active() {
+		return h.OnGetAgentDelegatedCredentialByKeyHash(ctx, keyHash)
+	}
+	return h.Store.GetAgentDelegatedCredentialByKeyHash(ctx, keyHash)
+}
+
+func (h *HookStore) GetAgentDelegationGrant(ctx context.Context, id string) (*store.AgentDelegationGrant, error) {
+	if h.OnGetAgentDelegationGrant != nil && h.Fault.Active() {
+		return h.OnGetAgentDelegationGrant(ctx, id)
+	}
+	return h.Store.GetAgentDelegationGrant(ctx, id)
+}
+
+func (h *HookStore) GetAgentsByIDs(ctx context.Context, ids []string) (map[string]*store.Agent, error) {
+	if h.OnGetAgentsByIDs != nil && h.Fault.Active() {
+		return h.OnGetAgentsByIDs(ctx, ids)
+	}
+	return h.Store.GetAgentsByIDs(ctx, ids)
+}
+
+func (h *HookStore) GetBrokerSecret(ctx context.Context, brokerID string) (*store.BrokerSecret, error) {
+	if h.OnGetBrokerSecret != nil && h.Fault.Active() {
+		return h.OnGetBrokerSecret(ctx, brokerID)
+	}
+	return h.Store.GetBrokerSecret(ctx, brokerID)
+}
+
+func (h *HookStore) GetConversation(ctx context.Context, id string) (*store.Conversation, error) {
+	if h.OnGetConversation != nil && h.Fault.Active() {
+		return h.OnGetConversation(ctx, id)
+	}
+	return h.Store.GetConversation(ctx, id)
+}
+
+func (h *HookStore) GetConversationByExternalRef(ctx context.Context, surface, externalRef string) (*store.Conversation, error) {
+	if h.OnGetConversationByExternalRef != nil && h.Fault.Active() {
+		return h.OnGetConversationByExternalRef(ctx, surface, externalRef)
+	}
+	return h.Store.GetConversationByExternalRef(ctx, surface, externalRef)
+}
+
+func (h *HookStore) GetConversationsByExternalRefs(ctx context.Context, surface string, refs []string) (map[string]*store.Conversation, error) {
+	if h.OnGetConversationsByExternalRefs != nil && h.Fault.Active() {
+		return h.OnGetConversationsByExternalRefs(ctx, surface, refs)
+	}
+	return h.Store.GetConversationsByExternalRefs(ctx, surface, refs)
+}
+
+func (h *HookStore) GetDelegationEdgesForDelegate(ctx context.Context, delegateType, delegateID string) ([]*store.DelegationEdge, error) {
+	if h.OnGetDelegationEdgesForDelegate != nil && h.Fault.Active() {
+		return h.OnGetDelegationEdgesForDelegate(ctx, delegateType, delegateID)
+	}
+	return h.Store.GetDelegationEdgesForDelegate(ctx, delegateType, delegateID)
+}
+
+func (h *HookStore) GetEffectiveGroups(ctx context.Context, userID string) ([]string, error) {
+	if h.OnGetEffectiveGroups != nil && h.Fault.Active() {
+		return h.OnGetEffectiveGroups(ctx, userID)
+	}
+	return h.Store.GetEffectiveGroups(ctx, userID)
+}
+
+func (h *HookStore) GetEffectiveGroupsForAgent(ctx context.Context, agentID string) ([]string, error) {
+	if h.OnGetEffectiveGroupsForAgent != nil && h.Fault.Active() {
+		return h.OnGetEffectiveGroupsForAgent(ctx, agentID)
+	}
+	return h.Store.GetEffectiveGroupsForAgent(ctx, agentID)
+}
+
+func (h *HookStore) GetEnvVar(ctx context.Context, key, scope, scopeID string) (*store.EnvVar, error) {
+	if h.OnGetEnvVar != nil && h.Fault.Active() {
+		return h.OnGetEnvVar(ctx, key, scope, scopeID)
+	}
+	return h.Store.GetEnvVar(ctx, key, scope, scopeID)
+}
+
+func (h *HookStore) GetGCPServiceAccount(ctx context.Context, id string) (*store.GCPServiceAccount, error) {
+	if h.OnGetGCPServiceAccount != nil && h.Fault.Active() {
+		return h.OnGetGCPServiceAccount(ctx, id)
+	}
+	return h.Store.GetGCPServiceAccount(ctx, id)
+}
+
+func (h *HookStore) GetGroupBySlug(ctx context.Context, slug string) (*store.Group, error) {
+	if h.OnGetGroupBySlug != nil && h.Fault.Active() {
+		return h.OnGetGroupBySlug(ctx, slug)
+	}
+	return h.Store.GetGroupBySlug(ctx, slug)
+}
+
+func (h *HookStore) GetGroupMembers(ctx context.Context, groupID string) ([]store.GroupMember, error) {
+	if h.OnGetGroupMembers != nil && h.Fault.Active() {
+		return h.OnGetGroupMembers(ctx, groupID)
+	}
+	return h.Store.GetGroupMembers(ctx, groupID)
+}
+
+func (h *HookStore) GetGroupMembership(ctx context.Context, groupID, memberType, memberID string) (*store.GroupMember, error) {
+	if h.OnGetGroupMembership != nil && h.Fault.Active() {
+		return h.OnGetGroupMembership(ctx, groupID, memberType, memberID)
+	}
+	return h.Store.GetGroupMembership(ctx, groupID, memberType, memberID)
+}
+
+func (h *HookStore) GetLimitDefinitionByName(ctx context.Context, name string) (*store.LimitDefinition, error) {
+	if h.OnGetLimitDefinitionByName != nil && h.Fault.Active() {
+		return h.OnGetLimitDefinitionByName(ctx, name)
+	}
+	return h.Store.GetLimitDefinitionByName(ctx, name)
+}
+
+func (h *HookStore) GetMessage(ctx context.Context, id string) (*store.Message, error) {
+	if h.OnGetMessage != nil && h.Fault.Active() {
+		return h.OnGetMessage(ctx, id)
+	}
+	return h.Store.GetMessage(ctx, id)
+}
+
+func (h *HookStore) GetProject(ctx context.Context, id string) (*store.Project, error) {
+	if h.OnGetProject != nil && h.Fault.Active() {
+		return h.OnGetProject(ctx, id)
+	}
+	return h.Store.GetProject(ctx, id)
+}
+
+func (h *HookStore) GetProjectGitSSHKey(ctx context.Context, projectID string) (*store.ProjectGitSSHKey, error) {
+	if h.OnGetProjectGitSSHKey != nil && h.Fault.Active() {
+		return h.OnGetProjectGitSSHKey(ctx, projectID)
+	}
+	return h.Store.GetProjectGitSSHKey(ctx, projectID)
+}
+
+func (h *HookStore) GetRoleDefinition(ctx context.Context, id string) (*store.RoleDefinition, error) {
+	if h.OnGetRoleDefinition != nil && h.Fault.Active() {
+		return h.OnGetRoleDefinition(ctx, id)
+	}
+	return h.Store.GetRoleDefinition(ctx, id)
+}
+
+func (h *HookStore) GetRoleDefinitionByName(ctx context.Context, name, scopeType string) (*store.RoleDefinition, error) {
+	if h.OnGetRoleDefinitionByName != nil && h.Fault.Active() {
+		return h.OnGetRoleDefinitionByName(ctx, name, scopeType)
+	}
+	return h.Store.GetRoleDefinitionByName(ctx, name, scopeType)
+}
+
+func (h *HookStore) GetRoleDefinitionsByIDs(ctx context.Context, ids []string) (map[string]*store.RoleDefinition, error) {
+	if h.OnGetRoleDefinitionsByIDs != nil && h.Fault.Active() {
+		return h.OnGetRoleDefinitionsByIDs(ctx, ids)
+	}
+	return h.Store.GetRoleDefinitionsByIDs(ctx, ids)
+}
+
+func (h *HookStore) GetRuntimeBroker(ctx context.Context, id string) (*store.RuntimeBroker, error) {
+	if h.OnGetRuntimeBroker != nil && h.Fault.Active() {
+		return h.OnGetRuntimeBroker(ctx, id)
+	}
+	return h.Store.GetRuntimeBroker(ctx, id)
+}
+
+func (h *HookStore) GetSystemOneInstanceByName(ctx context.Context, name string) (*store.SystemOneInstance, error) {
+	if h.OnGetSystemOneInstanceByName != nil && h.Fault.Active() {
+		return h.OnGetSystemOneInstanceByName(ctx, name)
+	}
+	return h.Store.GetSystemOneInstanceByName(ctx, name)
+}
+
+func (h *HookStore) GetUser(ctx context.Context, id string) (*store.User, error) {
+	if h.OnGetUser != nil && h.Fault.Active() {
+		return h.OnGetUser(ctx, id)
+	}
+	return h.Store.GetUser(ctx, id)
+}
+
+func (h *HookStore) GetUserAccessToken(ctx context.Context, id string) (*store.UserAccessToken, error) {
+	if h.OnGetUserAccessToken != nil && h.Fault.Active() {
+		return h.OnGetUserAccessToken(ctx, id)
+	}
+	return h.Store.GetUserAccessToken(ctx, id)
+}
+
+func (h *HookStore) GetUserByEmail(ctx context.Context, email string) (*store.User, error) {
+	if h.OnGetUserByEmail != nil && h.Fault.Active() {
+		return h.OnGetUserByEmail(ctx, email)
+	}
+	return h.Store.GetUserByEmail(ctx, email)
+}
+
+func (h *HookStore) GetUsersByIDs(ctx context.Context, ids []string) (map[string]*store.User, error) {
+	if h.OnGetUsersByIDs != nil && h.Fault.Active() {
+		return h.OnGetUsersByIDs(ctx, ids)
+	}
+	return h.Store.GetUsersByIDs(ctx, ids)
+}
+
+func (h *HookStore) HasActiveAgentHold(ctx context.Context, agentID string) (bool, error) {
+	if h.OnHasActiveAgentHold != nil && h.Fault.Active() {
+		return h.OnHasActiveAgentHold(ctx, agentID)
+	}
+	return h.Store.HasActiveAgentHold(ctx, agentID)
+}
+
+func (h *HookStore) HasOutstandingBrokerDispatch(ctx context.Context, agentID, op string) (bool, error) {
+	if h.OnHasOutstandingBrokerDispatch != nil && h.Fault.Active() {
+		return h.OnHasOutstandingBrokerDispatch(ctx, agentID, op)
+	}
+	return h.Store.HasOutstandingBrokerDispatch(ctx, agentID, op)
+}
+
+func (h *HookStore) IsEmailAllowListed(ctx context.Context, email string) (bool, error) {
+	if h.OnIsEmailAllowListed != nil && h.Fault.Active() {
+		return h.OnIsEmailAllowListed(ctx, email)
+	}
+	return h.Store.IsEmailAllowListed(ctx, email)
+}
+
+func (h *HookStore) IsUserInvitedOrActive(ctx context.Context, email string) (bool, error) {
+	if h.OnIsUserInvitedOrActive != nil && h.Fault.Active() {
+		return h.OnIsUserInvitedOrActive(ctx, email)
+	}
+	return h.Store.IsUserInvitedOrActive(ctx, email)
+}
+
+func (h *HookStore) ListAccessConstraints(ctx context.Context, limit, offset int) ([]*store.AccessConstraint, error) {
+	if h.OnListAccessConstraints != nil && h.Fault.Active() {
+		return h.OnListAccessConstraints(ctx, limit, offset)
+	}
+	return h.Store.ListAccessConstraints(ctx, limit, offset)
+}
+
+func (h *HookStore) ListAgentMembers(ctx context.Context, filter store.AgentFilter, sort, dir string, max int) ([]store.AgentMember, error) {
+	if h.OnListAgentMembers != nil && h.Fault.Active() {
+		return h.OnListAgentMembers(ctx, filter, sort, dir, max)
+	}
+	return h.Store.ListAgentMembers(ctx, filter, sort, dir, max)
+}
+
+func (h *HookStore) ListAgents(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
+	if h.OnListAgents != nil && h.Fault.Active() {
+		return h.OnListAgents(ctx, filter, opts)
+	}
+	return h.Store.ListAgents(ctx, filter, opts)
+}
+
+func (h *HookStore) ListDecisionFacets(ctx context.Context, projectIDs, chatKeys []string) ([]store.ProjectDecisionActor, []store.ProjectDecisionActor, []string, error) {
+	if h.OnListDecisionFacets != nil && h.Fault.Active() {
+		return h.OnListDecisionFacets(ctx, projectIDs, chatKeys)
+	}
+	return h.Store.ListDecisionFacets(ctx, projectIDs, chatKeys)
+}
+
+func (h *HookStore) ListGroups(ctx context.Context, filter store.GroupFilter, opts store.ListOptions) (*store.ListResult[store.Group], error) {
+	if h.OnListGroups != nil && h.Fault.Active() {
+		return h.OnListGroups(ctx, filter, opts)
+	}
+	return h.Store.ListGroups(ctx, filter, opts)
+}
+
+func (h *HookStore) ListHubInstances(ctx context.Context, window time.Duration) ([]store.HubInstance, time.Time, error) {
+	if h.OnListHubInstances != nil && h.Fault.Active() {
+		return h.OnListHubInstances(ctx, window)
+	}
+	return h.Store.ListHubInstances(ctx, window)
+}
+
+func (h *HookStore) ListMessages(ctx context.Context, filter store.MessageFilter, opts store.ListOptions) (*store.ListResult[store.Message], error) {
+	if h.OnListMessages != nil && h.Fault.Active() {
+		return h.OnListMessages(ctx, filter, opts)
+	}
+	return h.Store.ListMessages(ctx, filter, opts)
+}
+
+func (h *HookStore) ListProgenySecrets(ctx context.Context, ancestorIDs []string) ([]store.Secret, error) {
+	if h.OnListProgenySecrets != nil && h.Fault.Active() {
+		return h.OnListProgenySecrets(ctx, ancestorIDs)
+	}
+	return h.Store.ListProgenySecrets(ctx, ancestorIDs)
+}
+
+func (h *HookStore) ListProjectMembers(ctx context.Context, projectID string) ([]*store.ProjectMembership, error) {
+	if h.OnListProjectMembers != nil && h.Fault.Active() {
+		return h.OnListProjectMembers(ctx, projectID)
+	}
+	return h.Store.ListProjectMembers(ctx, projectID)
+}
+
+func (h *HookStore) ListProjects(ctx context.Context, filter store.ProjectFilter, opts store.ListOptions) (*store.ListResult[store.Project], error) {
+	if h.OnListProjects != nil && h.Fault.Active() {
+		return h.OnListProjects(ctx, filter, opts)
+	}
+	return h.Store.ListProjects(ctx, filter, opts)
+}
+
+func (h *HookStore) ListRoleBindingsForPrincipal(ctx context.Context, principalType, principalID string) ([]*store.RoleBinding, error) {
+	if h.OnListRoleBindingsForPrincipal != nil && h.Fault.Active() {
+		return h.OnListRoleBindingsForPrincipal(ctx, principalType, principalID)
+	}
+	return h.Store.ListRoleBindingsForPrincipal(ctx, principalType, principalID)
+}
+
+func (h *HookStore) ListRoleBindingsForPrincipals(ctx context.Context, principals []store.PrincipalRef, scopeTypes, scopeIDs []string) ([]*store.RoleBinding, error) {
+	if h.OnListRoleBindingsForPrincipals != nil && h.Fault.Active() {
+		return h.OnListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
+	}
+	return h.Store.ListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
+}
+
+func (h *HookStore) ListRuntimeBrokers(ctx context.Context, filter store.RuntimeBrokerFilter, opts store.ListOptions) (*store.ListResult[store.RuntimeBroker], error) {
+	if h.OnListRuntimeBrokers != nil && h.Fault.Active() {
+		return h.OnListRuntimeBrokers(ctx, filter, opts)
+	}
+	return h.Store.ListRuntimeBrokers(ctx, filter, opts)
+}
+
+func (h *HookStore) ListTriggers(ctx context.Context, filter store.TriggerFilter, opts store.ListOptions) (*store.ListResult[store.Trigger], error) {
+	if h.OnListTriggers != nil && h.Fault.Active() {
+		return h.OnListTriggers(ctx, filter, opts)
+	}
+	return h.Store.ListTriggers(ctx, filter, opts)
+}
+
+func (h *HookStore) ListUsers(ctx context.Context, filter store.UserFilter, opts store.ListOptions) (*store.ListResult[store.User], error) {
+	if h.OnListUsers != nil && h.Fault.Active() {
+		return h.OnListUsers(ctx, filter, opts)
+	}
+	return h.Store.ListUsers(ctx, filter, opts)
+}
+
+func (h *HookStore) LockAgentDelegationGrant(ctx context.Context, id string) (*store.AgentDelegationGrant, error) {
+	if h.OnLockAgentDelegationGrant != nil && h.Fault.Active() {
+		return h.OnLockAgentDelegationGrant(ctx, id)
+	}
+	return h.Store.LockAgentDelegationGrant(ctx, id)
+}
+
+func (h *HookStore) LockUserRow(ctx context.Context, id string, exclusive bool) error {
+	if h.OnLockUserRow != nil && h.Fault.Active() {
+		return h.OnLockUserRow(ctx, id, exclusive)
+	}
+	return h.Store.LockUserRow(ctx, id, exclusive)
+}
+
+func (h *HookStore) Migrate(ctx context.Context) error {
+	if h.OnMigrate != nil && h.Fault.Active() {
+		return h.OnMigrate(ctx)
+	}
+	return h.Store.Migrate(ctx)
+}
+
+func (h *HookStore) Ping(ctx context.Context) error {
+	if h.OnPing != nil && h.Fault.Active() {
+		return h.OnPing(ctx)
+	}
+	return h.Store.Ping(ctx)
+}
+
+func (h *HookStore) RefreshRuntimeBrokerState(ctx context.Context, id string, refresh func(*store.RuntimeBroker) bool) error {
+	if h.OnRefreshRuntimeBrokerState != nil && h.Fault.Active() {
+		return h.OnRefreshRuntimeBrokerState(ctx, id, refresh)
+	}
+	return h.Store.RefreshRuntimeBrokerState(ctx, id, refresh)
+}
+
+func (h *HookStore) RevokeAgentCredentialsByAgent(ctx context.Context, agentID, revokedBy, reason string) (int, error) {
+	if h.OnRevokeAgentCredentialsByAgent != nil && h.Fault.Active() {
+		return h.OnRevokeAgentCredentialsByAgent(ctx, agentID, revokedBy, reason)
+	}
+	return h.Store.RevokeAgentCredentialsByAgent(ctx, agentID, revokedBy, reason)
+}
+
+func (h *HookStore) RevokeAgentDelegationGrant(ctx context.Context, id, revokedBy, reason, auditID string, at time.Time) (bool, error) {
+	if h.OnRevokeAgentDelegationGrant != nil && h.Fault.Active() {
+		return h.OnRevokeAgentDelegationGrant(ctx, id, revokedBy, reason, auditID, at)
+	}
+	return h.Store.RevokeAgentDelegationGrant(ctx, id, revokedBy, reason, auditID, at)
+}
+
+func (h *HookStore) SwapAutoSuspendRunIntent(ctx context.Context, agentID string, intent store.RunIntent, clear bool) (store.RunIntent, time.Time, error) {
+	if h.OnSwapAutoSuspendRunIntent != nil && h.Fault.Active() {
+		return h.OnSwapAutoSuspendRunIntent(ctx, agentID, intent, clear)
+	}
+	return h.Store.SwapAutoSuspendRunIntent(ctx, agentID, intent, clear)
+}
+
+func (h *HookStore) SwapRunIntent(ctx context.Context, agentID string, intent store.RunIntent) (store.RunIntent, time.Time, error) {
+	if h.OnSwapRunIntent != nil && h.Fault.Active() {
+		return h.OnSwapRunIntent(ctx, agentID, intent)
+	}
+	return h.Store.SwapRunIntent(ctx, agentID, intent)
+}
+
+func (h *HookStore) SwapSystemRunIntent(ctx context.Context, agentID string, intent store.RunIntent) (store.RunIntent, time.Time, error) {
+	if h.OnSwapSystemRunIntent != nil && h.Fault.Active() {
+		return h.OnSwapSystemRunIntent(ctx, agentID, intent)
+	}
+	return h.Store.SwapSystemRunIntent(ctx, agentID, intent)
+}
+
+func (h *HookStore) UpdateAgentDeletion(ctx context.Context, id string, pred store.DeletionPredicate, set store.DeletionFields) (int, error) {
+	if h.OnUpdateAgentDeletion != nil && h.Fault.Active() {
+		return h.OnUpdateAgentDeletion(ctx, id, pred, set)
+	}
+	return h.Store.UpdateAgentDeletion(ctx, id, pred, set)
+}
+
+func (h *HookStore) UpdateAgentStatus(ctx context.Context, id string, status store.AgentStatusUpdate) error {
+	if h.OnUpdateAgentStatus != nil && h.Fault.Active() {
+		return h.OnUpdateAgentStatus(ctx, id, status)
+	}
+	return h.Store.UpdateAgentStatus(ctx, id, status)
+}
+
+func (h *HookStore) UpdateNotificationState(ctx context.Context, id, message, resourceID string, acknowledged bool) error {
+	if h.OnUpdateNotificationState != nil && h.Fault.Active() {
+		return h.OnUpdateNotificationState(ctx, id, message, resourceID, acknowledged)
+	}
+	return h.Store.UpdateNotificationState(ctx, id, message, resourceID, acknowledged)
+}
+
+func (h *HookStore) UpdateNotificationStateIfAcknowledged(ctx context.Context, id, message, resourceID string, observedAcknowledged bool) error {
+	if h.OnUpdateNotificationStateIfAcknowledged != nil && h.Fault.Active() {
+		return h.OnUpdateNotificationStateIfAcknowledged(ctx, id, message, resourceID, observedAcknowledged)
+	}
+	return h.Store.UpdateNotificationStateIfAcknowledged(ctx, id, message, resourceID, observedAcknowledged)
+}
+
+func (h *HookStore) UpdateRuntimeBroker(ctx context.Context, broker *store.RuntimeBroker) error {
+	if h.OnUpdateRuntimeBroker != nil && h.Fault.Active() {
+		return h.OnUpdateRuntimeBroker(ctx, broker)
+	}
+	return h.Store.UpdateRuntimeBroker(ctx, broker)
+}
+
+func (h *HookStore) UpdateTrigger(ctx context.Context, trigger *store.Trigger, fields store.TriggerFieldMask, prevRevision int, prevRevisionKnown bool, attribution *store.InitiatorAttribution) error {
+	if h.OnUpdateTrigger != nil && h.Fault.Active() {
+		return h.OnUpdateTrigger(ctx, trigger, fields, prevRevision, prevRevisionKnown, attribution)
+	}
+	return h.Store.UpdateTrigger(ctx, trigger, fields, prevRevision, prevRevisionKnown, attribution)
+}
+
+func (h *HookStore) UpdateUser(ctx context.Context, user *store.User) error {
+	if h.OnUpdateUser != nil && h.Fault.Active() {
+		return h.OnUpdateUser(ctx, user)
+	}
+	return h.Store.UpdateUser(ctx, user)
+}
+
+func (h *HookStore) UpdateUserLastLogin(ctx context.Context, id string, t time.Time) error {
+	if h.OnUpdateUserLastLogin != nil && h.Fault.Active() {
+		return h.OnUpdateUserLastLogin(ctx, id, t)
+	}
+	return h.Store.UpdateUserLastLogin(ctx, id, t)
+}
+
+func (h *HookStore) UpsertConversationByExternalRef(ctx context.Context, conv *store.Conversation) (*store.Conversation, error) {
+	if h.OnUpsertConversationByExternalRef != nil && h.Fault.Active() {
+		return h.OnUpsertConversationByExternalRef(ctx, conv)
+	}
+	return h.Store.UpsertConversationByExternalRef(ctx, conv)
+}
+
+func (h *HookStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	if h.OnWithTx != nil && h.Fault.Active() {
+		return h.OnWithTx(ctx, fn)
+	}
+	return h.Store.WithTx(ctx, fn)
+}
+
+func (h *HookStore) CreateFederatedUser(ctx context.Context, user *store.User) error {
+	if h.OnCreateFederatedUser != nil && h.Fault.Active() {
+		return h.OnCreateFederatedUser(ctx, user)
+	}
+	return h.Store.CreateFederatedUser(ctx, user)
+}
+
+func (h *HookStore) CreateVisitorRoleBinding(ctx context.Context, rb *store.RoleBinding) (*store.RoleBinding, error) {
+	if h.OnCreateVisitorRoleBinding != nil && h.Fault.Active() {
+		return h.OnCreateVisitorRoleBinding(ctx, rb)
+	}
+	return h.Store.CreateVisitorRoleBinding(ctx, rb)
+}
+
+func (h *HookStore) LinkFederatedIdentity(ctx context.Context, userID, issuer, subject, email string) (*store.ExternalIdentityBinding, error) {
+	if h.OnLinkFederatedIdentity != nil && h.Fault.Active() {
+		return h.OnLinkFederatedIdentity(ctx, userID, issuer, subject, email)
+	}
+	return h.Store.LinkFederatedIdentity(ctx, userID, issuer, subject, email)
+}
+
+func (h *HookStore) LinkPendingFederatedUser(ctx context.Context, userID, issuer, subject, email string) (*store.User, error) {
+	if h.OnLinkPendingFederatedUser != nil && h.Fault.Active() {
+		return h.OnLinkPendingFederatedUser(ctx, userID, issuer, subject, email)
+	}
+	return h.Store.LinkPendingFederatedUser(ctx, userID, issuer, subject, email)
+}

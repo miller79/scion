@@ -94,13 +94,19 @@ const (
 	// skills for the project. It reaches the broker as a
 	// SkillResolutionError.Code through PreResolvedSkills.
 	SkillErrCodeForbidden = "forbidden"
+	// SkillErrCodeCredentialRejected is the per-URI code the Hub's batch skill
+	// resolve returns when GitHub rejects or denies the configured credential
+	// (HTTP 401 or non-rate-limit 403).
+	SkillErrCodeCredentialRejected = "credential_rejected"
 	// SkillErrCodeResolveFailed is the uncategorized per-ref resolution
 	// failure: the ref could not be resolved for a reason none of the codes
 	// above describes. The create path keeps it on the 5xx path.
 	SkillErrCodeResolveFailed = "resolve_failed"
-	// SkillErrCodeInstallFailed is the code for a required skill that was
-	// resolved but could not be downloaded, verified or installed into the
-	// agent home. The create path keeps it on the 5xx path.
+	// SkillErrCodeInstallFailed is the code for a required skill that could
+	// not be installed into the agent home — either because it resolved but
+	// could not be downloaded, verified, or written, or because a non-shell
+	// harness has no skills_dir configured. The create path keeps it on the
+	// 5xx path.
 	SkillErrCodeInstallFailed = "install_failed"
 	// SkillErrCodeInvalidURI is the code for a skill reference that does
 	// not parse as a URI the resolver accepts.
@@ -108,9 +114,9 @@ const (
 
 	// SkillErrCodeUnsupportedContent is the code for a gh:// skill whose
 	// repository tree cannot be installed as a skill: it holds a git
-	// submodule, more than MaxGitHubSkillFiles files or an unsafe path, or
-	// GitHub truncated its listing (see IsGitHubSkillTreeError). The hub
-	// and the local resolver both use it (ptone/scion#5781).
+	// submodule, exceeds githubfetch.SkillLimits() (file count/size) or has an
+	// unsafe path, or GitHub truncated its listing. The hub and the local
+	// resolver both use it (ptone/scion#5781).
 	SkillErrCodeUnsupportedContent = "unsupported_skill_content"
 )
 
@@ -121,7 +127,7 @@ const (
 // the ref and the cause — instead of folding it into a generic 500/502.
 // RetryAfter is a delay in whole seconds, as text, when one is known: for
 // SkillErrCodeRateLimited, the time left on the credential's cooldown (see
-// GitHubCooldown); for other causes, the upstream Retry-After header, if
+// githubfetch.Cooldown); for other causes, the upstream Retry-After header, if
 // any. It is empty otherwise. The broker sends it as a Retry-After header
 // only for SkillErrCodeRateLimited. Status is the HTTP status of the
 // upstream response that failed the resolution, when one is known, else 0.
@@ -234,6 +240,12 @@ type ResolvedSkill struct {
 	// the resolver used, so a private repo read with a named credential is
 	// downloaded with that credential rather than the default one.
 	githubCredentialRef string
+
+	// downloadToken is the short-lived credential the Hub used to resolve a
+	// gh:// skill (ptone/scion#5028). Unexported so it is never marshaled by
+	// encoding/json into any on-disk cache or resolution record, and sent only
+	// to GitHub hosts by downloadSkillFile.
+	downloadToken string
 }
 
 // DestName returns the directory name to use when installing this skill.
@@ -332,16 +344,15 @@ func ResolveUserIDFromContext(ctx context.Context) string {
 
 type gitHubTokenKey struct{}
 
-// ContextWithGitHubToken returns a context carrying a GitHub token for the
-// install phase.
+// ContextWithGitHubToken returns a context carrying a fallback GitHub token
+// for the install phase.
 //
-// When the Hub resolves a gh:// skill it returns raw.githubusercontent.com
-// URLs but, deliberately, not the credential behind them — a Hub-minted App
-// token must not travel in an API response body or be persisted to the
-// broker's on-disk resolution cache. The broker therefore supplies its own
-// GITHUB_TOKEN here, which downloadSkillFile presents when fetching from
-// GitHub. Public repos need no token; private repos require one that can read
-// the repo in question.
+// When the Hub resolves a gh:// skill with a project credential, it returns
+// that credential on ResolvedSkill.DownloadToken so downloadSkillFile uses it
+// directly (ptone/scion#5028). When no resolving credential is present on the
+// skill (for example, an older Hub or an anonymous resolution), the broker's
+// default GITHUB_TOKEN carried here is used as a fallback when fetching from
+// GitHub hosts.
 func ContextWithGitHubToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, gitHubTokenKey{}, token)
 }
@@ -369,6 +380,7 @@ func ContextWithGitHubCredentialLookup(ctx context.Context, lookup GitHubCredent
 // has none.
 const (
 	gitHubCredSourceDefault  = "the GITHUB_TOKEN credential"
+	gitHubCredSourceHub      = "the credential that resolved the skill on the Hub"
 	gitHubCredSourceResolver = "the credential the GitHub skill resolver uses for this skill"
 )
 
@@ -417,11 +429,21 @@ func (c gitHubCredential) GoString() string { return c.String() }
 func (c gitHubCredential) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, c.String()) }
 
 // gitHubDownloadToken returns the credential installOneSkill presents for
-// skill's raw downloads: the credential the GitHub resolver uses for the
-// skill's ref, when the skill came from that resolver without content and a
-// lookup is available, and otherwise the context's default GitHub token.
-// downloadSkillFile only ever sends either to GitHub hosts.
+// skill's raw downloads:
+//  1. The resolving credential carried from the Hub (skill.downloadToken),
+//     when the Hub resolved a gh:// skill with a read-only GitHub App
+//     installation token (ptone/scion#5028).
+//  2. The credential the local GitHub resolver uses for skill.githubCredentialRef
+//     (GH_{OWNER}__{REPO} > GH_{OWNER} > GITHUB_TOKEN), when the skill came
+//     from the local resolver's on-disk cache without content or was resolved
+//     by the Hub without a DownloadToken (e.g. via a project PAT).
+//  3. Otherwise the context's default GitHub token.
+//
+// downloadSkillFile only ever sends any of these to GitHub hosts.
 func gitHubDownloadToken(ctx context.Context, skill ResolvedSkill) gitHubCredential {
+	if skill.downloadToken != "" {
+		return gitHubCredential{token: skill.downloadToken, source: gitHubCredSourceHub}
+	}
 	if skill.githubCredentialRef != "" {
 		if tok := credentialLookupFromContext(ctx)(skill.githubCredentialRef); tok != "" {
 			return gitHubCredential{token: tok, source: credentialSourceLabel(ctx, skill.githubCredentialRef)}
@@ -1428,20 +1450,15 @@ func collectRequiredSkillURIs(skills []api.SkillReference) []string {
 	return uris
 }
 
-// platformSkillScheme is the scheme of the display-only entries the Hub
-// seeds for its platform (binary-embedded) skills. NOTE: this must be kept
-// in sync with platformSkillURIPrefix in pkg/hub/platform_skills_seed.go.
-const platformSkillScheme = "scion-platform"
-
 // resolvableSkillRefs returns skills without the optional display-only
-// platform entries (scheme scion-platform). Those entries only list the
-// platform skills; provisioning installs them separately, and no resolver
+// platform entries (scheme api.PlatformSkillScheme). Those entries only list
+// the platform skills; provisioning installs them separately, and no resolver
 // serves the scheme. A required entry is kept, so it still fails closed.
 // skills itself is not modified.
 func resolvableSkillRefs(skills []api.SkillReference) []api.SkillReference {
 	out := make([]api.SkillReference, 0, len(skills))
 	for _, s := range skills {
-		if s.Optional && detectScheme(s.URI) == platformSkillScheme {
+		if s.Optional && detectScheme(s.URI) == api.PlatformSkillScheme {
 			continue
 		}
 		out = append(out, s)

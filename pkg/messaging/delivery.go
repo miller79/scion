@@ -15,7 +15,9 @@
 package messaging
 
 import (
+	"bytes"
 	"encoding/json"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 )
@@ -62,7 +64,8 @@ type DeliveryEnvelope struct {
 // DeliveryOptions captures transport-level options that are not part of the
 // message envelope itself (per design section 2.8).
 type DeliveryOptions struct {
-	Plain bool // deliver the message text only, no JSON wrapper
+	Plain         bool // deliver the message text only, no JSON wrapper
+	FirstDelivery bool // prepend the first-delivery scion-messaging preamble
 }
 
 // FormatNewDelivery formats a new-style Message with its Addressees and
@@ -145,13 +148,20 @@ func FormatNewDelivery(
 		}
 	}
 
-	jsonBytes, err := json.MarshalIndent(env, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(env); err != nil {
 		// Fallback to plain text if JSON marshaling fails.
 		return msg.Body
 	}
+	jsonBytes := strings.TrimSuffix(buf.String(), "\n")
 
 	intro := messages.DeliveryIntro
+	if opts.FirstDelivery {
+		intro = messages.FirstDeliveryPreamble + "\n\n" + intro
+	}
 	if env.Type == "event" && env.Event != nil {
 		if len(env.Event.TemplatedVars) > 0 {
 			intro += "\n" + templatedVarsIntro
@@ -160,7 +170,7 @@ func FormatNewDelivery(
 		}
 	}
 
-	return intro + "\n\n" + beginDelimiter + "\n" + string(jsonBytes) + "\n" + endDelimiter
+	return intro + "\n\n" + beginDelimiter + "\n" + jsonBytes + "\n" + endDelimiter
 }
 
 // typeString maps internal MessageKind and the explicit mention/reply flags to

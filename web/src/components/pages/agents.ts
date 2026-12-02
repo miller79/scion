@@ -21,6 +21,7 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
+import { syncSingleSelectMenuChecked, type SlCheckboxMenuItem } from '../../utils/menu-checkbox.js';
 import type { TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { repeat } from 'lit/directives/repeat.js';
@@ -43,6 +44,16 @@ import {
 } from '../../shared/types.js';
 
 import type { AgentSortField, SortDir } from '../../shared/agent-sort.js';
+import {
+  AGENT_COLUMNS,
+  defaultVisibleAgentColumns,
+  loadVisibleAgentColumns,
+  saveVisibleAgentColumns,
+  toggleAgentColumn,
+  type AgentColumnDef,
+  type AgentColumnId,
+} from '../../shared/agent-columns.js';
+import { renderColumnPicker } from '../shared/column-picker.js';
 import { agentStatusBadge } from '../../shared/agent-state-display.js';
 import { getMessageModeDisplay } from '../../shared/message-mode.js';
 import {
@@ -87,12 +98,14 @@ import { agentBadges } from '../shared/agent-badges.js';
 import {
   AGENT_BADGES_FLAG,
   FEATURE_FLAGS_CHANGED_EVENT,
+  agentsColumnPickerEnabled,
   isFeatureEnabled,
   neverSuspendEnabled,
 } from '../../utils/feature-flags.js';
 import { replaceSearch } from '../../client/navigation.js';
 import '../shared/filter-box/filter-box.js';
 import type { FilterCommitDetail, FilterInputDetail } from '../shared/filter-box/filter-box.js';
+import { formatAgentWindowFilterCount } from './agent-filter-count.js';
 import {
   buildAgentValueSuggestions,
   canLiveAddAgent,
@@ -121,6 +134,7 @@ import {
   collectMissingAncestorIds,
   expandGraphMatchesWithAncestors,
   fetchMissingGraphAncestors,
+  isEmptyGraphQuery,
   type GraphFilterResult,
 } from './agent-graph-filter.js';
 import '../shared/messageability-indicator.js';
@@ -265,6 +279,10 @@ export class ScionPageAgents extends LitElement {
   /** The server `?q=` that the currently adopted local set (`this.agents`) was fetched with. */
   private loadedServerQ = '';
   private committedHasClientOnly = false;
+  /** True iff `this.agents` holds the complete unfiltered set for this scope. */
+  private agentsIsUnfiltered = false;
+  @state()
+  private filterCommitSeq = 0;
 
   private get filterContext(): AgentFilterContext {
     return {
@@ -283,6 +301,12 @@ export class ScionPageAgents extends LitElement {
 
   @state()
   private sortDir: SortDir = 'desc';
+
+  /** Visible columns for the hub-wide agents table, lazily loaded under `scion-columns-agents` when enabled. */
+  @state()
+  private visibleColumns: Set<AgentColumnId> = defaultVisibleAgentColumns();
+
+  private visibleColumnsLoaded = false;
 
   @state()
   private quickMessageAgentId = '';
@@ -348,7 +372,7 @@ export class ScionPageAgents extends LitElement {
         display: flex;
         align-items: flex-start;
         justify-content: space-between;
-        margin-bottom: 0.75rem;
+        margin-bottom: 0.5rem;
         gap: 0.5rem;
         /* Cards are minmax(320px, 1fr), so the header has ~270px to work with
            and the badges claim most of it. Wrapping lets them drop to their own
@@ -364,7 +388,7 @@ export class ScionPageAgents extends LitElement {
          flex:1 matters as much as min-width:0. With only min-width:0 the
          column sizes to its content and, because the badges never shrink,
          absorbs the entire overflow — collapsing to a few characters and
-         wrapping the meta lines into a narrow ribbon. Growing into the space
+         wrapping the name into a narrow ribbon. Growing into the space
          the badges leave keeps names on as few lines as possible. */
       .agent-header > div {
         /* Full-width basis, so the badges always wrap to their own row rather
@@ -434,7 +458,7 @@ export class ScionPageAgents extends LitElement {
       .agent-meta {
         font-size: 0.813rem;
         color: var(--scion-text-muted, #64748b);
-        margin-top: 0.25rem;
+        margin-top: 0;
         display: flex;
         flex-direction: column;
         gap: 0.125rem;
@@ -465,6 +489,12 @@ export class ScionPageAgents extends LitElement {
 
       .agent-meta a:hover {
         text-decoration: underline;
+      }
+
+      .reincarnated-meta {
+        font-size: 0.75rem;
+        color: var(--scion-text-muted);
+        margin-top: 0.125rem;
       }
 
       .agent-task {
@@ -886,24 +916,14 @@ export class ScionPageAgents extends LitElement {
   private handleFilterInput(e: CustomEvent<FilterInputDetail>): void {
     this.filterNotice = '';
     this.filterQueryText = e.detail.value;
-    this.filterQuery = e.detail.query;
-    const fq = e.detail.query;
-    const ctx = this.filterContext;
-    this.agentWindow.setViewState({
-      filterPredicate: (a: Agent) => matchAgentQuery(fq, a, ctx),
-      previewDiffersFromCommitted: true,
-    });
   }
 
   private handleFilterCommit(e: CustomEvent<FilterCommitDetail>): void {
     this.filterNotice = '';
-    // Do not overwrite `this.filterQueryText` or the URL when a deferred commit
-    // fires after the user has moved on to a newer (e.g. in-progress invalid) edit.
-    const isCurrentText = e.detail.value === this.filterQueryText;
+    this.filterQueryText = e.detail.value;
     this.filterQuery = e.detail.query;
-    if (isCurrentText) {
-      this.syncQueryToUrl(e.detail.value);
-    }
+    this.filterCommitSeq++;
+    this.syncQueryToUrl(e.detail.value);
     const fq = e.detail.query;
     const nextQ = e.detail.serverQ;
     const nextHasClientOnly = hasClientOnlyKeys(fq, AGENTS_FILTER_SCHEMA);
@@ -916,7 +936,7 @@ export class ScionPageAgents extends LitElement {
     const pred = (a: Agent): boolean => matchAgentQuery(fq, a, ctx);
     this.agentWindow.setViewState({
       filterPredicate: pred,
-      previewDiffersFromCommitted: !isCurrentText,
+      previewDiffersFromCommitted: false,
       committedFilterPredicate: pred,
       committedNonPhasePredicate: nonPhasePredicateForQuery(fq, ctx),
       committedPhasePredicate: phasePredicateForQuery(fq),
@@ -942,6 +962,7 @@ export class ScionPageAgents extends LitElement {
     this.filterNotice = edit.notice ?? '';
     if (next === this.filterQueryText) return;
     this.filterQueryText = next;
+    this.filterCommitSeq++;
     this.syncQueryToUrl(next);
     const parsed = parseFilterQuery(next, knownKeysFor(AGENTS_FILTER_SCHEMA));
     if (!parsed.error && parsed.query) {
@@ -990,6 +1011,7 @@ export class ScionPageAgents extends LitElement {
    * refresh then costs nothing (the phase changes arrive live).
    */
   private adoptCompleteSet(): void {
+    this.agentsIsUnfiltered = this.loadedServerQ === '';
     this.agentWindow.adoptDrain({
       complete: true,
       capped: false,
@@ -1223,12 +1245,15 @@ export class ScionPageAgents extends LitElement {
           partial: false,
           isMember: (agent) => canLiveAddAgent(fq, agent, this.filterContext),
         }).agents;
+        this.agentsIsUnfiltered =
+          serverQ === '' || (loadedQ === '' && data.complete === true && data.stats !== undefined);
         this.agentWindow.setSmall(epoch.sawResync);
         this.markCompleteSet(loadedQ);
       } else {
         // Paged: `this.agents` stays empty; stats and Stop-all read the
         // member index through the window.
         this.agents = [];
+        this.agentsIsUnfiltered = false;
         this.agentWindow.setPaged(this.seedPage(epoch, data), ticket.key);
       }
       return true;
@@ -1269,6 +1294,7 @@ export class ScionPageAgents extends LitElement {
     }
     this.loadedServerQ = drainQ;
     this.agents = result.agents;
+    this.agentsIsUnfiltered = drainQ === '';
     this.adoptScopeCapabilities(result.capabilities);
     this.agentWindow.adoptDrain(result);
     if (result.complete && !result.capped && !result.error) {
@@ -1571,6 +1597,35 @@ export class ScionPageAgents extends LitElement {
     return this.sortField === field ? (this.sortDir === 'asc' ? '▲' : '▼') : '▲';
   }
 
+  override willUpdate(changed: Map<string, unknown>): void {
+    super.willUpdate(changed);
+    if (agentsColumnPickerEnabled() && !this.visibleColumnsLoaded) {
+      this.visibleColumnsLoaded = true;
+      this.visibleColumns = loadVisibleAgentColumns();
+    }
+  }
+
+  private onToggleColumn(id: AgentColumnId): void {
+    this.visibleColumnsLoaded = true;
+    this.visibleColumns = toggleAgentColumn(this.visibleColumns, id);
+    saveVisibleAgentColumns(this.visibleColumns);
+  }
+
+  private resetVisibleColumns(): void {
+    this.visibleColumnsLoaded = true;
+    this.visibleColumns = defaultVisibleAgentColumns();
+    saveVisibleAgentColumns(this.visibleColumns);
+  }
+
+  private renderColumnPicker(): TemplateResult {
+    return renderColumnPicker({
+      columns: AGENT_COLUMNS,
+      visible: this.visibleColumns,
+      onToggle: (id) => this.onToggleColumn(id),
+      onReset: () => this.resetVisibleColumns(),
+    });
+  }
+
   override render() {
     return html`
       <div class="header">
@@ -1648,11 +1703,8 @@ export class ScionPageAgents extends LitElement {
         </div>
       </div>
 
-      ${this.loading
-        ? this.renderLoading()
-        : this.error
-          ? this.renderError()
-          : html` ${this.renderFilterBar()} ${this.renderAgents()} `}
+      ${this.renderFilterBar()}
+      ${this.loading ? this.renderLoading() : this.error ? this.renderError() : this.renderAgents()}
 
       <scion-quick-message-dialog
         agentId=${this.quickMessageAgentId}
@@ -1698,13 +1750,6 @@ export class ScionPageAgents extends LitElement {
     const onPhaseClick = (phase: AgentPhase | ''): void => {
       this.setChipInQuery('phase', phase);
     };
-    const neverSuspendOn = neverSuspendEnabled();
-    const activePolicy = neverSuspendOn
-      ? getActiveSingleKeyValue(this.filterQueryText, 'suspendPolicy', AGENTS_FILTER_SCHEMA)
-      : '';
-    const onPolicyClick = (policy: '' | 'never' | 'auto'): void => {
-      this.setChipInQuery('suspendPolicy', policy);
-    };
 
     return html`
       <div class="filter-bar">
@@ -1744,38 +1789,14 @@ export class ScionPageAgents extends LitElement {
             Error
           </button>
         </div>
-        ${neverSuspendOn
-          ? html`
-              <span class="label">Policy:</span>
-              <div class="scope-toggle" data-testid="suspend-policy-filter">
-                <button
-                  class=${activePolicy === '' ? 'active' : ''}
-                  @click=${() => onPolicyClick('')}
-                >
-                  All
-                </button>
-                <button
-                  class=${activePolicy === 'never' ? 'active' : ''}
-                  data-testid="filter-suspend-policy-never"
-                  @click=${() => onPolicyClick('never')}
-                >
-                  Never suspend
-                </button>
-                <button
-                  class=${activePolicy === 'auto' ? 'active' : ''}
-                  data-testid="filter-suspend-policy-auto"
-                  @click=${() => onPolicyClick('auto')}
-                >
-                  Auto
-                </button>
-              </div>
-            `
-          : nothing}
         <scion-filter-box
           view="agents"
           .value=${this.filterQueryText}
           .notice=${this.filterNotice}
           .valueSuggestions=${this.agentValueSuggestions}
+          .resultCount=${this.getFilterResultCount()}
+          .resultCountCommit=${this.filterCommitSeq}
+          .resultCountLoading=${this.loading || this.agentsLoading || this.agentWindow.loading}
           placeholder="Filter agents… (try phase:running,error -label:tmp)"
           @filter-input=${this.handleFilterInput}
           @filter-commit=${this.handleFilterCommit}
@@ -1791,24 +1812,39 @@ export class ScionPageAgents extends LitElement {
                   Sort: ${this.sortField}
                 </sl-button>
                 <sl-menu
-                  @sl-select=${(e: CustomEvent<{ item: { value: string } }>) =>
-                    this.toggleSort(e.detail.item.value as AgentSortField)}
+                  @sl-select=${(e: CustomEvent<{ item: SlCheckboxMenuItem }>) => {
+                    const value = e.detail.item.value as AgentSortField;
+                    this.toggleSort(value);
+                    syncSingleSelectMenuChecked(e.detail.item, this.sortField === value);
+                  }}
                 >
-                  <sl-menu-item value="name" ?checked=${this.sortField === 'name'}
+                  <sl-menu-item type="checkbox" value="name" ?checked=${this.sortField === 'name'}
                     >Name</sl-menu-item
                   >
-                  <sl-menu-item value="status" ?checked=${this.sortField === 'status'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="status"
+                    ?checked=${this.sortField === 'status'}
                     >Status</sl-menu-item
                   >
-                  <sl-menu-item value="created" ?checked=${this.sortField === 'created'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="created"
+                    ?checked=${this.sortField === 'created'}
                     >Created</sl-menu-item
                   >
-                  <sl-menu-item value="updated" ?checked=${this.sortField === 'updated'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="updated"
+                    ?checked=${this.sortField === 'updated'}
                     >Updated</sl-menu-item
                   >
                 </sl-menu>
               </sl-dropdown>
             `
+          : nothing}
+        ${this.viewMode === 'list' && agentsColumnPickerEnabled()
+          ? this.renderColumnPicker()
           : nothing}
       </div>
     `;
@@ -1817,6 +1853,24 @@ export class ScionPageAgents extends LitElement {
   /** Whether a filter query is currently active. */
   private get hasActiveFilter(): boolean {
     return this.filterQueryText.trim() !== '' || this.committedServerQ !== '';
+  }
+
+  private get hasCommittedFilter(): boolean {
+    return (
+      this.committedServerQ !== '' ||
+      (this.committedFilterQuery !== null && !isEmptyGraphQuery(this.committedFilterQuery))
+    );
+  }
+
+  private getFilterResultCount(): string {
+    if (!this.hasCommittedFilter || this.loading || Boolean(this.error)) {
+      return '';
+    }
+    return formatAgentWindowFilterCount({
+      window: this.agentWindow,
+      agentsLength: this.agents.length,
+      holdsCompleteUnfilteredSet: this.agentsIsUnfiltered,
+    });
   }
 
   private renderNoMatchingAgents(): TemplateResult {
@@ -2320,27 +2374,6 @@ export class ScionPageAgents extends LitElement {
                 ${agent.name}
               </a>
             </h3>
-            <div class="agent-meta">
-              ${agent.project
-                ? html`<div>
-                    <sl-icon name="folder"></sl-icon>
-                    <a
-                      href="/projects/${agent.projectId}"
-                      @click=${(e: MouseEvent) => e.stopPropagation()}
-                      >${agent.project}</a
-                    >
-                  </div>`
-                : ''}
-              <div><sl-icon name="code-square"></sl-icon> ${agent.template}</div>
-              ${agent.runtimeBrokerId
-                ? html`<div>
-                    <a href="/brokers/${agent.runtimeBrokerId}" class="broker-link">
-                      <sl-icon name="hdd-rack"></sl-icon>
-                      ${agent.runtimeBrokerName || agent.runtimeBrokerId}
-                    </a>
-                  </div>`
-                : ''}
-            </div>
           </div>
           ${agentStatusBadge(agent, { size: 'small' })}
           ${neverSuspendBadge(agent, { compact: true })}
@@ -2360,6 +2393,34 @@ export class ScionPageAgents extends LitElement {
                   size="small"
                 ></scion-messageability-indicator>
               `
+            : nothing}
+        </div>
+
+        <div class="agent-meta">
+          ${agent.project
+            ? html`<div>
+                <sl-icon name="folder"></sl-icon>
+                <a
+                  href="/projects/${agent.projectId}"
+                  @click=${(e: MouseEvent) => e.stopPropagation()}
+                  >${agent.project}</a
+                >
+              </div>`
+            : ''}
+          <div><sl-icon name="code-square"></sl-icon> ${agent.template}</div>
+          ${agent.runtimeBrokerId
+            ? html`<div>
+                <a href="/brokers/${agent.runtimeBrokerId}" class="broker-link">
+                  <sl-icon name="hdd-rack"></sl-icon>
+                  ${agent.runtimeBrokerName || agent.runtimeBrokerId}
+                </a>
+              </div>`
+            : ''}
+          ${agent.lastReincarnatedAt && !agent.lastReincarnatedAt.startsWith('0001')
+            ? html`<div data-testid="agent-card-reincarnated">
+                <sl-icon name="arrow-repeat"></sl-icon>
+                Reincarnated ${this.formatRelativeTime(agent.lastReincarnatedAt)}
+              </div>`
             : nothing}
         </div>
 
@@ -2385,46 +2446,70 @@ export class ScionPageAgents extends LitElement {
     // Read once per list render, not per row (web.agent_badges, ptone/scion#5503).
     const badgesOn = isFeatureEnabled(AGENT_BADGES_FLAG);
     const neverSuspendOn = neverSuspendEnabled();
+    const columnPickerOn = agentsColumnPickerEnabled();
+    const activeColumns = columnPickerOn
+      ? AGENT_COLUMNS.filter((col) => this.visibleColumns.has(col.id))
+      : AGENT_COLUMNS;
     return html`
       <div class="resource-table-container">
         <table>
           <thead>
             <tr>
-              <th
-                class="sortable ${this.sortField === 'name' ? 'sorted' : ''}"
-                @click=${() => this.toggleSort('name')}
-              >
-                Name <span class="sort-indicator">${this.sortIndicator('name')}</span>
-              </th>
-              <th>Project</th>
-              <th class="hide-mobile">Template</th>
-              <th
-                class="status-col sortable ${this.sortField === 'status' ? 'sorted' : ''}"
-                @click=${() => this.toggleSort('status')}
-              >
-                Status <span class="sort-indicator">${this.sortIndicator('status')}</span>
-              </th>
-              <th class="hide-mobile" data-testid="traits-col-header">Traits</th>
-              <th
-                class="hide-mobile sortable ${this.sortField === 'updated' ? 'sorted' : ''}"
-                @click=${() => this.toggleSort('updated')}
-              >
-                Updated <span class="sort-indicator">${this.sortIndicator('updated')}</span>
-              </th>
-              <th class="hide-mobile">Task</th>
-              <th style="text-align: right">Actions</th>
+              ${activeColumns.map((col) => this.renderTableHeaderCell(col))}
             </tr>
           </thead>
           <tbody>
             ${repeat(
               items,
               (agent) => agent.id,
-              (agent) => this.renderAgentRow(agent, badgesOn, neverSuspendOn)
+              (agent) => this.renderAgentRow(agent, badgesOn, neverSuspendOn, activeColumns)
             )}
           </tbody>
         </table>
       </div>
     `;
+  }
+
+  private renderTableHeaderCell(col: AgentColumnDef): TemplateResult {
+    switch (col.id) {
+      case 'name':
+        return html`
+          <th
+            class="sortable ${this.sortField === 'name' ? 'sorted' : ''}"
+            @click=${() => this.toggleSort('name')}
+          >
+            Name <span class="sort-indicator">${this.sortIndicator('name')}</span>
+          </th>
+        `;
+      case 'project':
+        return html`<th>Project</th>`;
+      case 'template':
+        return html`<th class="hide-mobile">Template</th>`;
+      case 'status':
+        return html`
+          <th
+            class="status-col sortable ${this.sortField === 'status' ? 'sorted' : ''}"
+            @click=${() => this.toggleSort('status')}
+          >
+            Status <span class="sort-indicator">${this.sortIndicator('status')}</span>
+          </th>
+        `;
+      case 'traits':
+        return html`<th class="hide-mobile" data-testid="traits-col-header">Traits</th>`;
+      case 'updated':
+        return html`
+          <th
+            class="hide-mobile sortable ${this.sortField === 'updated' ? 'sorted' : ''}"
+            @click=${() => this.toggleSort('updated')}
+          >
+            Updated <span class="sort-indicator">${this.sortIndicator('updated')}</span>
+          </th>
+        `;
+      case 'task':
+        return html`<th class="hide-mobile">Task</th>`;
+      case 'actions':
+        return html`<th style="text-align: right">Actions</th>`;
+    }
   }
 
   /**
@@ -2490,50 +2575,100 @@ export class ScionPageAgents extends LitElement {
     `;
   }
 
-  private renderAgentRow(agent: Agent, badgesOn: boolean, neverSuspendOn: boolean) {
+  private renderAgentRow(
+    agent: Agent,
+    badgesOn: boolean,
+    neverSuspendOn: boolean,
+    activeColumns: readonly AgentColumnDef[]
+  ): TemplateResult {
+    const statusVisible = activeColumns.some((col) => col.id === 'status');
     return html`
       <tr>
-        <td>
-          <span class="name-cell">
-            ${badgesOn ? agentBadges(agent) : html`<sl-icon name="cpu"></sl-icon>`}
-            <a href="/agents/${agent.id}">${agent.name}</a>
-          </span>
-        </td>
-        <td>
-          ${agent.project
-            ? html`<a href="/projects/${agent.projectId}" class="project-link">${agent.project}</a>`
-            : '\u2014'}
-        </td>
-        <td class="hide-mobile">${agent.template}</td>
-        <td>
-          ${agentStatusBadge(agent, { size: 'small' })}
-          <scion-deletion-badge
-            .deletion=${this.deletingView(agent)}
-            size="small"
-          ></scion-deletion-badge>
-          ${this.renderDeletionBanner(agent, true)}
-        </td>
-        <td class="hide-mobile" data-testid="traits-cell">
-          ${this.renderTraitsCell(agent, neverSuspendOn)}
-        </td>
-        <td class="hide-mobile">
-          ${(agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')) ||
-          agent.updated
-            ? this.formatRelativeTime(
-                (agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')
-                  ? agent.lastActivityEvent
-                  : agent.updated)!
-              )
-            : '\u2014'}
-        </td>
-        <td class="hide-mobile">
-          <span class="task-cell">${agent.taskSummary || '\u2014'}</span>
-        </td>
-        <td class="actions-cell">
-          <span class="table-actions"> ${this.renderActionButtons(agent)} </span>
-        </td>
+        ${activeColumns.map((col) =>
+          this.renderAgentRowCell(col, agent, badgesOn, neverSuspendOn, statusVisible)
+        )}
       </tr>
     `;
+  }
+
+  private renderAgentRowCell(
+    col: AgentColumnDef,
+    agent: Agent,
+    badgesOn: boolean,
+    neverSuspendOn: boolean,
+    statusVisible: boolean
+  ): TemplateResult {
+    switch (col.id) {
+      case 'name':
+        return html`
+          <td>
+            <span class="name-cell">
+              ${badgesOn ? agentBadges(agent) : html`<sl-icon name="cpu"></sl-icon>`}
+              <a href="/agents/${agent.id}">${agent.name}</a>
+            </span>
+            ${statusVisible ? nothing : this.renderDeletionBanner(agent, true)}
+          </td>
+        `;
+      case 'project':
+        return html`
+          <td>
+            ${agent.project
+              ? html`<a href="/projects/${agent.projectId}" class="project-link"
+                  >${agent.project}</a
+                >`
+              : '\u2014'}
+          </td>
+        `;
+      case 'template':
+        return html`<td class="hide-mobile">${agent.template}</td>`;
+      case 'status':
+        return html`
+          <td>
+            ${agentStatusBadge(agent, { size: 'small' })}
+            <scion-deletion-badge
+              .deletion=${this.deletingView(agent)}
+              size="small"
+            ></scion-deletion-badge>
+            ${this.renderDeletionBanner(agent, true)}
+          </td>
+        `;
+      case 'traits':
+        return html`
+          <td class="hide-mobile" data-testid="traits-cell">
+            ${this.renderTraitsCell(agent, neverSuspendOn)}
+          </td>
+        `;
+      case 'updated':
+        return html`
+          <td class="hide-mobile">
+            ${(agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')) ||
+            agent.updated
+              ? this.formatRelativeTime(
+                  (agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')
+                    ? agent.lastActivityEvent
+                    : agent.updated)!
+                )
+              : '\u2014'}
+            ${agent.lastReincarnatedAt && !agent.lastReincarnatedAt.startsWith('0001')
+              ? html`<div class="reincarnated-meta" data-testid="agent-row-reincarnated">
+                  Reincarnated ${this.formatRelativeTime(agent.lastReincarnatedAt)}
+                </div>`
+              : nothing}
+          </td>
+        `;
+      case 'task':
+        return html`
+          <td class="hide-mobile">
+            <span class="task-cell">${agent.taskSummary || '\u2014'}</span>
+          </td>
+        `;
+      case 'actions':
+        return html`
+          <td class="actions-cell">
+            <span class="table-actions"> ${this.renderActionButtons(agent)} </span>
+          </td>
+        `;
+    }
   }
 }
 

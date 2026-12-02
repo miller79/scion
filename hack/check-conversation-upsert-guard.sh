@@ -29,8 +29,8 @@
 #                                         for idempotent inserts; Postgres uses
 #                                         ON CONFLICT ... DO NOTHING (same line).
 #
-#   EXEMPTION (Option C, tranche C): pkg/hub/webchannel_store.go and
-#   pkg/hub/webchannel_store_postgres.go may contain raw INSERT INTO
+#   EXEMPTION (Option C, tranche C): pkg/hub/webchat/webchannel_store.go and
+#   pkg/hub/webchat/webchannel_store_postgres.go may contain raw INSERT INTO
 #   conversations when the statement mints kind='group'. These files perform
 #   an atomic topic+conversation dual-write inside an explicit tx; the store
 #   methods take ctx, not tx, so they cannot participate in the webchat
@@ -48,6 +48,11 @@
 #     hubclient HTTP API call (client.Conversations().AddParticipant), not a
 #     direct store call. The textual grep pattern matches the method name but
 #     the actual code path goes through the HTTP API layer.
+#
+#     pkg/hub/internal/hubstorefakes/ is excluded because it is a testsupport-
+#     only store wrapper package (declared testsupport in hack/areadag/dag.txt,
+#     enforced unimportable from production code by hack/check-areadag.sh) that
+#     delegates HookStore.AddParticipant to its embedded store.Store.
 #
 # Test files (*_test.go) are excluded: test fixtures legitimately call store
 # methods to set up state. The guard protects production code paths.
@@ -106,6 +111,7 @@ grep -rEn 'UpsertConversationByExternalRef|\.CreateConversation\(|\.AddParticipa
   | grep -v '^./pkg/messaging/' \
   | grep -v '^./pkg/store/' \
   | grep -v '^./pkg/hub/handlers_conversations\.go' \
+  | grep -v '^./pkg/hub/internal/hubstorefakes/' \
   | grep -v '^./cmd/conversation\.go' \
   | grep -v '^./vendor/' \
   >"$tmp" || true
@@ -151,7 +157,7 @@ fi
 # INSERT OR REPLACE INTO, with optional quoting on the table name, and
 # case-insensitive to catch any casing variant.
 # Allowed in pkg/store/ unconditionally.
-# Allowed in pkg/hub/webchannel_store{,_postgres}.go ONLY when the INSERT
+# Allowed in pkg/hub/webchat/webchannel_store{,_postgres}.go ONLY when the INSERT
 # mints kind='group' (Option C). The kind literal must appear in the
 # same SQL statement (bounded by the Go raw string backtick delimiter).
 # Pattern uses POSIX ERE (-E flag). Do not rewrite with BRE alternation (\|)
@@ -188,8 +194,8 @@ if [[ -s "$tmp" ]]; then
     # any format change causes the exemption to NOT apply (fail-closed).
     norm_file="${file#./}"
 
-    # Exemption applies ONLY to these two files in pkg/hub/
-    if [[ "$norm_file" = "pkg/hub/webchannel_store.go" || "$norm_file" = "pkg/hub/webchannel_store_postgres.go" ]]; then
+    # Exemption applies ONLY to these two files in pkg/hub/webchat/
+    if [[ "$norm_file" = "pkg/hub/webchat/webchannel_store.go" || "$norm_file" = "pkg/hub/webchat/webchannel_store_postgres.go" ]]; then
       # Extract the SQL statement: from the INSERT keyword through the
       # closing backtick (end of Go raw string literal), cap at 20 lines.
       # On the first line, strip everything before INSERT so the opening
@@ -235,7 +241,7 @@ if [[ -s "$tmp" ]]; then
     printf '%s' "$violations" >&2
     echo >&2
     printf 'Raw SQL conversation inserts are only allowed in pkg/store/.\n' >&2
-    printf "Exception: pkg/hub/webchannel_store{,_postgres}.go may INSERT\n" >&2
+    printf "Exception: pkg/hub/webchat/webchannel_store{,_postgres}.go may INSERT\n" >&2
     printf "with kind='group' (Option C — see script header).\n" >&2
     rc=1
   fi

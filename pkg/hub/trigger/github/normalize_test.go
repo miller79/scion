@@ -15,6 +15,8 @@
 package github
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -1196,7 +1198,7 @@ func TestNormalize_Push(t *testing.T) {
 		resDel, err := Normalize(EventPush, "d-del", delPayload, Options{ReceivedAt: baseNow})
 		require.NoError(t, err)
 		assert.Equal(t, baseNow, resDel.OccurredAt)
-		assert.NotContains(t, resDel.Attributes, "stale")
+		assert.Equal(t, "true", resDel.Attributes["stale"], "missing occurred_at must fail closed as stale (carry #10)")
 		assert.NotContains(t, resDel.Attributes, "head_message")
 		assert.Equal(t, "true", resDel.Attributes["deleted"])
 		assert.Equal(t, "0", resDel.Attributes["commit_count"])
@@ -1360,7 +1362,10 @@ func TestNormalize_Push(t *testing.T) {
 		assert.LessOrEqual(t, len(res.Subject), MaxSubjectBytes)
 		assert.True(t, utf8.ValidString(res.Subject))
 		assert.Equal(t, formatPushSubject("octo-org/octo-repo", longRef), res.Subject)
-		assert.Contains(t, res.Subject, "~")
+		wantSum := sha256.Sum256([]byte(longRef))
+		wantSuffix := "~" + hex.EncodeToString(wantSum[:pushSubjectHashBytes])
+		assert.Equal(t, 1+2*pushSubjectHashBytes, len(wantSuffix))
+		assert.True(t, strings.HasSuffix(res.Subject, wantSuffix))
 		assert.Equal(t, longRef, res.Attributes["ref"])
 		assert.Equal(t, strings.Repeat("a", 64), res.Attributes["after"])
 
@@ -1444,25 +1449,86 @@ func TestNormalize_Push(t *testing.T) {
 		assert.Equal(t, []string{sha40, sha64}, res.Lists["commits"])
 	})
 
-	t.Run("non_printable_unicode_ref_refused_as_invalid_ref", func(t *testing.T) {
-		for _, badRef := range []string{
-			"refs/heads/main\u200b",
-			"refs/heads/feat/👨\u200d👩",
-		} {
+	t.Run("non_printable_unicode_ref_escaped_and_never_collapsed", func(t *testing.T) {
+		makePush := func(ref string) []byte {
 			raw, err := json.Marshal(map[string]any{
-				"ref":          badRef,
+				"ref":          ref,
 				"before":       strings.Repeat("0", 40),
 				"after":        strings.Repeat("a", 40),
 				"commits":      []any{},
 				"head_commit":  nil,
-				"repository":   map[string]any{"id": 1, "name": "octo-repo", "full_name": "octo-org/octo-repo", "default_branch": "main"},
+				"repository":   map[string]any{"id": 1, "name": "octo-repo", "full_name": "octo-org/octo-repo", "default_branch": "main", "pushed_at": baseNow.Add(-time.Minute).Unix()},
 				"sender":       map[string]any{"login": "alice", "id": 3, "type": "User"},
 				"installation": map[string]any{"id": 10},
 			})
 			require.NoError(t, err)
+			return raw
+		}
 
-			res, err := Normalize(EventPush, "d-nonprint-ref", raw, Options{ReceivedAt: baseNow})
-			require.Error(t, err)
+		// Zero-width space look-alike for refs/heads/main must be accepted with
+		// escaped attrs.ref + ref_escaped=true, never collapsed to refs/heads/main.
+		zwspRef := "refs/heads/main\u200b"
+		resZWSP, err := Normalize(EventPush, "d-zwsp", makePush(zwspRef), Options{ReceivedAt: baseNow})
+		require.NoError(t, err)
+		assert.True(t, resZWSP.Handled)
+		assert.Equal(t, `refs/heads/main\u{200b}`, resZWSP.Attributes["ref"])
+		assert.NotEqual(t, "refs/heads/main", resZWSP.Attributes["ref"])
+		assert.Equal(t, "true", resZWSP.Attributes["ref_escaped"])
+		assert.Equal(t, "false", resZWSP.Attributes["is_default_branch"])
+		assert.True(t, allPrintable(resZWSP.Subject))
+		assert.LessOrEqual(t, len(resZWSP.Subject), MaxSubjectBytes)
+		assert.Contains(t, resZWSP.Subject, "~")
+		assert.NotEqual(t, "github:octo-org/octo-repo@refs/heads/main", resZWSP.Subject)
+
+		// ZWJ emoji ref is accepted with escaped attrs.ref + ref_escaped=true.
+		zwjRef := "refs/heads/feat/👨\u200d👩"
+		resZWJ, err := Normalize(EventPush, "d-zwj", makePush(zwjRef), Options{ReceivedAt: baseNow})
+		require.NoError(t, err)
+		assert.True(t, resZWJ.Handled)
+		assert.Equal(t, `refs/heads/feat/👨\u{200d}👩`, resZWJ.Attributes["ref"])
+		assert.Equal(t, "true", resZWJ.Attributes["ref_escaped"])
+		assert.True(t, allPrintable(resZWJ.Subject))
+		assert.LessOrEqual(t, len(resZWJ.Subject), MaxSubjectBytes)
+
+		// Bidi override and C1 control are escaped and printable.
+		for _, r := range []struct {
+			ref  string
+			want string
+		}{
+			{"refs/heads/a\u202eb", `refs/heads/a\u{202e}b`},
+			{"refs/heads/a\u0090b", `refs/heads/a\u{0090}b`},
+		} {
+			res, err := Normalize(EventPush, "d-ctrl", makePush(r.ref), Options{ReceivedAt: baseNow})
+			require.NoError(t, err)
+			assert.Equal(t, r.want, res.Attributes["ref"])
+			assert.Equal(t, "true", res.Attributes["ref_escaped"])
+			assert.True(t, allPrintable(res.Attributes["ref"]))
+			assert.True(t, allPrintable(res.Subject))
+		}
+
+		// Injectivity: a literal backslash sequence cannot collide with an escaped rune.
+		literalBackslashRef := `refs/heads/main\u{200b}`
+		resLit, err := Normalize(EventPush, "d-lit", makePush(literalBackslashRef), Options{ReceivedAt: baseNow})
+		require.NoError(t, err)
+		assert.Equal(t, `refs/heads/main\\u{200b}`, resLit.Attributes["ref"])
+		assert.NotEqual(t, resZWSP.Attributes["ref"], resLit.Attributes["ref"])
+		assert.Equal(t, "true", resLit.Attributes["ref_escaped"])
+
+		// Normal printable ref has no ref_escaped attribute.
+		resNormal, err := Normalize(EventPush, "d-norm", makePush("refs/heads/main"), Options{ReceivedAt: baseNow})
+		require.NoError(t, err)
+		assert.Equal(t, "refs/heads/main", resNormal.Attributes["ref"])
+		assert.NotContains(t, resNormal.Attributes, "ref_escaped")
+
+		// ASCII whitespace and ASCII control characters are still rejected.
+		for _, badRef := range []string{
+			"refs/heads/bad ref",
+			"refs/heads/bad\x00ref",
+			"refs/heads/bad\nref",
+			"refs/heads/bad\x7fref",
+		} {
+			res, err := Normalize(EventPush, "d-bad-ref", makePush(badRef), Options{ReceivedAt: baseNow})
+			require.Error(t, err, "ref %q must be rejected", badRef)
 			assert.Contains(t, err.Error(), "invalid ref")
 			assert.False(t, res.Handled)
 		}
@@ -1488,5 +1554,506 @@ func TestNormalize_Push(t *testing.T) {
 		assert.LessOrEqual(t, len(res.Attributes["pusher"]), MaxPushActorNameBytes)
 		assert.True(t, utf8.ValidString(res.Attributes["pusher"]))
 		assert.Equal(t, strings.Repeat("p", MaxPushActorNameBytes-1), res.Attributes["pusher"])
+	})
+}
+
+func TestFormatPushSubject(t *testing.T) {
+	t.Run("exact_256_byte_subject_is_not_hashed", func(t *testing.T) {
+		repo := "octo-org/octo-repo"
+		prefixLen := len("github:" + repo + "@")
+		ref := "refs/heads/" + strings.Repeat("a", MaxSubjectBytes-prefixLen-len("refs/heads/"))
+		full := "github:" + repo + "@" + ref
+		require.Equal(t, MaxSubjectBytes, len(full))
+
+		got := formatPushSubject(repo, ref)
+		assert.Equal(t, full, got)
+		assert.NotContains(t, got, "~")
+	})
+
+	t.Run("257_byte_subject_hashes_with_128_bit_sha256_suffix", func(t *testing.T) {
+		repo := "octo-org/octo-repo"
+		prefixLen := len("github:" + repo + "@")
+		ref := "refs/heads/" + strings.Repeat("a", MaxSubjectBytes-prefixLen-len("refs/heads/")+1)
+		require.Equal(t, MaxSubjectBytes+1, len("github:"+repo+"@"+ref))
+
+		got := formatPushSubject(repo, ref)
+		sum := sha256.Sum256([]byte(ref))
+		wantSuffix := "~" + hex.EncodeToString(sum[:16])
+
+		assert.Equal(t, MaxSubjectBytes, len(got))
+		assert.True(t, utf8.ValidString(got))
+		assert.True(t, allPrintable(got))
+		assert.True(t, strings.HasPrefix(got, "github:"+repo+"@refs/heads/"))
+		assert.True(t, strings.HasSuffix(got, wantSuffix))
+		// Verify the hash suffix is strictly 32 lowercase hex characters (128 bits).
+		idx := strings.LastIndexByte(got, '~')
+		require.Greater(t, idx, 0)
+		hashPart := got[idx+1:]
+		assert.Len(t, hashPart, 32)
+		assert.Equal(t, strings.ToLower(hashPart), hashPart)
+	})
+
+	t.Run("distinct_long_refs_sharing_prefix_produce_distinct_subjects", func(t *testing.T) {
+		repo := "octo-org/octo-repo"
+		shared := "refs/heads/" + strings.Repeat("x", 300)
+		refA := shared + "-alpha"
+		refB := shared + "-beta"
+
+		subjA := formatPushSubject(repo, refA)
+		subjB := formatPushSubject(repo, refB)
+		assert.LessOrEqual(t, len(subjA), MaxSubjectBytes)
+		assert.LessOrEqual(t, len(subjB), MaxSubjectBytes)
+		assert.NotEqual(t, subjA, subjB)
+		assert.Equal(t, subjA, formatPushSubject(repo, refA))
+		assert.Equal(t, subjB, formatPushSubject(repo, refB))
+	})
+
+	t.Run("max_repo_full_name_with_long_ref_fits_within_256_bytes", func(t *testing.T) {
+		// Maximum valid repository.full_name is maxRepoFullNameBytes (200):
+		// "github:" (7) + 200 + "@" (1) = 208 bytes, leaving 48 bytes for ref prefix + "~" + 32 hex.
+		maxRepo := strings.Repeat("o", 99) + "/" + strings.Repeat("r", 100)
+		require.Equal(t, maxRepoFullNameBytes, len(maxRepo))
+		longRef := "refs/heads/" + strings.Repeat("branch-", 20)
+
+		got := formatPushSubject(maxRepo, longRef)
+		sum := sha256.Sum256([]byte(longRef))
+		wantSuffix := "~" + hex.EncodeToString(sum[:16])
+
+		assert.Equal(t, MaxSubjectBytes, len(got))
+		assert.True(t, strings.HasPrefix(got, "github:"+maxRepo+"@refs/heads/bran"))
+		assert.True(t, strings.HasSuffix(got, wantSuffix))
+		assert.True(t, allPrintable(got))
+
+		// Also verify end-to-end through Normalize so the MaxSubjectBytes gate passes.
+		raw, err := json.Marshal(map[string]any{
+			"ref":          longRef,
+			"before":       strings.Repeat("0", 40),
+			"after":        strings.Repeat("a", 40),
+			"commits":      []any{},
+			"head_commit":  nil,
+			"repository":   map[string]any{"id": 1, "name": strings.Repeat("r", 100), "full_name": maxRepo, "default_branch": "main"},
+			"sender":       map[string]any{"login": "alice", "id": 3, "type": "User"},
+			"installation": map[string]any{"id": 10},
+		})
+		require.NoError(t, err)
+
+		res, err := Normalize(EventPush, "d-max-repo-push", raw, Options{ReceivedAt: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)})
+		require.NoError(t, err)
+		assert.True(t, res.Handled)
+		assert.Equal(t, got, res.Subject)
+	})
+
+	t.Run("multibyte_utf8_ref_truncates_on_rune_boundary", func(t *testing.T) {
+		repo := "octo-org/octo-repo"
+		// Each 'é' is 2 bytes; choose a length that exceeds MaxSubjectBytes and forces a boundary cut.
+		utf8Ref := "refs/heads/a" + strings.Repeat("é", 130)
+		got := formatPushSubject(repo, utf8Ref)
+		sum := sha256.Sum256([]byte(utf8Ref))
+		wantSuffix := "~" + hex.EncodeToString(sum[:16])
+
+		assert.LessOrEqual(t, len(got), MaxSubjectBytes)
+		assert.True(t, utf8.ValidString(got))
+		assert.True(t, allPrintable(got))
+		assert.True(t, strings.HasSuffix(got, wantSuffix))
+		assert.Equal(t, got, formatPushSubject(repo, utf8Ref))
+	})
+}
+
+func TestNormalize_PerformedViaAppIDAttribute(t *testing.T) {
+	baseNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	ts := baseNow.Add(-5 * time.Minute).Format(time.RFC3339)
+
+	// Object-creating action records performed_via_app_id as a normalised attribute.
+	commentCreated, err := json.Marshal(map[string]any{
+		"action":       "created",
+		"installation": map[string]any{"id": 10},
+		"repository":   map[string]any{"id": 1, "name": "r", "full_name": "o/r"},
+		"sender":       map[string]any{"login": "alice", "id": 2, "type": "User"},
+		"issue":        map[string]any{"number": 7, "title": "t", "state": "open", "html_url": "https://github.com/o/r/issues/7"},
+		"comment": map[string]any{
+			"id":                       55,
+			"body":                     "hi",
+			"created_at":               ts,
+			"performed_via_github_app": map[string]any{"id": 778899},
+		},
+	})
+	require.NoError(t, err)
+	res, err := Normalize(EventIssueComment, "d-pva-1", commentCreated, Options{ReceivedAt: baseNow})
+	require.NoError(t, err)
+	assert.Equal(t, int64(778899), res.PerformedViaAppID)
+	assert.Equal(t, "778899", res.Attributes["performed_via_app_id"])
+
+	// Non-creating action (edited) must NOT record performed_via_app_id.
+	commentEdited, err := json.Marshal(map[string]any{
+		"action":       "edited",
+		"installation": map[string]any{"id": 10},
+		"repository":   map[string]any{"id": 1, "name": "r", "full_name": "o/r"},
+		"sender":       map[string]any{"login": "alice", "id": 2, "type": "User"},
+		"issue":        map[string]any{"number": 7, "title": "t", "state": "open", "html_url": "https://github.com/o/r/issues/7"},
+		"comment": map[string]any{
+			"id":                       55,
+			"body":                     "edited",
+			"created_at":               ts,
+			"updated_at":               ts,
+			"performed_via_github_app": map[string]any{"id": 778899},
+		},
+	})
+	require.NoError(t, err)
+	resEdited, err := Normalize(EventIssueComment, "d-pva-2", commentEdited, Options{ReceivedAt: baseNow})
+	require.NoError(t, err)
+	assert.Zero(t, resEdited.PerformedViaAppID)
+	assert.NotContains(t, resEdited.Attributes, "performed_via_app_id")
+}
+
+func TestNormalize_MissingOccurredAtFailsClosedAsStale(t *testing.T) {
+	baseNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	issueNoTS, err := json.Marshal(map[string]any{
+		"action":       "opened",
+		"installation": map[string]any{"id": 10},
+		"repository":   map[string]any{"id": 1, "name": "r", "full_name": "o/r"},
+		"sender":       map[string]any{"login": "alice", "id": 2, "type": "User"},
+		"issue":        map[string]any{"number": 9, "title": "no ts", "state": "open"},
+	})
+	require.NoError(t, err)
+
+	res, err := Normalize(EventIssues, "d-nots-1", issueNoTS, Options{ReceivedAt: baseNow})
+	require.NoError(t, err)
+	assert.Equal(t, "true", res.Attributes["stale"], "missing occurred_at must mark event stale")
+	assert.Equal(t, baseNow, res.OccurredAt)
+
+	// Even when ReceivedAt is zero, missing occurred_at still marks stale.
+	resNoRecv, err := Normalize(EventIssues, "d-nots-2", issueNoTS, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, "true", resNoRecv.Attributes["stale"])
+
+	// Control: with a fresh created_at timestamp, stale is not set.
+	issueWithTS, err := json.Marshal(map[string]any{
+		"action":       "opened",
+		"installation": map[string]any{"id": 10},
+		"repository":   map[string]any{"id": 1, "name": "r", "full_name": "o/r"},
+		"sender":       map[string]any{"login": "alice", "id": 2, "type": "User"},
+		"issue":        map[string]any{"number": 9, "title": "has ts", "state": "open", "created_at": baseNow.Add(-time.Minute).Format(time.RFC3339)},
+	})
+	require.NoError(t, err)
+	resFresh, err := Normalize(EventIssues, "d-ts-ok", issueWithTS, Options{ReceivedAt: baseNow})
+	require.NoError(t, err)
+	assert.NotContains(t, resFresh.Attributes, "stale")
+}
+
+func TestNormalize_EnvelopeAttributeBoundsAllFamilies(t *testing.T) {
+	baseNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	ts := baseNow.Add(-time.Minute).Format(time.RFC3339)
+
+	hugeOwner := strings.Repeat("o", 9*1024)
+	hugeRepo := strings.Repeat("r", 9*1024)
+	hugeSenderType := strings.Repeat("T", 9*1024)
+
+	baseEnvelope := func(extra map[string]any) []byte {
+		m := map[string]any{
+			"installation": map[string]any{"id": 10},
+			"repository": map[string]any{
+				"id":             1,
+				"name":           hugeRepo,
+				"full_name":      "octo/widgets",
+				"default_branch": "main",
+				"pushed_at":      baseNow.Add(-time.Minute).Unix(),
+				"owner":          map[string]any{"login": hugeOwner, "id": 1},
+			},
+			"sender": map[string]any{"login": "alice", "id": 2, "type": hugeSenderType},
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		raw, err := json.Marshal(m)
+		require.NoError(t, err)
+		return raw
+	}
+
+	prObj := map[string]any{
+		"number": 1, "title": "t", "state": "open", "created_at": ts,
+		"base": map[string]any{"ref": "main", "sha": strings.Repeat("1", 40)},
+		"head": map[string]any{"ref": "feat", "sha": strings.Repeat("2", 40)},
+	}
+
+	cases := []struct {
+		event string
+		extra map[string]any
+	}{
+		{EventPullRequest, map[string]any{"action": "opened", "pull_request": prObj}},
+		{EventIssues, map[string]any{"action": "opened", "issue": map[string]any{"number": 1, "title": "t", "state": "open", "created_at": ts}}},
+		{EventIssueComment, map[string]any{
+			"action":  "created",
+			"issue":   map[string]any{"number": 1, "title": "t", "state": "open"},
+			"comment": map[string]any{"id": 1, "body": "hi", "created_at": ts},
+		}},
+		{EventPullRequestReview, map[string]any{
+			"action":       "submitted",
+			"pull_request": prObj,
+			"review":       map[string]any{"id": 1, "state": "approved", "submitted_at": ts},
+		}},
+		{EventPullRequestReviewComment, map[string]any{
+			"action":       "created",
+			"pull_request": prObj,
+			"comment":      map[string]any{"id": 1, "body": "note", "path": "a.go", "created_at": ts},
+		}},
+		{EventPush, map[string]any{
+			"ref":     "refs/heads/main",
+			"before":  strings.Repeat("0", 40),
+			"after":   strings.Repeat("a", 40),
+			"commits": []any{},
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.event, func(t *testing.T) {
+			res, err := Normalize(tc.event, "d-env-"+tc.event, baseEnvelope(tc.extra), Options{ReceivedAt: baseNow})
+			require.NoError(t, err, "oversize envelope attrs must be bounded, not fail ceiling")
+			assert.True(t, res.Handled)
+			assert.LessOrEqual(t, len(res.Attributes["repo_owner"]), maxLoginBytes)
+			assert.LessOrEqual(t, len(res.Attributes["repo_name"]), maxRepoFullNameBytes)
+			assert.LessOrEqual(t, len(res.Attributes["sender_type"]), maxSenderTypeBytes)
+			assert.LessOrEqual(t, len(res.SenderType), maxSenderTypeBytes)
+			assert.True(t, utf8.ValidString(res.Attributes["repo_owner"]))
+			assert.True(t, utf8.ValidString(res.Attributes["repo_name"]))
+			assert.True(t, utf8.ValidString(res.Attributes["sender_type"]))
+		})
+	}
+}
+
+func TestNormalize_PullRequestRefEscaping(t *testing.T) {
+	baseNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	ts := baseNow.Add(-time.Minute).Format(time.RFC3339)
+
+	makePRPayload := func(event, baseRef, headRef string, extraAttrs map[string]any) []byte {
+		prObj := map[string]any{
+			"number":     42,
+			"title":      "PR ref escaping test",
+			"state":      "open",
+			"draft":      false,
+			"merged":     false,
+			"created_at": ts,
+			"updated_at": ts,
+			"user":       map[string]any{"login": "alice", "id": 3, "type": "User"},
+			"base":       map[string]any{"ref": baseRef, "sha": strings.Repeat("0", 40)},
+			"head": map[string]any{
+				"ref":  headRef,
+				"sha":  strings.Repeat("a", 40),
+				"repo": map[string]any{"full_name": "octo-org/octo-repo"},
+			},
+		}
+		for k, v := range extraAttrs {
+			prObj[k] = v
+		}
+		root := map[string]any{
+			"action":       "opened",
+			"number":       42,
+			"pull_request": prObj,
+			"repository":   map[string]any{"id": 1, "name": "octo-repo", "full_name": "octo-org/octo-repo", "default_branch": "main"},
+			"sender":       map[string]any{"login": "alice", "id": 3, "type": "User"},
+			"installation": map[string]any{"id": 10},
+		}
+		switch event {
+		case EventPullRequestReview:
+			root["action"] = "submitted"
+			root["review"] = map[string]any{"id": 7, "state": "approved", "submitted_at": ts}
+		case EventPullRequestReviewComment:
+			root["action"] = "created"
+			root["comment"] = map[string]any{"id": 8, "body": "note", "path": "a.go", "created_at": ts}
+		}
+		raw, err := json.Marshal(root)
+		require.NoError(t, err)
+		return raw
+	}
+
+	t.Run("printable_refs_with_slashes_and_special_chars_unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			baseRef string
+			headRef string
+		}{
+			{"plain", "main", "feat/widget"},
+			{"nested_slashes_and_symbols", "release/v1.2+rc-1_final", "users/alice/fix@123~1:test"},
+			{"printable_unicode", "main/日本語", "feat/café-🚀"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := Normalize(EventPullRequest, "d-norm-"+tc.name, makePRPayload(EventPullRequest, tc.baseRef, tc.headRef, nil), Options{ReceivedAt: baseNow})
+				require.NoError(t, err)
+				assert.True(t, res.Handled)
+				assert.Equal(t, tc.baseRef, res.Attributes["base_ref"])
+				assert.Equal(t, tc.headRef, res.Attributes["head_ref"])
+				assert.NotContains(t, res.Attributes, "base_ref_escaped")
+				assert.NotContains(t, res.Attributes, "head_ref_escaped")
+			})
+		}
+	})
+
+	t.Run("non_printable_unicode_and_backslashes_escaped_per_field", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			baseRef     string
+			headRef     string
+			wantBase    string
+			wantBaseEsc bool
+			wantHead    string
+			wantHeadEsc bool
+		}{
+			{
+				name:        "head_zwsp_only",
+				baseRef:     "main",
+				headRef:     "feat/main\u200b",
+				wantBase:    "main",
+				wantBaseEsc: false,
+				wantHead:    `feat/main\u{200b}`,
+				wantHeadEsc: true,
+			},
+			{
+				name:        "base_bidi_only",
+				baseRef:     "release/\u202emain",
+				headRef:     "feat/clean",
+				wantBase:    `release/\u{202e}main`,
+				wantBaseEsc: true,
+				wantHead:    "feat/clean",
+				wantHeadEsc: false,
+			},
+			{
+				name:        "both_zwj_and_c1_control",
+				baseRef:     "base/a\u0090b",
+				headRef:     "feat/👨\u200d👩",
+				wantBase:    `base/a\u{0090}b`,
+				wantBaseEsc: true,
+				wantHead:    `feat/👨\u{200d}👩`,
+				wantHeadEsc: true,
+			},
+			{
+				name:        "escape_character_backslash_doubled",
+				baseRef:     `base\branch`,
+				headRef:     `feat/a\b\\c`,
+				wantBase:    `base\\branch`,
+				wantBaseEsc: true,
+				wantHead:    `feat/a\\b\\\\c`,
+				wantHeadEsc: true,
+			},
+			{
+				name:        "ascii_control_escaped_without_rejection",
+				baseRef:     "main\x00",
+				headRef:     "feat/line\nbreak",
+				wantBase:    `main\u{0000}`,
+				wantBaseEsc: true,
+				wantHead:    `feat/line\u{000a}break`,
+				wantHeadEsc: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, ev := range []string{EventPullRequest, EventPullRequestReview, EventPullRequestReviewComment} {
+					res, err := Normalize(ev, "d-"+tc.name+"-"+ev, makePRPayload(ev, tc.baseRef, tc.headRef, nil), Options{ReceivedAt: baseNow})
+					require.NoError(t, err, "event=%s", ev)
+					assert.True(t, res.Handled)
+					assert.Equal(t, tc.wantBase, res.Attributes["base_ref"])
+					assert.Equal(t, tc.wantHead, res.Attributes["head_ref"])
+					assert.True(t, allPrintable(res.Attributes["base_ref"]))
+					assert.True(t, allPrintable(res.Attributes["head_ref"]))
+					if tc.wantBaseEsc {
+						assert.Equal(t, "true", res.Attributes["base_ref_escaped"])
+					} else {
+						assert.NotContains(t, res.Attributes, "base_ref_escaped")
+					}
+					if tc.wantHeadEsc {
+						assert.Equal(t, "true", res.Attributes["head_ref_escaped"])
+					} else {
+						assert.NotContains(t, res.Attributes, "head_ref_escaped")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("injectivity_distinct_refs_never_collide", func(t *testing.T) {
+		refs := []string{
+			"main",
+			"main\u200b",
+			`main\u{200b}`,
+			`main\\u{200b}`,
+			"feat/a\u202eb",
+			`feat/a\u{202e}b`,
+			`feat/a\b`,
+			`feat/a\\b`,
+		}
+		seenHead := make(map[string]string, len(refs))
+		seenBase := make(map[string]string, len(refs))
+		for i, r := range refs {
+			res, err := Normalize(EventPullRequest, fmt.Sprintf("d-inj-%d", i), makePRPayload(EventPullRequest, r, r, nil), Options{ReceivedAt: baseNow})
+			require.NoError(t, err)
+			gotHead := res.Attributes["head_ref"]
+			gotBase := res.Attributes["base_ref"]
+			assert.Equal(t, gotHead, gotBase)
+			if prev, dup := seenHead[gotHead]; dup {
+				t.Fatalf("head_ref collision: %q and %q both mapped to %q", prev, r, gotHead)
+			}
+			seenHead[gotHead] = r
+			if prev, dup := seenBase[gotBase]; dup {
+				t.Fatalf("base_ref collision: %q and %q both mapped to %q", prev, r, gotBase)
+			}
+			seenBase[gotBase] = r
+		}
+	})
+
+	t.Run("escaped_flags_are_protected_under_attributes_ceiling", func(t *testing.T) {
+		// Pin that head_ref_escaped and base_ref_escaped are in the protected set:
+		// with no unprotected keys present and protected keys exceeding the ceiling
+		// by less than the encoded size of either flag, enforceAttributesCeiling
+		// must fail closed with ErrAttributesCeilingExceeded instead of deleting
+		// either flag to fit under the limit.
+		for _, flag := range []string{"head_ref_escaped", "base_ref_escaped"} {
+			t.Run(flag, func(t *testing.T) {
+				attrs := map[string]string{
+					"provider": "github",
+					"head_ref": strings.Repeat("a", DefaultMaxAttributesBytes-60),
+					flag:       "true",
+				}
+				// Ensure encoded JSON exceeds DefaultMaxAttributesBytes by only a few
+				// bytes so deleting the ~25-byte flag entry would otherwise bring it
+				// under the ceiling.
+				for {
+					enc, err := encodeCompactJSON(attrs)
+					require.NoError(t, err)
+					if len(enc) > DefaultMaxAttributesBytes {
+						require.Less(t, len(enc)-DefaultMaxAttributesBytes, len(flag)+len(`"":"true",`))
+						break
+					}
+					attrs["head_ref"] += "a"
+				}
+				err := enforceAttributesCeiling(attrs, DefaultMaxAttributesBytes)
+				require.ErrorIs(t, err, ErrAttributesCeilingExceeded)
+				assert.Equal(t, "true", attrs[flag])
+			})
+		}
+	})
+
+	t.Run("escaped_ref_growth_exceeding_ceiling_fails_while_printable_4_5kib_accepted", func(t *testing.T) {
+		// 900 ZWSP runes (2.7 KiB raw) expand to 7.2 KiB escaped (plus JSON
+		// backslash escaping -> >8 KiB) and fail with ErrAttributesCeilingExceeded.
+		zwspOverflow := "feat/" + strings.Repeat("\u200b", 900)
+		_, err := Normalize(EventPullRequest, "d-zwsp-overflow", makePRPayload(EventPullRequest, "main", zwspOverflow, nil), Options{ReceivedAt: baseNow})
+		require.ErrorIs(t, err, ErrAttributesCeilingExceeded)
+
+		// Same check for base_ref.
+		_, err = Normalize(EventPullRequest, "d-base-zwsp-overflow", makePRPayload(EventPullRequest, zwspOverflow, "feat/ok", nil), Options{ReceivedAt: baseNow})
+		require.ErrorIs(t, err, ErrAttributesCeilingExceeded)
+
+		// A shorter escaped ref that fits under the ceiling is accepted.
+		zwspOK := "feat/" + strings.Repeat("\u200b", 200)
+		resShort, err := Normalize(EventPullRequest, "d-zwsp-ok", makePRPayload(EventPullRequest, "main", zwspOK, nil), Options{ReceivedAt: baseNow})
+		require.NoError(t, err)
+		assert.Equal(t, "true", resShort.Attributes["head_ref_escaped"])
+
+		// A 4.5 KiB printable ref is still accepted without truncation.
+		printable4500 := "feat/" + strings.Repeat("a", 4500)
+		resPrint, err := Normalize(EventPullRequest, "d-print-4500", makePRPayload(EventPullRequest, "main", printable4500, nil), Options{ReceivedAt: baseNow})
+		require.NoError(t, err)
+		assert.Equal(t, printable4500, resPrint.Attributes["head_ref"])
+		assert.NotContains(t, resPrint.Attributes, "head_ref_escaped")
 	})
 }

@@ -30,7 +30,9 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/auditevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authz/accessconstraint"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -95,12 +97,14 @@ func toWPCapabilities(bc *BoundaryCapabilities) *wpCapabilities {
 // ---------------------------------------------------------------------------
 
 // readJSONStrict decodes JSON from the request body into v, rejecting unknown
-// fields. Used for mutation endpoints (create, update, preview) to enforce the
-// "unknown mutation fields are rejected" contract.
-func readJSONStrict(r *http.Request, v interface{}) error {
+// fields and capping body reads at apierr.DefaultMaxJSONBodyBytes. Used for
+// mutation endpoints (create, update, preview) to enforce the "unknown
+// mutation fields are rejected" contract.
+func readJSONStrict(w http.ResponseWriter, r *http.Request, v interface{}) error {
 	if r.Body == nil {
 		return fmt.Errorf("empty request body")
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, apierr.DefaultMaxJSONBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
@@ -948,7 +952,11 @@ func (s *Server) createPreview(w http.ResponseWriter, r *http.Request, user User
 	}
 
 	var req previewCreateRequest
-	if err := readJSONStrict(r, &req); err != nil {
+	if err := readJSONStrict(w, r, &req); err != nil {
+		if apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		BadRequest(w, "invalid request body: "+err.Error())
 		return
 	}
@@ -1049,7 +1057,11 @@ func (s *Server) createAccessConstraint(w http.ResponseWriter, r *http.Request, 
 	}
 
 	var req accessConstraintCreateRequest
-	if err := readJSONStrict(r, &req); err != nil {
+	if err := readJSONStrict(w, r, &req); err != nil {
+		if apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		BadRequest(w, "invalid request body: "+err.Error())
 		return
 	}
@@ -1152,6 +1164,7 @@ func (s *Server) createAccessConstraint(w http.ResponseWriter, r *http.Request, 
 			Method:  r.Method,
 			Route:   "/api/v1/admin/access-constraints",
 			Surface: "api",
+			Client:  logging.RequestClientFromContext(r.Context()),
 		}
 	}
 	result, err := s.governanceService.CommitBoundaryChange(r.Context(), commitRequest)
@@ -1199,7 +1212,11 @@ func (s *Server) updateAccessConstraint(w http.ResponseWriter, r *http.Request, 
 	}
 
 	var req accessConstraintUpdateRequest
-	if err := readJSONStrict(r, &req); err != nil {
+	if err := readJSONStrict(w, r, &req); err != nil {
+		if apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		BadRequest(w, "invalid request body: "+err.Error())
 		return
 	}
@@ -1355,10 +1372,10 @@ func (s *Server) deleteAccessConstraint(w http.ResponseWriter, r *http.Request, 
 	// HMAC credentials and must not appear in URLs.
 	var previewToken string
 
-	// Try reading from body first (if content-type is JSON).
-	if r.Header.Get("Content-Type") == "application/json" || r.ContentLength > 0 {
+	// Try reading from body first (when a body is present, including chunked).
+	if r.Body != nil && (r.Header.Get("Content-Type") == "application/json" || r.ContentLength != 0) {
 		var req accessConstraintDeleteRequest
-		if err := readJSONStrict(r, &req); err == nil {
+		if err := readJSONStrict(w, r, &req); err == nil {
 			previewToken = req.PreviewToken
 		}
 	}
@@ -1412,6 +1429,7 @@ func (s *Server) deleteAccessConstraint(w http.ResponseWriter, r *http.Request, 
 			Method:  r.Method,
 			Route:   "/api/v1/admin/access-constraints/{id}",
 			Surface: "api",
+			Client:  logging.RequestClientFromContext(r.Context()),
 		}
 	}
 	result, err := s.governanceService.CommitBoundaryChange(r.Context(), commitRequest)
@@ -1850,7 +1868,7 @@ func computeWPHealth(hc *AccessConstraint) wpResolutionHealth {
 
 // handleGovernanceError maps governance errors to HTTP responses.
 func (s *Server) handleGovernanceError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errTokenRelaxationSessionOnly) {
+	if errors.Is(err, accessconstraint.ErrTokenRelaxationSessionOnly) {
 		writeSessionOnlyDenial(w, ErrCodeForbidden, err.Error(), authzop.ReasonGovernancePending)
 		return
 	}
@@ -2115,14 +2133,15 @@ func (s *Server) initBoundaryServices() {
 	}
 	logger := slog.Default()
 
-	s.previewService = NewPreviewService(s.store, s.authzService, logger)
-	s.capabilitiesService = NewCapabilitiesService(s.store, s.authzService, logger)
+	perms := newAccessConstraintPermissionSource(s.authzService)
+	s.previewService = NewPreviewService(s.store, perms, logger)
+	s.capabilitiesService = NewCapabilitiesService(s.store, perms, logger)
 
 	eventBus := NewInvalidationEventBus(logger)
 
-	gs := NewGovernanceService(s.store, s.previewService, s.authzService, logger)
-	gs.deleteAuditSink = s.sharedAuditLogSink()
-	gs.eventBus = eventBus
+	gs := NewGovernanceService(s.store, s.previewService, perms, logger)
+	gs.SetDeleteAuditSink(s.sharedAuditLogSink())
+	gs.SetEventBus(eventBus)
 	s.governanceService = gs
 
 	// A committed boundary or binding change can narrow what a principal

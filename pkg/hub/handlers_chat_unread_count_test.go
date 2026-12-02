@@ -375,8 +375,7 @@ func softDeleteChatPeerAgent(t *testing.T, s store.Store, agentID string) {
 	ctx := context.Background()
 	a, err := s.GetAgent(ctx, agentID)
 	require.NoError(t, err)
-	a.DeletedAt = time.Now().UTC()
-	require.NoError(t, s.UpdateAgent(ctx, a))
+	markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now().UTC())
 }
 
 // A DM with an agent that has since been deleted (hard or soft) is kept and
@@ -560,6 +559,11 @@ type topicProjectsRecorder struct {
 func (r *topicProjectsRecorder) ListTopicsByProjects(ctx context.Context, ids []string) ([]WebChatTopic, error) {
 	r.projectIDs = append(r.projectIDs, ids...)
 	return r.WebChatStore.ListTopicsByProjects(ctx, ids)
+}
+
+func (r *topicProjectsRecorder) ListTopicsByProjectsWithFilter(ctx context.Context, ids []string, archived store.ArchivedFilter) ([]WebChatTopic, error) {
+	r.projectIDs = append(r.projectIDs, ids...)
+	return r.WebChatStore.ListTopicsByProjectsWithFilter(ctx, ids, archived)
 }
 
 // The count reads topics only for the spaces the caller is a member of; a

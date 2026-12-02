@@ -126,6 +126,11 @@ func GithubAppStatus(v string) predicate.Project {
 	return predicate.Project(sql.FieldEQ(FieldGithubAppStatus, v))
 }
 
+// GithubExtraRepos applies equality check predicate on the "github_extra_repos" field. It's identical to GithubExtraReposEQ.
+func GithubExtraRepos(v string) predicate.Project {
+	return predicate.Project(sql.FieldEQ(FieldGithubExtraRepos, v))
+}
+
 // GitIdentity applies equality check predicate on the "git_identity" field. It's identical to GitIdentityEQ.
 func GitIdentity(v string) predicate.Project {
 	return predicate.Project(sql.FieldEQ(FieldGitIdentity, v))
@@ -134,6 +139,11 @@ func GitIdentity(v string) predicate.Project {
 // CrossProjectInboundRevision applies equality check predicate on the "cross_project_inbound_revision" field. It's identical to CrossProjectInboundRevisionEQ.
 func CrossProjectInboundRevision(v int64) predicate.Project {
 	return predicate.Project(sql.FieldEQ(FieldCrossProjectInboundRevision, v))
+}
+
+// SettingsRevision applies equality check predicate on the "settings_revision" field. It's identical to SettingsRevisionEQ.
+func SettingsRevision(v int64) predicate.Project {
+	return predicate.Project(sql.FieldEQ(FieldSettingsRevision, v))
 }
 
 // FixtureRootIDEQ applies the EQ predicate on the "fixture_root_id" field.
@@ -1041,6 +1051,81 @@ func GithubAppStatusContainsFold(v string) predicate.Project {
 	return predicate.Project(sql.FieldContainsFold(FieldGithubAppStatus, v))
 }
 
+// GithubExtraReposEQ applies the EQ predicate on the "github_extra_repos" field.
+func GithubExtraReposEQ(v string) predicate.Project {
+	return predicate.Project(sql.FieldEQ(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposNEQ applies the NEQ predicate on the "github_extra_repos" field.
+func GithubExtraReposNEQ(v string) predicate.Project {
+	return predicate.Project(sql.FieldNEQ(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposIn applies the In predicate on the "github_extra_repos" field.
+func GithubExtraReposIn(vs ...string) predicate.Project {
+	return predicate.Project(sql.FieldIn(FieldGithubExtraRepos, vs...))
+}
+
+// GithubExtraReposNotIn applies the NotIn predicate on the "github_extra_repos" field.
+func GithubExtraReposNotIn(vs ...string) predicate.Project {
+	return predicate.Project(sql.FieldNotIn(FieldGithubExtraRepos, vs...))
+}
+
+// GithubExtraReposGT applies the GT predicate on the "github_extra_repos" field.
+func GithubExtraReposGT(v string) predicate.Project {
+	return predicate.Project(sql.FieldGT(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposGTE applies the GTE predicate on the "github_extra_repos" field.
+func GithubExtraReposGTE(v string) predicate.Project {
+	return predicate.Project(sql.FieldGTE(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposLT applies the LT predicate on the "github_extra_repos" field.
+func GithubExtraReposLT(v string) predicate.Project {
+	return predicate.Project(sql.FieldLT(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposLTE applies the LTE predicate on the "github_extra_repos" field.
+func GithubExtraReposLTE(v string) predicate.Project {
+	return predicate.Project(sql.FieldLTE(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposContains applies the Contains predicate on the "github_extra_repos" field.
+func GithubExtraReposContains(v string) predicate.Project {
+	return predicate.Project(sql.FieldContains(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposHasPrefix applies the HasPrefix predicate on the "github_extra_repos" field.
+func GithubExtraReposHasPrefix(v string) predicate.Project {
+	return predicate.Project(sql.FieldHasPrefix(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposHasSuffix applies the HasSuffix predicate on the "github_extra_repos" field.
+func GithubExtraReposHasSuffix(v string) predicate.Project {
+	return predicate.Project(sql.FieldHasSuffix(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposIsNil applies the IsNil predicate on the "github_extra_repos" field.
+func GithubExtraReposIsNil() predicate.Project {
+	return predicate.Project(sql.FieldIsNull(FieldGithubExtraRepos))
+}
+
+// GithubExtraReposNotNil applies the NotNil predicate on the "github_extra_repos" field.
+func GithubExtraReposNotNil() predicate.Project {
+	return predicate.Project(sql.FieldNotNull(FieldGithubExtraRepos))
+}
+
+// GithubExtraReposEqualFold applies the EqualFold predicate on the "github_extra_repos" field.
+func GithubExtraReposEqualFold(v string) predicate.Project {
+	return predicate.Project(sql.FieldEqualFold(FieldGithubExtraRepos, v))
+}
+
+// GithubExtraReposContainsFold applies the ContainsFold predicate on the "github_extra_repos" field.
+func GithubExtraReposContainsFold(v string) predicate.Project {
+	return predicate.Project(sql.FieldContainsFold(FieldGithubExtraRepos, v))
+}
+
 // GitIdentityEQ applies the EQ predicate on the "git_identity" field.
 func GitIdentityEQ(v string) predicate.Project {
 	return predicate.Project(sql.FieldEQ(FieldGitIdentity, v))
@@ -1176,6 +1261,46 @@ func CrossProjectInboundRevisionLTE(v int64) predicate.Project {
 	return predicate.Project(sql.FieldLTE(FieldCrossProjectInboundRevision, v))
 }
 
+// SettingsRevisionEQ applies the EQ predicate on the "settings_revision" field.
+func SettingsRevisionEQ(v int64) predicate.Project {
+	return predicate.Project(sql.FieldEQ(FieldSettingsRevision, v))
+}
+
+// SettingsRevisionNEQ applies the NEQ predicate on the "settings_revision" field.
+func SettingsRevisionNEQ(v int64) predicate.Project {
+	return predicate.Project(sql.FieldNEQ(FieldSettingsRevision, v))
+}
+
+// SettingsRevisionIn applies the In predicate on the "settings_revision" field.
+func SettingsRevisionIn(vs ...int64) predicate.Project {
+	return predicate.Project(sql.FieldIn(FieldSettingsRevision, vs...))
+}
+
+// SettingsRevisionNotIn applies the NotIn predicate on the "settings_revision" field.
+func SettingsRevisionNotIn(vs ...int64) predicate.Project {
+	return predicate.Project(sql.FieldNotIn(FieldSettingsRevision, vs...))
+}
+
+// SettingsRevisionGT applies the GT predicate on the "settings_revision" field.
+func SettingsRevisionGT(v int64) predicate.Project {
+	return predicate.Project(sql.FieldGT(FieldSettingsRevision, v))
+}
+
+// SettingsRevisionGTE applies the GTE predicate on the "settings_revision" field.
+func SettingsRevisionGTE(v int64) predicate.Project {
+	return predicate.Project(sql.FieldGTE(FieldSettingsRevision, v))
+}
+
+// SettingsRevisionLT applies the LT predicate on the "settings_revision" field.
+func SettingsRevisionLT(v int64) predicate.Project {
+	return predicate.Project(sql.FieldLT(FieldSettingsRevision, v))
+}
+
+// SettingsRevisionLTE applies the LTE predicate on the "settings_revision" field.
+func SettingsRevisionLTE(v int64) predicate.Project {
+	return predicate.Project(sql.FieldLTE(FieldSettingsRevision, v))
+}
+
 // SystemOneAllowedInstancesIsNil applies the IsNil predicate on the "system_one_allowed_instances" field.
 func SystemOneAllowedInstancesIsNil() predicate.Project {
 	return predicate.Project(sql.FieldIsNull(FieldSystemOneAllowedInstances))
@@ -1201,6 +1326,29 @@ func HasAgents() predicate.Project {
 func HasAgentsWith(preds ...predicate.Agent) predicate.Project {
 	return predicate.Project(func(s *sql.Selector) {
 		step := newAgentsStep()
+		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
+			for _, p := range preds {
+				p(s)
+			}
+		})
+	})
+}
+
+// HasGitSSHKey applies the HasEdge predicate on the "git_ssh_key" edge.
+func HasGitSSHKey() predicate.Project {
+	return predicate.Project(func(s *sql.Selector) {
+		step := sqlgraph.NewStep(
+			sqlgraph.From(Table, FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, false, GitSSHKeyTable, GitSSHKeyColumn),
+		)
+		sqlgraph.HasNeighbors(s, step)
+	})
+}
+
+// HasGitSSHKeyWith applies the HasEdge predicate on the "git_ssh_key" edge with a given conditions (other predicates).
+func HasGitSSHKeyWith(preds ...predicate.ProjectGitSSHKey) predicate.Project {
+	return predicate.Project(func(s *sql.Selector) {
+		step := newGitSSHKeyStep()
 		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
 			for _, p := range preds {
 				p(s)

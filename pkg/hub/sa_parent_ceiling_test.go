@@ -205,8 +205,7 @@ func TestSAParentCeiling_AgentSourceDeletedDenies(t *testing.T) {
 func markAgentDeleted(t *testing.T, s store.Store, agentID string) {
 	t.Helper()
 	agent := mustGetAgent(t, s, agentID)
-	agent.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 	require.False(t, mustGetAgent(t, s, agentID).DeletedAt.IsZero(), "precondition: the row reads as deleted")
 }
 
@@ -314,7 +313,7 @@ func TestSAParentCeiling_UnrecordedAssignmentDenies(t *testing.T) {
 func TestSAParentCeiling_TwoActiveAssignmentsDenies(t *testing.T) {
 	f := newSPCFixture(t)
 	f.record(t, nil)
-	d := f.authzOver(&spcTwoRowsStore{Store: f.s}).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
+	d := f.authzOver(newSPCTwoRowsStore(f.s)).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
 	assertParentCeilingDenied(t, d, DenyCauseCeilingProvenanceAmbiguous)
 }
 
@@ -704,7 +703,7 @@ func TestSAParentCeiling_HubScopeRuleGuardCatchesCopies(t *testing.T) {
 func spcEvalOver(t *testing.T, f *spcFixture, fault *spcFaultStore) ParentCeilingDecision {
 	t.Helper()
 	fault.Store = f.s
-	return f.authzOver(fault).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
+	return f.authzOver(fault.asStore()).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
 }
 
 func TestSAParentCeiling_AgentLookupErrorDenies(t *testing.T) {

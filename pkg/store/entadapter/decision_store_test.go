@@ -1478,6 +1478,33 @@ func TestListAgentDecisions_Search(t *testing.T) {
 	})
 }
 
+func TestListAgentDecisions_SearchComment(t *testing.T) {
+	f := newDecisionFixture(t)
+	ctx := context.Background()
+
+	withRow := f.create(t, false, yesNo("cmt-hit", "Deploy target?")).Decisions[0].RowID
+	inWith := f.answer(withRow, "1", "user-1", "")
+	inWith.Comment = "Skip the loadtest cluster"
+	_, _, err := f.cs.RecordAnswer(ctx, inWith)
+	require.NoError(t, err)
+
+	withoutRow := f.create(t, false, yesNo("cmt-miss", "Backup target?")).Decisions[0].RowID
+	_, _, err = f.cs.RecordAnswer(ctx, f.answer(withoutRow, "1", "user-1", ""))
+	require.NoError(t, err)
+
+	rows, _, err := f.cs.ListAgentDecisions(ctx, f.agentID, store.DecisionListStateDecided, "LOADTEST", "", 50)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, withRow, rows[0].ID)
+	require.NotNil(t, rows[0].EffectiveAnswer())
+	assert.Equal(t, "Skip the loadtest cluster", rows[0].EffectiveAnswer().Comment)
+
+	// Another agent cannot find f.agentID's decision by its comment.
+	otherRows, _, err := f.cs.ListAgentDecisions(ctx, uuid.New().String(), store.DecisionListStateAll, "LOADTEST", "", 50)
+	require.NoError(t, err)
+	assert.Empty(t, otherRows)
+}
+
 func TestGetAgentDecisionVersions(t *testing.T) {
 	f := newDecisionFixture(t)
 	ctx := context.Background()
@@ -3689,4 +3716,167 @@ func TestDismissDecisions_MinAgeOverride(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Dismissed, 1)
 	assert.Equal(t, store.DecisionStatusDismissed, res.Dismissed[0].Status)
+}
+
+func TestRecordAnswer_CommentStorageAndReplay(t *testing.T) {
+	f := newDecisionFixture(t)
+	ctx := context.Background()
+
+	// 1. Empty / whitespace-only comment stores SQL NULL.
+	rNull := f.create(t, false, yesNo("cmt-null", "Null comment?"))
+	inNull := f.answer(rNull.Decisions[0].RowID, "1", "user-1", "idem-null")
+	inNull.Comment = "   "
+	ansNull, replayed, err := f.cs.RecordAnswer(ctx, inNull)
+	require.NoError(t, err)
+	assert.False(t, replayed)
+	assert.Empty(t, ansNull.Comment)
+	entNull, err := f.cs.client.DecisionAnswer.Get(ctx, uuid.MustParse(ansNull.ID))
+	require.NoError(t, err)
+	assert.Nil(t, entNull.Comment, "empty/whitespace comment must store NULL")
+
+	// 2. Replay with same key + absent comment succeeds; different comment conflicts.
+	inNullReplay := f.answer(rNull.Decisions[0].RowID, "1", "user-1", "idem-null")
+	ansNullReplay, replayed, err := f.cs.RecordAnswer(ctx, inNullReplay)
+	require.NoError(t, err)
+	assert.True(t, replayed)
+	assert.Equal(t, ansNull.ID, ansNullReplay.ID)
+
+	inNullMismatch := f.answer(rNull.Decisions[0].RowID, "1", "user-1", "idem-null")
+	inNullMismatch.Comment = "added later"
+	_, _, err = f.cs.RecordAnswer(ctx, inNullMismatch)
+	assert.ErrorIs(t, err, store.ErrDecisionAnswerConflict)
+
+	// 3. Invalid comment is rejected before storing anything.
+	rCmt := f.create(t, false, yesNo("cmt-ok", "With comment?"))
+	inBad := f.answer(rCmt.Decisions[0].RowID, "1", "user-1", "idem-bad")
+	inBad.Comment = "line1\nline2"
+	_, _, err = f.cs.RecordAnswer(ctx, inBad)
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	inTooLong := f.answer(rCmt.Decisions[0].RowID, "1", "user-1", "idem-long")
+	inTooLong.Comment = strings.Repeat("a", messages.MaxDecisionCommentLen+1)
+	_, _, err = f.cs.RecordAnswer(ctx, inTooLong)
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	// 4. Valid comment is trimmed, stored, returned, and compared on replay.
+	inOk := f.answer(rCmt.Decisions[0].RowID, "1", "user-1", "idem-cmt")
+	inOk.Comment = "  Staging, skip load test  "
+	ansOk, replayed, err := f.cs.RecordAnswer(ctx, inOk)
+	require.NoError(t, err)
+	assert.False(t, replayed)
+	assert.Equal(t, "Staging, skip load test", ansOk.Comment)
+
+	entOk, err := f.cs.client.DecisionAnswer.Get(ctx, uuid.MustParse(ansOk.ID))
+	require.NoError(t, err)
+	require.NotNil(t, entOk.Comment)
+	assert.Equal(t, "Staging, skip load test", *entOk.Comment)
+
+	// Replay with same comment (different surrounding whitespace) succeeds.
+	inReplaySame := f.answer(rCmt.Decisions[0].RowID, "1", "user-1", "idem-cmt")
+	inReplaySame.Comment = "Staging, skip load test"
+	ansReplaySame, replayed, err := f.cs.RecordAnswer(ctx, inReplaySame)
+	require.NoError(t, err)
+	assert.True(t, replayed)
+	assert.Equal(t, ansOk.ID, ansReplaySame.ID)
+	assert.Equal(t, "Staging, skip load test", ansReplaySame.Comment)
+
+	// Replay with different comment conflicts.
+	inReplayDiff := f.answer(rCmt.Decisions[0].RowID, "1", "user-1", "idem-cmt")
+	inReplayDiff.Comment = "different comment"
+	_, _, err = f.cs.RecordAnswer(ctx, inReplayDiff)
+	assert.ErrorIs(t, err, store.ErrDecisionAnswerConflict)
+
+	// Replay with empty comment when original had one conflicts.
+	inReplayEmpty := f.answer(rCmt.Decisions[0].RowID, "1", "user-1", "idem-cmt")
+	_, _, err = f.cs.RecordAnswer(ctx, inReplayEmpty)
+	assert.ErrorIs(t, err, store.ErrDecisionAnswerConflict)
+}
+
+func TestRecordAnswerSet_CommentStorageAndReplay(t *testing.T) {
+	f := newDecisionFixture(t)
+	ctx := context.Background()
+
+	// 1. Whitespace-only comment stores SQL NULL on every row of the batch.
+	msgNull, rowsNull := f.createSet(t,
+		yesNo("set-null-a", "A?"),
+		yesNo("set-null-b", "B?"),
+	)
+	inNull := f.answerSet(msgNull, "user-1", "set-idem-null", rowsNull[0], "1", rowsNull[1], "2")
+	inNull.Comment = "   "
+	resNull, err := f.cs.RecordAnswerSet(ctx, inNull)
+	require.NoError(t, err)
+	assert.False(t, resNull.Replayed)
+	require.Len(t, resNull.Answers, 2)
+	for _, a := range resNull.Answers {
+		assert.Empty(t, a.Comment)
+		entRow, gerr := f.cs.client.DecisionAnswer.Get(ctx, uuid.MustParse(a.ID))
+		require.NoError(t, gerr)
+		assert.Nil(t, entRow.Comment, "empty/whitespace set comment must store NULL")
+	}
+
+	// Replay with absent comment succeeds; adding a comment returns ErrIdempotencyMismatch.
+	inNullReplay := f.answerSet(msgNull, "user-1", "set-idem-null", rowsNull[0], "1", rowsNull[1], "2")
+	resNullReplay, err := f.cs.RecordAnswerSet(ctx, inNullReplay)
+	require.NoError(t, err)
+	assert.True(t, resNullReplay.Replayed)
+	assert.Equal(t, resNull.BatchID, resNullReplay.BatchID)
+
+	inNullMismatch := f.answerSet(msgNull, "user-1", "set-idem-null", rowsNull[0], "1", rowsNull[1], "2")
+	inNullMismatch.Comment = "added later"
+	_, err = f.cs.RecordAnswerSet(ctx, inNullMismatch)
+	assert.ErrorIs(t, err, store.ErrIdempotencyMismatch)
+
+	// 2. Invalid comment is rejected before storing anything.
+	msgCmt, rowsCmt := f.createSet(t,
+		yesNo("set-cmt-a", "Region?"),
+		yesNo("set-cmt-b", "Notify?"),
+	)
+	// Record an interpreted answer on row 0 so the set submit writes both a
+	// confirm row and a normal answer row, verifying both store the comment.
+	_, _, err = f.cs.RecordAnswer(ctx, f.interpretedAnswer(rowsCmt[0], "1", "user-1"))
+	require.NoError(t, err)
+
+	makeIn := func(cmt string) *store.RecordAnswerSetInput {
+		in := f.answerSet(msgCmt, "user-1", "set-idem-cmt", rowsCmt[0], "1", rowsCmt[1], "2")
+		in.Answers[0].Outcome = store.DecisionOutcomeConfirm
+		in.Comment = cmt
+		return in
+	}
+
+	_, err = f.cs.RecordAnswerSet(ctx, makeIn("line1\nline2"))
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	_, err = f.cs.RecordAnswerSet(ctx, makeIn(strings.Repeat("a", messages.MaxDecisionCommentLen+1)))
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	// 3. Valid comment is trimmed and stored on every row of the batch (including confirm rows).
+	resOk, err := f.cs.RecordAnswerSet(ctx, makeIn("  Hold the announcement for an hour.  "))
+	require.NoError(t, err)
+	assert.False(t, resOk.Replayed)
+	require.Len(t, resOk.Answers, 2)
+	assert.Equal(t, store.DecisionOutcomeConfirm, resOk.Answers[0].Outcome)
+	assert.Equal(t, store.DecisionOutcomeAnswer, resOk.Answers[1].Outcome)
+	for _, a := range resOk.Answers {
+		assert.Equal(t, "Hold the announcement for an hour.", a.Comment)
+		entRow, gerr := f.cs.client.DecisionAnswer.Get(ctx, uuid.MustParse(a.ID))
+		require.NoError(t, gerr)
+		require.NotNil(t, entRow.Comment)
+		assert.Equal(t, "Hold the announcement for an hour.", *entRow.Comment)
+	}
+
+	// 4. Replay with same comment (different surrounding whitespace) succeeds.
+	resSame, err := f.cs.RecordAnswerSet(ctx, makeIn("Hold the announcement for an hour."))
+	require.NoError(t, err)
+	assert.True(t, resSame.Replayed)
+	assert.Equal(t, resOk.BatchID, resSame.BatchID)
+	require.Len(t, resSame.Answers, 2)
+	assert.Equal(t, "Hold the announcement for an hour.", resSame.Answers[0].Comment)
+	assert.Equal(t, "Hold the announcement for an hour.", resSame.Answers[1].Comment)
+
+	// 5. Replay with different or empty comment fails with ErrIdempotencyMismatch.
+	_, err = f.cs.RecordAnswerSet(ctx, makeIn("different comment"))
+	assert.ErrorIs(t, err, store.ErrIdempotencyMismatch)
+
+	_, err = f.cs.RecordAnswerSet(ctx, makeIn(""))
+	assert.ErrorIs(t, err, store.ErrIdempotencyMismatch)
 }

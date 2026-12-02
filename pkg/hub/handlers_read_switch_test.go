@@ -131,6 +131,9 @@ func (s *rsWebChatStore) CreateTopic(context.Context, WebChatTopic) error { retu
 func (s *rsWebChatStore) ListTopics(context.Context, string) ([]WebChatTopic, error) {
 	return nil, nil
 }
+func (s *rsWebChatStore) ListTopicsWithFilter(context.Context, string, store.ArchivedFilter) ([]WebChatTopic, error) {
+	return nil, nil
+}
 func (s *rsWebChatStore) ListTopicsIncludingDeleted(context.Context, string) ([]WebChatTopic, error) {
 	return nil, nil
 }
@@ -140,8 +143,17 @@ func (s *rsWebChatStore) ListTopicsIncludingDeletedForProjects(context.Context, 
 func (s *rsWebChatStore) ListTopicsByProjects(context.Context, []string) ([]WebChatTopic, error) {
 	return nil, nil
 }
+func (s *rsWebChatStore) ListTopicsByProjectsWithFilter(context.Context, []string, store.ArchivedFilter) ([]WebChatTopic, error) {
+	return nil, nil
+}
 func (s *rsWebChatStore) UpdateTopic(context.Context, string, TopicUpdate) error { return nil }
 func (s *rsWebChatStore) DeleteTopic(context.Context, string) error              { return nil }
+func (s *rsWebChatStore) DeleteTopicWithOptions(context.Context, string, DeleteTopicOptions) error {
+	return nil
+}
+func (s *rsWebChatStore) ArchiveTopicGuarded(context.Context, string, *time.Time, *time.Time) error {
+	return nil
+}
 func (s *rsWebChatStore) TouchTopicActivity(_ context.Context, _, _ string) error {
 	return nil
 }
@@ -206,10 +218,12 @@ func (s *rsWebChatStore) PromoteDM(context.Context, WebChatTopic, PromoteKeys) (
 	return nil, nil
 }
 func (s *rsWebChatStore) UpdateThreadID(context.Context, string, string) (int, error) { return 0, nil }
-func (s *rsWebChatStore) DeleteDM(context.Context, string) error                      { return nil }
-func (s *rsWebChatStore) MigrateReadState(context.Context, string, string) error      { return nil }
-func (s *rsWebChatStore) CountPendingMessages(context.Context, string) (int, error)   { return 0, nil }
-func (s *rsWebChatStore) CountMessages(context.Context, string) (int, error)          { return 0, nil }
+func (s *rsWebChatStore) SoftDeleteDM(context.Context, string, string, *time.Time) (string, error) {
+	return "", nil
+}
+func (s *rsWebChatStore) MigrateReadState(context.Context, string, string) error    { return nil }
+func (s *rsWebChatStore) CountPendingMessages(context.Context, string) (int, error) { return 0, nil }
+func (s *rsWebChatStore) CountMessages(context.Context, string) (int, error)        { return 0, nil }
 func (s *rsWebChatStore) RecordMentions(context.Context, string, string, []string) error {
 	return nil
 }

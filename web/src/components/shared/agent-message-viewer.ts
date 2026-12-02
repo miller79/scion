@@ -31,7 +31,12 @@ import { FrameBatcher, SortedLogBuffer } from '../../client/sorted-log-buffer.js
 import { getDenialMessage } from '../../shared/message-mode.js';
 import type { Message } from '../../shared/types.js';
 import './json-browser.js';
-import { effectiveTimeZone, formatInstant, formatInstantWithZone } from '../../utils/time.js';
+import {
+  autoDetectedClientTimeZone,
+  effectiveTimeZone,
+  formatInstant,
+  formatInstantWithZone,
+} from '../../utils/time.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 
 interface MessageLogEntry {
@@ -211,7 +216,6 @@ export class ScionAgentMessageViewer extends LitElement {
   // Compose state
   @state() private composeText = '';
   @state() private composeInterrupt = false;
-  @state() private composePlain = true;
   @state() private sending = false;
   @state() private sendError: string | null = null;
 
@@ -848,19 +852,22 @@ export class ScionAgentMessageViewer extends LitElement {
       let url: string;
       let body: Record<string, unknown>;
 
+      const clientTz = autoDetectedClientTimeZone();
       if (this.broadcastUrl) {
         // Broadcast mode: always sends structured_message
         url = this.broadcastUrl;
         body = {
-          structured_message: { msg: text, plain: this.composePlain },
+          structured_message: { msg: text },
           interrupt: this.composeInterrupt,
+          ...(clientTz ? { client_timezone: clientTz } : {}),
         };
       } else {
         // Agent-scoped mode
         url = `/api/v1/agents/${this.agentId}/message`;
         body = {
-          structured_message: { msg: text, plain: this.composePlain },
+          structured_message: { msg: text },
           interrupt: this.composeInterrupt,
+          ...(clientTz ? { client_timezone: clientTz } : {}),
         };
       }
 
@@ -971,16 +978,6 @@ export class ScionAgentMessageViewer extends LitElement {
             ${this.sendError ? html`<div class="send-error">${this.sendError}</div>` : nothing}
           </div>
           <div class="compose-actions">
-            <label>
-              <sl-checkbox
-                size="small"
-                ?checked=${this.composePlain}
-                @sl-change=${(e: Event) => {
-                  this.composePlain = (e.target as HTMLInputElement).checked;
-                }}
-              ></sl-checkbox>
-              Plain
-            </label>
             <label>
               <sl-checkbox
                 size="small"

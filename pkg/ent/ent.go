@@ -91,6 +91,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/policybinding"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectcontributor"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectprestarthook"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectsyncstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectvisitorexclusion"
@@ -119,12 +120,17 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/testinframarker"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/threadgroup"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/threadgroupmember"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/trajectoryharvest"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/trajectorysegment"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggerevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggerfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggersubjectclaim"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/uploadsession"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagebudgetstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usageevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagegroupbudgetseed"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagegrouprollupdaily"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagereservation"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagerollupdaily"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagerolluphourly"
@@ -275,6 +281,7 @@ func checkColumn(t, c string) error {
 			policybinding.Table:                 policybinding.ValidColumn,
 			project.Table:                       project.ValidColumn,
 			projectcontributor.Table:            projectcontributor.ValidColumn,
+			projectgitsshkey.Table:              projectgitsshkey.ValidColumn,
 			projectprestarthook.Table:           projectprestarthook.ValidColumn,
 			projectsyncstate.Table:              projectsyncstate.ValidColumn,
 			projectvisitorexclusion.Table:       projectvisitorexclusion.ValidColumn,
@@ -303,12 +310,17 @@ func checkColumn(t, c string) error {
 			testinframarker.Table:               testinframarker.ValidColumn,
 			threadgroup.Table:                   threadgroup.ValidColumn,
 			threadgroupmember.Table:             threadgroupmember.ValidColumn,
+			trajectoryharvest.Table:             trajectoryharvest.ValidColumn,
 			trajectorysegment.Table:             trajectorysegment.ValidColumn,
 			trigger.Table:                       trigger.ValidColumn,
 			triggerevent.Table:                  triggerevent.ValidColumn,
 			triggerfire.Table:                   triggerfire.ValidColumn,
 			triggersubjectclaim.Table:           triggersubjectclaim.ValidColumn,
+			uploadsession.Table:                 uploadsession.ValidColumn,
+			usagebudgetstate.Table:              usagebudgetstate.ValidColumn,
 			usageevent.Table:                    usageevent.ValidColumn,
+			usagegroupbudgetseed.Table:          usagegroupbudgetseed.ValidColumn,
+			usagegrouprollupdaily.Table:         usagegrouprollupdaily.ValidColumn,
 			usagereservation.Table:              usagereservation.ValidColumn,
 			usagerollupdaily.Table:              usagerollupdaily.ValidColumn,
 			usagerolluphourly.Table:             usagerolluphourly.ValidColumn,

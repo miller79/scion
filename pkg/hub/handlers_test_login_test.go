@@ -138,8 +138,7 @@ func TestHandleTestLogin_InvalidEmail(t *testing.T) {
 }
 
 func TestHandleTestLogin_DBError(t *testing.T) {
-	ws, tokenSvc := newTestLoginWebServer(t, true)
-	mockStore := ws.store.(*testLoginStore)
+	ws, tokenSvc, mockStore := newTestLoginWebServerWithStore(t, true)
 	mockStore.errOnLookup = fmt.Errorf("connection refused")
 
 	body := `{"email":"test@example.com","role":"admin"}`
@@ -181,10 +180,9 @@ func TestHandleTestLogin_InvalidJSON(t *testing.T) {
 }
 
 func TestHandleTestLogin_ExistingUser(t *testing.T) {
-	ws, tokenSvc := newTestLoginWebServer(t, true)
+	ws, tokenSvc, mockStore := newTestLoginWebServerWithStore(t, true)
 
 	// Pre-populate a user
-	mockStore := ws.store.(*testLoginStore)
 	mockStore.users["existing@example.com"] = &store.User{
 		ID:          "existing-id",
 		Email:       "existing@example.com",
@@ -207,7 +205,59 @@ func TestHandleTestLogin_ExistingUser(t *testing.T) {
 	var resp TestLoginResponse
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	assert.Equal(t, "existing-id", resp.User.ID)
-	assert.Equal(t, "admin", resp.User.Role)
+	assert.Equal(t, "member", resp.User.Role)
+	assert.Equal(t, "New Name", resp.User.DisplayName)
+	assert.False(t, resp.Created)
+	assert.Equal(t, "member", mockStore.users["existing@example.com"].Role)
+}
+
+func TestHandleTestLogin_ExistingUserPreservesStoredRole(t *testing.T) {
+	cases := []struct {
+		name          string
+		storedRole    string
+		requestedRole string
+	}{
+		{"admin downgrade to member", store.UserRoleAdmin, store.UserRoleMember},
+		{"admin downgrade via omitted role", store.UserRoleAdmin, ""},
+		{"admin downgrade to viewer", store.UserRoleAdmin, store.UserRoleViewer},
+		{"member escalation to admin", store.UserRoleMember, store.UserRoleAdmin},
+		{"member downgrade to viewer", store.UserRoleMember, store.UserRoleViewer},
+		{"viewer escalation to admin", store.UserRoleViewer, store.UserRoleAdmin},
+		{"viewer escalation to member", store.UserRoleViewer, store.UserRoleMember},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, tokenSvc, mockStore := newTestLoginWebServerWithStore(t, true)
+			const email = "preserved@example.com"
+			mockStore.users[email] = &store.User{
+				ID:          "preserved-id",
+				Email:       email,
+				DisplayName: "Preserved User",
+				Role:        tc.storedRole,
+				Status:      "active",
+				Created:     time.Now().Add(-24 * time.Hour),
+			}
+
+			body := fmt.Sprintf(`{"email":%q}`, email)
+			if tc.requestedRole != "" {
+				body = fmt.Sprintf(`{"email":%q,"role":%q}`, email, tc.requestedRole)
+			}
+
+			rec := doTestLogin(t, ws, tokenSvc, body, "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			var resp TestLoginResponse
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+			assert.False(t, resp.Created)
+			assert.Equal(t, tc.storedRole, resp.User.Role, "response user role must keep stored role")
+			assert.Equal(t, tc.storedRole, mockStore.users[email].Role, "stored user role must not be overwritten")
+
+			claims, err := tokenSvc.ValidateUserToken(resp.AccessToken)
+			require.NoError(t, err)
+			assert.Equal(t, tc.storedRole, claims.Role, "access token role must match stored role")
+		})
+	}
 }
 
 func TestHandleTestLogin_AllRoles(t *testing.T) {
@@ -434,8 +484,8 @@ func TestHandleTestLogin_ServicesUnavailable(t *testing.T) {
 }
 
 func TestHandleTestLogin_CreateUserError(t *testing.T) {
-	ws, tokenSvc := newTestLoginWebServer(t, true)
-	ws.store.(*testLoginStore).errOnCreate = fmt.Errorf("disk full")
+	ws, tokenSvc, mockStore := newTestLoginWebServerWithStore(t, true)
+	mockStore.errOnCreate = fmt.Errorf("disk full")
 
 	body := `{"email":"new@example.com","role":"member"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/test-login", strings.NewReader(body))

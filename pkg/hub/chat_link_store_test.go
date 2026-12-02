@@ -200,7 +200,7 @@ func TestChatLinkStore_ConsumePending(t *testing.T) {
 
 	_, _ = store.VerifyCode(ctx, "CON001", chatlinkcode.ProviderTelegram, "scion-user-1", "user@example.com")
 
-	store.ConsumePending(ctx, chatlinkcode.ProviderTelegram, "tg-user-1")
+	require.NoError(t, store.ConsumePending(ctx, chatlinkcode.ProviderTelegram, "tg-user-1"))
 
 	status, _, _ := store.GetStatusByUser(ctx, chatlinkcode.ProviderTelegram, "tg-user-1")
 	assert.Equal(t, "not_found", status)
@@ -242,12 +242,19 @@ func TestChatLinkStore_ProviderIsolation(t *testing.T) {
 	err = store.RegisterCode(ctx, "DCCODE", "dc-user-1", chatlinkcode.ProviderDiscord, 15*time.Minute)
 	require.NoError(t, err)
 
+	err = store.RegisterCode(ctx, "SLCODE", "sl-user-1", chatlinkcode.ProviderSlack, 15*time.Minute)
+	require.NoError(t, err)
+
 	// Verify the telegram code against discord provider should fail.
 	_, reason := store.VerifyCode(ctx, "TGCODE", chatlinkcode.ProviderDiscord, "scion-user-1", "user@example.com")
 	assert.Equal(t, "code_not_found", reason)
 
 	// Verify the discord code against telegram provider should fail.
 	_, reason = store.VerifyCode(ctx, "DCCODE", chatlinkcode.ProviderTelegram, "scion-user-1", "user@example.com")
+	assert.Equal(t, "code_not_found", reason)
+
+	// Verify the slack code against teams provider should fail.
+	_, reason = store.VerifyCode(ctx, "SLCODE", chatlinkcode.ProviderTeams, "scion-user-1", "user@example.com")
 	assert.Equal(t, "code_not_found", reason)
 
 	// Correct provider matches work.
@@ -258,6 +265,10 @@ func TestChatLinkStore_ProviderIsolation(t *testing.T) {
 	uid, reason = store.VerifyCode(ctx, "DCCODE", chatlinkcode.ProviderDiscord, "scion-user-1", "user@example.com")
 	assert.Empty(t, reason)
 	assert.Equal(t, "dc-user-1", uid)
+
+	uid, reason = store.VerifyCode(ctx, "SLCODE", chatlinkcode.ProviderSlack, "scion-user-1", "user@example.com")
+	assert.Empty(t, reason)
+	assert.Equal(t, "sl-user-1", uid)
 }
 
 func TestLinkServicesUseProviderSpecificStoreScope(t *testing.T) {
@@ -277,6 +288,7 @@ func TestLinkServicesUseProviderSpecificStoreScope(t *testing.T) {
 		{name: "telegram", service: NewTelegramLinkService(), provider: chatlinkcode.ProviderTelegram, code: "SCOPE1", providerUserID: "telegram-user"},
 		{name: "discord", service: NewDiscordLinkService(), provider: chatlinkcode.ProviderDiscord, code: "SCOPE2", providerUserID: "discord-user"},
 		{name: "teams", service: NewTeamsLinkService(), provider: chatlinkcode.ProviderTeams, code: "SCOPE3", providerUserID: "teams-user"},
+		{name: "slack", service: NewSlackLinkService(), provider: chatlinkcode.ProviderSlack, code: "SCOPE4", providerUserID: "slack-user"},
 	}
 
 	for _, tt := range tests {
@@ -328,4 +340,39 @@ func TestChatLinkStore_ConcurrentVerify_AtomicUpdate(t *testing.T) {
 	// state transition (via the conditional UPDATE), and all others either see
 	// the confirmed state or get code_not_found.
 	assert.Greater(t, successCount, 0, "at least one concurrent verify should succeed")
+}
+
+func TestSlackLinkService_FallsBackToInMemory_OnStoreError(t *testing.T) {
+	client := enttest.NewClient(t)
+	require.NoError(t, client.Close())
+
+	svc := NewSlackLinkService()
+	defer svc.Close()
+	svc.SetStore(NewChatLinkStore(client))
+
+	svc.RegisterCode("FBK001", "slack-user-fallback")
+
+	svc.mu.Lock()
+	_, inMem := svc.pending["FBK001"]
+	svc.mu.Unlock()
+	require.True(t, inMem, "failed DB RegisterCode should fall back to in-memory map")
+
+	uid, reason := svc.VerifyCode("FBK001", "user-1", "user@test.com")
+	assert.Empty(t, reason)
+	assert.Equal(t, "slack-user-fallback", uid)
+
+	status, userID, email := svc.GetStatusBySlackUser("slack-user-fallback")
+	assert.Equal(t, "confirmed", status)
+	assert.Equal(t, "user-1", userID)
+	assert.Equal(t, "user@test.com", email)
+
+	svc.ConsumePending("slack-user-fallback")
+
+	status, _, _ = svc.GetStatusBySlackUser("slack-user-fallback")
+	assert.Equal(t, "not_found", status)
+
+	svc.mu.Lock()
+	_, stillInMem := svc.pending["FBK001"]
+	svc.mu.Unlock()
+	require.False(t, stillInMem, "failed DB ConsumePending should fall back to deleting the in-memory entry")
 }

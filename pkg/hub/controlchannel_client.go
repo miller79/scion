@@ -269,39 +269,9 @@ func (c *ControlChannelBrokerClient) MessageAgent(ctx context.Context, brokerID,
 	}
 	query = withRecordedRuntimeQuery(ctx, query)
 
-	// Build the request body with structured message if available
-	reqBody := map[string]interface{}{
-		"interrupt": interrupt,
-	}
-	if projectID != "" {
-		reqBody["project_id"] = projectID
-	}
-	if structuredMsg != nil {
-		reqBody["structured_message"] = structuredMsg
-		// Phase 9b(i): promote DeliveryText to the top-level wire field.
-		if structuredMsg.DeliveryText != "" {
-			reqBody["delivery_text"] = structuredMsg.DeliveryText
-		}
-	} else {
-		reqBody["message"] = message
-	}
-	// #1820: carry the persisted hub message ID so the broker can report a
-	// buffered-delivery failure back against the right row.
-	if msgID := dispatchMessageIDFromContext(ctx); msgID != "" {
-		reqBody["message_id"] = msgID
-	}
-	// ptone/scion#4596: the attachments the broker downloads and writes into
-	// the agent's home before delivering the text.
-	if wire := dispatchAttachmentsFromContext(ctx); len(wire) > 0 {
-		reqBody["attachments"] = wire
-		if days := dispatchRetentionFromContext(ctx); days > 0 {
-			reqBody["attachment_retention_days"] = days
-		}
-	}
-
-	body, err := json.Marshal(reqBody)
+	body, err := marshalBrokerMessageRequest(ctx, projectID, message, interrupt, structuredMsg)
 	if err != nil {
-		return fmt.Errorf("failed to marshal request: %w", err)
+		return err
 	}
 
 	_, err = c.doRequest(ctx, brokerID, "POST", path, query, body)
@@ -1002,15 +972,18 @@ func (c *HybridBrokerClient) DeleteAgent(ctx context.Context, brokerID, brokerEn
 
 // MessageAgent sends a message to an agent, using route() to decide the
 // delivery path (B3-2). routeLocal uses the control-channel tunnel (unchanged
-// fast path), routeHTTP falls back to the broker's HTTP endpoint, and
-// routeForward/routeUndeliverable return ErrMessageDeferred so the caller
-// can emit a NOTIFY wakeup and return 202 (the message row is durable).
+// fast path), routeHTTP falls back to the broker's HTTP endpoint, routeForward
+// returns errMessageForward (wrapping ErrMessageDeferred) so
+// HTTPAgentDispatcher forwards synchronously via broker_dispatch +
+// scion_broker_cmd, and routeUndeliverable returns ErrMessageDeferred unchanged.
 func (c *HybridBrokerClient) MessageAgent(ctx context.Context, brokerID, brokerEndpoint, agentID, projectID, message string, interrupt bool, structuredMsg *messages.StructuredMessage) error {
 	switch c.route(ctx, brokerID, brokerEndpoint) {
 	case routeLocal:
 		return c.controlChannel.MessageAgent(ctx, brokerID, brokerEndpoint, agentID, projectID, message, interrupt, structuredMsg)
 	case routeHTTP:
 		return c.httpClient.MessageAgent(ctx, brokerID, brokerEndpoint, agentID, projectID, message, interrupt, structuredMsg)
+	case routeForward:
+		return errMessageForward
 	default:
 		return ErrMessageDeferred
 	}

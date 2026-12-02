@@ -626,7 +626,7 @@ func TestTriggerLimits_RateConcurrencyAndProjectCap(t *testing.T) {
 		require.NoError(t, err)
 		dqStore := f.sched.store.(store.DurableQueueStore)
 		now := time.Now().UTC()
-		rows, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "test-owner", now, now.Add(time.Minute), 20)
+		rows, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "test-owner", now, now.Add(time.Minute), 20, 0)
 		require.NoError(t, err)
 		require.NotEmpty(t, rows)
 		for _, r := range rows {
@@ -712,8 +712,7 @@ func TestTriggerLimits_RateConcurrencyAndProjectCap(t *testing.T) {
 		}
 		require.NoError(t, f.sched.store.CreateAgent(ctx, ag))
 		if deleted {
-			ag.DeletedAt = time.Now().UTC()
-			require.NoError(t, f.sched.store.UpdateAgent(ctx, ag))
+			markAgentSoftDeletedAt(t, ctx, f.sched.store, ag.ID, time.Now().UTC())
 		}
 	}
 	seedLabeledAgent("conc-live-1", "running", false, map[string]string{"trigger": concTr.ID})
@@ -1348,7 +1347,7 @@ func TestAuthorizeDispatchAgentFire_IdentityRules(t *testing.T) {
 
 	// 1. Nil identity refused.
 	_, _, err := f.sched.srv.authorizeDispatchAgentFire(
-		ctx, f.sched.proj.ID, api.NewUUID(), hubfire.DefinitionKindTrigger, auth, nil, "", false,
+		ctx, f.sched.proj.ID, api.NewUUID(), hubfire.DefinitionKindTrigger, auth, nil, "", false, "", "",
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unauthenticated")
@@ -1362,7 +1361,7 @@ func TestAuthorizeDispatchAgentFire_IdentityRules(t *testing.T) {
 	foreignClaims.Subject = auth.PrincipalID
 	foreignAgent := &agentIdentityWrapper{foreignClaims}
 	_, _, err = f.sched.srv.authorizeDispatchAgentFire(
-		ctx, f.sched.proj.ID, api.NewUUID(), hubfire.DefinitionKindTrigger, auth, foreignAgent, "", false,
+		ctx, f.sched.proj.ID, api.NewUUID(), hubfire.DefinitionKindTrigger, auth, foreignAgent, "", false, "", "",
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "belongs to project")
@@ -1372,7 +1371,7 @@ func TestAuthorizeDispatchAgentFire_IdentityRules(t *testing.T) {
 	_, _, err = f.sched.srv.authorizeDispatchAgentFire(
 		ctx, f.sched.proj.ID, api.NewUUID(), hubfire.DefinitionKindTrigger,
 		FireAuthority{PrincipalKind: "broker", PrincipalID: brokerIdent.ID()},
-		brokerIdent, "", false,
+		brokerIdent, "", false, "", "",
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "may not create agents")

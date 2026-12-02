@@ -102,6 +102,9 @@ type TemplateFileWriteResponse struct {
 // before routing, but r.URL.Path is already percent-decoded by then, so an
 // encoded "..%2f" arrives here intact.
 func (s *Server) handleTemplateFiles(w http.ResponseWriter, r *http.Request, templateID, filePath string) {
+	if r.Method == http.MethodGet && !checkAgentReadScope(w, r) {
+		return
+	}
 	if filePath != "" {
 		if err := validateWorkspaceFilePath(filePath); err != nil {
 			BadRequest(w, "Invalid file path: "+err.Error())
@@ -301,6 +304,13 @@ func (s *Server) streamTemplateObject(w http.ResponseWriter, r *http.Request, st
 	}
 }
 
+// maxTemplateFileJSONBodySize bounds inline JSON template file write bodies at
+// 16 MiB (same class as maxAgentCreateBodySize). Larger files should use the
+// raw binary upload path.
+const maxTemplateFileJSONBodySize = 16 << 20
+
+const templateFileJSONTooLargeMsg = "request body exceeds the 16 MiB maximum size"
+
 // handleTemplateFileWrite writes content to a template file.
 // Supports two modes:
 //   - JSON body (Content-Type: application/json): existing behavior with TemplateFileWriteRequest
@@ -324,8 +334,7 @@ func (s *Server) handleTemplateFileWrite(w http.ResponseWriter, r *http.Request,
 	}
 
 	var req TemplateFileWriteRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxTemplateFileJSONBodySize, templateFileJSONTooLargeMsg, &req) {
 		return
 	}
 
@@ -453,13 +462,12 @@ func (s *Server) handleTemplateFileUpload(w http.ResponseWriter, r *http.Request
 	}
 
 	// Apply total request body size limit
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadTotalSize)
+	r.Body = http.MaxBytesReader(w, r.Body, s.workspaceBodyLimit())
 
 	cleanup, err := parseMultipartUpload(r, s.uploadFormMaxMemory())
 	defer cleanup()
 	if err != nil {
-		if err.Error() == "http: request body too large" {
-			BadRequest(w, "Request body exceeds 100MB limit")
+		if writeWorkspaceBodyTooLarge(w, err) {
 			return
 		}
 		BadRequest(w, "Invalid multipart form: "+err.Error())

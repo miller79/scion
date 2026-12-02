@@ -212,12 +212,13 @@ func (s *ConversationStore) GetConversation(ctx context.Context, id string) (*st
 	return entConversationToStore(e), nil
 }
 
-// UpdateConversation updates an existing conversation.
+// UpdateConversation updates an existing conversation's mutable metadata.
 //
-// When the update carries a deleted_at, the conversation's thread group
-// membership is removed in the same transaction (ptone/scion#4424, design
-// section 7a). This is idempotent: a conversation that is already deleted
-// has no members. Clearing deleted_at does not bring the membership back.
+// Lifecycle timestamps (archived_at and deleted_at) are intentionally NOT
+// written here: they are owned solely by the lifecycle store methods
+// (DeleteConversation, SoftDeleteDM, DeleteTopic, and archive helpers) so a
+// caller with a stale Conversation snapshot (such as default-agent updates or
+// ref repair) can never clear or resurrect a concurrent archive or delete.
 func (s *ConversationStore) UpdateConversation(ctx context.Context, conv *store.Conversation) error {
 	if conv == nil {
 		return fmt.Errorf("conversation is nil: %w", store.ErrInvalidInput)
@@ -232,15 +233,7 @@ func (s *ConversationStore) UpdateConversation(ctx context.Context, conv *store.
 		return err
 	}
 
-	if conv.DeletedAt == nil {
-		return s.updateConversation(ctx, s.client, uid, agentUID, conv)
-	}
-	return runInEntTx(ctx, s.client, s.inTx, func(c *ent.Client) error {
-		if err := s.updateConversation(ctx, c, uid, agentUID, conv); err != nil {
-			return err
-		}
-		return removeThreadGroupMembersForConversation(ctx, c, uid)
-	})
+	return s.updateConversation(ctx, s.client, uid, agentUID, conv)
 }
 
 // updateConversation is UpdateConversation's single predicated UPDATE, run
@@ -278,16 +271,6 @@ func (s *ConversationStore) updateConversation(ctx context.Context, c *ent.Clien
 		update.SetDefaultAgentID(*agentUID)
 	} else {
 		update.ClearDefaultAgentID()
-	}
-	if conv.ArchivedAt != nil {
-		update.SetArchivedAt(*conv.ArchivedAt)
-	} else {
-		update.ClearArchivedAt()
-	}
-	if conv.DeletedAt != nil {
-		update.SetDeletedAt(*conv.DeletedAt)
-	} else {
-		update.ClearDeletedAt()
 	}
 
 	_, err := update.Save(ctx)
@@ -336,11 +319,88 @@ func (s *ConversationStore) DeleteConversation(ctx context.Context, id string) e
 	})
 }
 
+// SetConversationArchived sets or clears conversations.archived_at on a live
+// (deleted_at IS NULL) conversation. Archiving an already-archived row is
+// idempotent and preserves its existing archived_at timestamp.
+func (s *ConversationStore) SetConversationArchived(ctx context.Context, id string, at *time.Time, pred store.ArchivePredicate) (*store.Conversation, error) {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return nil, err
+	}
+
+	if at != nil {
+		ts := at.UTC().Truncate(time.Microsecond)
+		upd := s.client.Conversation.Update().
+			Where(
+				conversation.IDEQ(uid),
+				conversation.DeletedAtIsNil(),
+				conversation.ArchivedAtIsNil(),
+			).
+			SetArchivedAt(ts)
+		if pred.InactiveBefore != nil {
+			upd.Where(conversation.LastActivityAtLT(pred.InactiveBefore.UTC()))
+		}
+		n, err := upd.Save(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		if n == 0 {
+			// Either missing/deleted, already archived, or failed InactiveBefore.
+			existing, getErr := s.GetConversation(ctx, id)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if existing.ArchivedAt == nil {
+				// Row is live and unarchived, so InactiveBefore did not match.
+				return nil, store.ErrNotFound
+			}
+			if pred.InactiveBefore != nil && !existing.LastActivityAt.Before(pred.InactiveBefore.UTC()) {
+				return nil, store.ErrNotFound
+			}
+			return existing, nil
+		}
+		return s.GetConversation(ctx, id)
+	}
+
+	upd := s.client.Conversation.Update().
+		Where(
+			conversation.IDEQ(uid),
+			conversation.DeletedAtIsNil(),
+		).
+		ClearArchivedAt()
+	if pred.InactiveBefore != nil {
+		upd.Where(conversation.LastActivityAtLT(pred.InactiveBefore.UTC()))
+	}
+	n, err := upd.Save(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	if n == 0 {
+		return nil, store.ErrNotFound
+	}
+	return s.GetConversation(ctx, id)
+}
+
+// applyConversationArchivedFilter applies filter.Archived to an Ent
+// ConversationQuery. Empty or ArchivedExclude excludes archived rows.
+func applyConversationArchivedFilter(query *ent.ConversationQuery, archived store.ArchivedFilter) {
+	switch archived {
+	case store.ArchivedInclude:
+		// No archived_at predicate.
+	case store.ArchivedOnly:
+		query.Where(conversation.ArchivedAtNotNil())
+	default:
+		// "" or store.ArchivedExclude
+		query.Where(conversation.ArchivedAtIsNil())
+	}
+}
+
 // ListConversations returns conversations matching the filter, excluding
 // soft-deleted rows. Supports cursor-based pagination.
 func (s *ConversationStore) ListConversations(ctx context.Context, filter store.ConversationFilter, opts store.ListOptions) (*store.ListResult[store.Conversation], error) {
 	query := s.client.Conversation.Query().
 		Where(conversation.DeletedAtIsNil())
+	applyConversationArchivedFilter(query, filter.Archived)
 
 	if filter.ProjectID != "" {
 		pid, err := parseUUID(filter.ProjectID)
@@ -836,6 +896,16 @@ func (s *ConversationStore) ListParticipants(ctx context.Context, conversationID
 // GetConversationsForPrincipal returns conversations a principal participates in
 // (active participation: left_at IS NULL, conversation not soft-deleted).
 func (s *ConversationStore) GetConversationsForPrincipal(ctx context.Context, principalKind, principalID string) ([]store.Conversation, error) {
+	return s.GetConversationsForPrincipalFiltered(ctx, principalKind, principalID, store.ConversationFilter{
+		Archived: store.ArchivedInclude,
+	})
+}
+
+// GetConversationsForPrincipalFiltered returns conversations a principal
+// actively participates in (left_at IS NULL, conversation deleted_at IS NULL),
+// honouring filter.Archived ("exclude" default | "include" | "only") and any
+// other non-empty filter fields.
+func (s *ConversationStore) GetConversationsForPrincipalFiltered(ctx context.Context, principalKind, principalID string, filter store.ConversationFilter) ([]store.Conversation, error) {
 	// First find active participation records.
 	participants, err := s.client.ConversationParticipant.Query().
 		Where(
@@ -857,13 +927,31 @@ func (s *ConversationStore) GetConversationsForPrincipal(ctx context.Context, pr
 		convIDs = append(convIDs, p.ConversationID)
 	}
 
-	// Fetch non-deleted conversations.
-	entities, err := s.client.Conversation.Query().
+	// Fetch non-deleted conversations matching filter.
+	query := s.client.Conversation.Query().
 		Where(
 			conversation.IDIn(convIDs...),
 			conversation.DeletedAtIsNil(),
-		).
-		All(ctx)
+		)
+	applyConversationArchivedFilter(query, filter.Archived)
+	if filter.ProjectID != "" {
+		pid, err := parseUUID(filter.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		query.Where(conversation.ProjectIDEQ(pid))
+	}
+	if filter.Kind != "" {
+		query.Where(conversation.KindEQ(conversation.Kind(filter.Kind)))
+	}
+	if filter.Surface != "" {
+		query.Where(conversation.SurfaceEQ(conversation.Surface(filter.Surface)))
+	}
+	if filter.DriftState != "" {
+		query.Where(conversation.DriftStateEQ(conversation.DriftState(filter.DriftState)))
+	}
+
+	entities, err := query.All(ctx)
 	if err != nil {
 		return nil, err
 	}

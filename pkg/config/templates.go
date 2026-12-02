@@ -29,6 +29,7 @@ import (
 	"sync"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"gopkg.in/yaml.v3"
@@ -231,7 +232,9 @@ func FindTemplateWithContext(ctx context.Context, name string) (*Template, error
 		}
 
 		// Fetch the remote template to local cache
-		cachedPath, err := FetchRemoteTemplate(ctx, name)
+		cachedPath, err := FetchRemoteTemplateWithOptions(ctx, name, FetchOptions{
+			SCMCredential: EnvSCMCredentialForURL(name),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch remote template: %w", err)
 		}
@@ -379,15 +382,11 @@ func FriendlyTemplateName(ref string) string {
 // DeriveTemplateName extracts a short template name from a URI for display purposes.
 func DeriveTemplateName(uri string) string {
 	// For GitHub URLs, extract the folder name
-	if parts, err := parseGitHubURL(uri); err == nil {
-		if parts.Path != "" {
-			// Return the last path component
-			pathParts := filepath.SplitList(parts.Path)
-			if len(pathParts) > 0 {
-				return filepath.Base(parts.Path)
-			}
+	if src, err := githubfetch.ParseURL(uri); err == nil {
+		if src.Path != "" {
+			return path.Base(src.Path)
 		}
-		return parts.Repo
+		return src.Repo
 	}
 
 	// For HTTP(S) URLs, use the last element of the URL path only: the
@@ -1008,20 +1007,22 @@ func ModelSizeAlias(model string) string {
 }
 
 // ResolveModelAlias resolves a model size alias to a concrete model name
-// using the given alias map. If the model is not a known alias or the alias
-// map does not contain a mapping, the model string is returned unchanged.
+// using the given alias map. Alias lookup is case-insensitive (and accepts
+// short forms s, m, l, xl). If the model is not a known alias, it is returned
+// unchanged (preserving its exact casing). If the alias map does not contain
+// a mapping for a known alias, the normalized alias name is returned.
 func ResolveModelAlias(model string, aliases map[string]string) string {
 	if model == "" || aliases == nil {
 		return model
 	}
-	model = NormalizeModelAlias(model)
-	if !KnownModelAliases[model] {
-		return model // concrete model name, pass through
+	normalized := NormalizeModelAlias(model)
+	if !KnownModelAliases[normalized] {
+		return model // concrete model name, pass through unchanged
 	}
-	if concrete, ok := aliases[model]; ok {
+	if concrete, ok := aliases[normalized]; ok {
 		return concrete
 	}
-	return model // alias not mapped, pass through
+	return normalized // alias not mapped, pass through normalized
 }
 
 func MergeScionConfig(base, override *api.ScionConfig) *api.ScionConfig {

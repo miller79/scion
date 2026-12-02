@@ -162,9 +162,9 @@ func init() {
 		},
 		{
 			Name:       "lifecycle",
-			KoanfPaths: []string{"server.hub.auto_suspend_stalled", "server.hub.stalled_threshold", "server.hub.auto_suspend_idle", "server.hub.idle_suspend_after", "server.hub.soft_delete_retention", "server.hub.soft_delete_retain_files", "server.hub.start_claim_lease_ttl", "server.hub.start_max_duration", "server.hub.start_unconfirmed_hold", "server.hub.start_create_unconfirmed_hold"},
+			KoanfPaths: []string{"server.hub.auto_suspend_stalled", "server.hub.stalled_threshold", "server.hub.auto_suspend_idle", "server.hub.idle_suspend_after", "server.hub.background_liveness_cap_local", "server.hub.background_liveness_cap_reserved", "server.hub.soft_delete_retention", "server.hub.soft_delete_retain_files", "server.hub.start_claim_lease_ttl", "server.hub.start_max_duration", "server.hub.start_unconfirmed_hold", "server.hub.start_create_unconfirmed_hold"},
 			New:        func() any { return &LifecycleSettings{} },
-			Durations:  []string{"server.hub.stalled_threshold", "server.hub.idle_suspend_after", "server.hub.soft_delete_retention", "server.hub.start_claim_lease_ttl", "server.hub.start_max_duration", "server.hub.start_unconfirmed_hold", "server.hub.start_create_unconfirmed_hold"},
+			Durations:  []string{"server.hub.stalled_threshold", "server.hub.idle_suspend_after", "server.hub.background_liveness_cap_local", "server.hub.background_liveness_cap_reserved", "server.hub.soft_delete_retention", "server.hub.start_claim_lease_ttl", "server.hub.start_max_duration", "server.hub.start_unconfirmed_hold", "server.hub.start_create_unconfirmed_hold"},
 		},
 		{
 			// maintenance is durable via DB but has no settings.yaml representation.
@@ -200,10 +200,11 @@ func init() {
 				"telemetry.filter.sampling", "telemetry.filter.sampling.default", "telemetry.filter.sampling.rates",
 				"telemetry.retention", "telemetry.retention.usage_events_days", "telemetry.retention.hourly_rollups_days",
 				"telemetry.retention.daily_rollups_days", "telemetry.retention.scope_counters_days",
+				"telemetry.retention.group_rollups_days", "telemetry.retention.budget_state_days",
 				"telemetry.retention.meter_health_days", "telemetry.retention.sweep_interval", "telemetry.retention.batch_size",
 				"telemetry.resource",
 			},
-			DBOnlyKeys:      []string{"telemetry.enforced"},
+			DBOnlyKeys:      []string{"telemetry.enforced", "telemetry.trajectory", "telemetry.trajectory.allow_project_opt_out"},
 			New:             func() any { return &TelemetrySettings{} },
 			NestedDurations: []string{"telemetry.cloud.batch.timeout", "telemetry.hub.report_interval", "telemetry.retention.sweep_interval"},
 		},
@@ -254,6 +255,12 @@ func init() {
 			KoanfPaths: []string{
 				config.HubUploadsMaxAttachmentSizeKey,
 				config.HubUploadsMaxWorkspaceFileSizeKey,
+				config.HubUploadsChunkBytesKey,
+				config.HubUploadsSessionIdleTTLKey,
+				config.HubUploadsSessionMaxLifetimeKey,
+				config.HubUploadsMaxSessionsPerUserKey,
+				config.HubUploadsMaxPendingBytesPerUserKey,
+				config.HubUploadsMaxPendingBytesHubKey,
 			},
 			New: func() any { return &UploadsSettings{} },
 		},
@@ -278,7 +285,7 @@ func init() {
 				"default_max_turns", "default_max_model_calls",
 				"default_max_duration", "default_resources",
 				"default_model", "default_thinking_level",
-				"default_max_agent_role", "default_agent_role",
+				"default_max_agent_role", "default_agent_role", "default_installation_agent_role",
 				"default_runtime_broker",
 				"default_timezone",
 				"default_gcp_identity_mode",
@@ -301,11 +308,26 @@ func init() {
 				"server.github_app.webhooks_enabled", "server.github_app.installation_url",
 				"server.github_app.private_key_path", "server.github_app.app_slug",
 				"server.github_app.command_mention_aliases",
+				"server.github_app.extra_repos_policy",
 			},
 			New: func() any { return &GitHubAppSettings{} },
 			// The agent dispatcher sets up its GitHub App token minter at
 			// startup, and only when an app_id is configured then.
 			RestartRequired: []string{"server.github_app.app_id"},
+		},
+		{
+			Name: "jira",
+			KoanfPaths: []string{
+				"server.jira",
+				"server.jira.site_url",
+				"server.jira.cloud_id",
+				"server.jira.webhooks_enabled",
+				"server.jira.mcp_enabled",
+				"server.jira.mcp_url",
+				"server.jira.api_base_url",
+				"server.jira.auth_url",
+			},
+			New: func() any { return &JiraSettings{} },
 		},
 		{
 			Name:       "notifications",
@@ -589,16 +611,18 @@ func compileSchemas() {
 		"lifecycle": {
 			"type": "object",
 			"properties": map[string]interface{}{
-				"auto_suspend_stalled":          getSchemaProperty(root, "server", "hub", "auto_suspend_stalled"),
-				"stalled_threshold":             getSchemaProperty(root, "server", "hub", "stalled_threshold"),
-				"auto_suspend_idle":             getSchemaProperty(root, "server", "hub", "auto_suspend_idle"),
-				"idle_suspend_after":            getSchemaProperty(root, "server", "hub", "idle_suspend_after"),
-				"soft_delete_retention":         getSchemaProperty(root, "server", "hub", "soft_delete_retention"),
-				"soft_delete_retain_files":      getSchemaProperty(root, "server", "hub", "soft_delete_retain_files"),
-				"start_claim_lease_ttl":         getSchemaProperty(root, "server", "hub", "start_claim_lease_ttl"),
-				"start_max_duration":            getSchemaProperty(root, "server", "hub", "start_max_duration"),
-				"start_unconfirmed_hold":        getSchemaProperty(root, "server", "hub", "start_unconfirmed_hold"),
-				"start_create_unconfirmed_hold": getSchemaProperty(root, "server", "hub", "start_create_unconfirmed_hold"),
+				"auto_suspend_stalled":             getSchemaProperty(root, "server", "hub", "auto_suspend_stalled"),
+				"stalled_threshold":                getSchemaProperty(root, "server", "hub", "stalled_threshold"),
+				"auto_suspend_idle":                getSchemaProperty(root, "server", "hub", "auto_suspend_idle"),
+				"idle_suspend_after":               getSchemaProperty(root, "server", "hub", "idle_suspend_after"),
+				"background_liveness_cap_local":    getSchemaProperty(root, "server", "hub", "background_liveness_cap_local"),
+				"background_liveness_cap_reserved": getSchemaProperty(root, "server", "hub", "background_liveness_cap_reserved"),
+				"soft_delete_retention":            getSchemaProperty(root, "server", "hub", "soft_delete_retention"),
+				"soft_delete_retain_files":         getSchemaProperty(root, "server", "hub", "soft_delete_retain_files"),
+				"start_claim_lease_ttl":            getSchemaProperty(root, "server", "hub", "start_claim_lease_ttl"),
+				"start_max_duration":               getSchemaProperty(root, "server", "hub", "start_max_duration"),
+				"start_unconfirmed_hold":           getSchemaProperty(root, "server", "hub", "start_unconfirmed_hold"),
+				"start_create_unconfirmed_hold":    getSchemaProperty(root, "server", "hub", "start_create_unconfirmed_hold"),
 			},
 			"additionalProperties": false,
 		},
@@ -739,6 +763,7 @@ func compileSchemas() {
 				"default_thinking_level":                  getSchemaProperty(root, "default_thinking_level"),
 				"default_max_agent_role":                  getSchemaProperty(root, "default_max_agent_role"),
 				"default_agent_role":                      getSchemaProperty(root, "default_agent_role"),
+				"default_installation_agent_role":         getSchemaProperty(root, "default_installation_agent_role"),
 				"default_runtime_broker":                  getSchemaProperty(root, "default_runtime_broker"),
 				"default_timezone":                        getSchemaProperty(root, "default_timezone"),
 				"default_gcp_identity_mode":               getSchemaProperty(root, "default_gcp_identity_mode"),
@@ -760,7 +785,10 @@ func compileSchemas() {
 		},
 		// github_app omits private_key and webhook_secret: secret material
 		// stays in the secret backend and is never stored in the DB section.
-		"github_app":       withoutProperties(schemaObject(getSchemaProperty(root, "server", "github_app")), "private_key", "webhook_secret"),
+		"github_app": withoutProperties(schemaObject(getSchemaProperty(root, "server", "github_app")), "private_key", "webhook_secret"),
+		// jira has no secret fields; strip known secret names defensively so
+		// secret material can never surface through opsettings reads or exports.
+		"jira":             withoutProperties(schemaObject(getSchemaProperty(root, "server", "jira")), "webhook_secret", "client_secret", "mcp_api_key", "mcp_read_api_key"),
 		"notifications":    buildNotificationsSchema(),
 		"project_defaults": schemaObject(getSchemaProperty(root, "project_defaults")),
 		// runtimes: map-of-objects — keys are runtime names, values are
@@ -1141,13 +1169,24 @@ func buildTelemetrySchema(defs map[string]interface{}) map[string]interface{} {
 			cloned[k] = v
 		}
 		if props, ok := tc["properties"].(map[string]interface{}); ok {
-			clonedProps := make(map[string]interface{}, len(props)+1)
+			clonedProps := make(map[string]interface{}, len(props)+2)
 			for k, v := range props {
 				clonedProps[k] = v
 			}
 			clonedProps["enforced"] = map[string]interface{}{
 				"type":        "boolean",
 				"description": "Make telemetry mandatory for every agent this hub dispatches. Requires enabled=true.",
+			}
+			clonedProps["trajectory"] = map[string]interface{}{
+				"type":        "object",
+				"description": "Hub-level Track 2 trajectory capture policy settings.",
+				"properties": map[string]interface{}{
+					"allow_project_opt_out": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Allow projects to lower telemetry.trajectory.capture to metadata_only or off. Defaults to true.",
+					},
+				},
+				"additionalProperties": false,
 			}
 			cloned["properties"] = clonedProps
 		}
@@ -1204,7 +1243,7 @@ func ValidateSchema(section string, doc json.RawMessage) []config.ValidationErro
 
 	err := sec.Schema.Validate(parsed)
 	if err != nil {
-		return extractValidationErrors(err)
+		return config.ExtractValidationErrors(err)
 	}
 	return nil
 }
@@ -1248,18 +1287,7 @@ func validateCrossField(section string, doc json.RawMessage) []config.Validation
 		}
 		return errs
 	case UploadsSectionName:
-		var us UploadsSettings
-		if err := json.Unmarshal(doc, &us); err != nil {
-			return []config.ValidationError{{Message: fmt.Sprintf("invalid uploads JSON: %v", err)}}
-		}
-		var cfg config.HubUploadsConfig
-		if us.MaxAttachmentSize != nil {
-			cfg.MaxAttachmentSize = *us.MaxAttachmentSize
-		}
-		if us.MaxWorkspaceFileSize != nil {
-			cfg.MaxWorkspaceFileSize = *us.MaxWorkspaceFileSize
-		}
-		if err := cfg.Validate(); err != nil {
+		if _, err := ParseUploadsDoc(doc); err != nil {
 			return []config.ValidationError{{Message: err.Error()}}
 		}
 		return nil
@@ -1278,31 +1306,14 @@ func validateCrossField(section string, doc json.RawMessage) []config.Validation
 			return []config.ValidationError{{Path: "enforced", Message: err.Error()}}
 		}
 		return nil
+	case "jira":
+		var js JiraSettings
+		if err := json.Unmarshal(doc, &js); err != nil {
+			// ValidateSchema already reported any JSON or field-type error.
+			return nil
+		}
+		return js.Validate()
 	default:
 		return nil
 	}
-}
-
-func extractValidationErrors(err error) []config.ValidationError {
-	ve, ok := err.(*jsonschema.ValidationError)
-	if !ok {
-		return []config.ValidationError{{Message: err.Error()}}
-	}
-	basic := ve.BasicOutput()
-	return collectBasicErrors(basic)
-}
-
-func collectBasicErrors(unit *jsonschema.OutputUnit) []config.ValidationError {
-	var result []config.ValidationError
-	if unit.Error != nil {
-		path := strings.TrimPrefix(unit.InstanceLocation, "/")
-		result = append(result, config.ValidationError{
-			Path:    path,
-			Message: unit.Error.String(),
-		})
-	}
-	for i := range unit.Errors {
-		result = append(result, collectBasicErrors(&unit.Errors[i])...)
-	}
-	return result
 }

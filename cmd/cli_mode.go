@@ -63,14 +63,14 @@ func warnRemovedMode(source string) {
 // ptone/scion#8962): GET /api/v1/users/me/inbox/summary refuses agent
 // identities, and agents already have scion decisions and scion notifications.
 //
-// Deliberately absent: "label". Human-mode only (ptone/scion#9521): agent
-// identities are refused label edits on the Hub, and only human callers with
-// agent.update may curate agent labels.
+// Deliberately absent: "login". Human-mode only (ptone/scion#9744): top-level
+// alias for 'scion hub auth login', which performs interactive user OAuth.
 var agentAllowed = map[string]bool{
 	"create":                      true,
 	"delete":                      true,
 	"expose":                      true, // acts only as the calling agent (ptone/scion#4728)
 	"keys":                        true,
+	"label":                       true, // direct children only, non-reserved keys; Hub enforces (ptone/scion#9867)
 	"list":                        true,
 	"logs":                        true,
 	"look":                        true,
@@ -82,6 +82,7 @@ var agentAllowed = map[string]bool{
 	"suspend":                     true,
 	"unexpose":                    true, // acts only as the calling agent (ptone/scion#4728)
 	"usage":                       true, // own project or own agent usage; Hub enforces scope (ptone/scion#9239)
+	"usage.budgets":               true, // own project token budgets; Hub enforces scope (ptone/scion#9240); usage.budgets.override is deliberately absent (human/admin only)
 	"version":                     true,
 	"whoami":                      true,
 	"global-flags":                true,
@@ -163,33 +164,48 @@ var agentAllowed = map[string]bool{
 	// (add, mint, verify, remove) and list stay out (ptone, ptone/scion#4018).
 	"project.service-accounts":      true,
 	"project.service-accounts.show": true,
-	"set-message-mode":              true,
-	"conversation":                  true,
-	"conversation.list":             true,
-	"conversation.messages":         true,
-	"conversation.get":              true,
-	"conversation.get-message":      true,
-	"conversation.create":           true,
-	"conversation.set-default":      true,
-	"conversation.participants":     true,
-	"conversation.join":             true,
-	"conversation.leave":            true,
-	"conversation.catch-up":         true,
-	"artifact":                      true,
-	"artifact.publish":              true,
-	"artifact.get":                  true,
-	"artifact.versions":             true,
-	"artifact.list":                 true,
-	"artifact.view":                 true,
-	"artifact.comments":             true,
-	"artifact.review-requests":      true,
+	// Read-only GitHub App status for the project (ptone/scion#9327, #9336).
+	// project.github.bind, unbind, permissions.set/reset, and repos.add/remove
+	// are deliberately absent: mutating GitHub integration settings is a
+	// human/admin operation.
+	"project.github":             true,
+	"project.github.status":      true,
+	"project.github.permissions": true,
+	"project.github.repos":       true,
+	"project.github.repos.list":  true,
+
+	// project.git-key.generate, set, remove, and pin-host are deliberately absent:
+	// project SSH key and known_hosts mutations require a human project admin
+	// (ptone/scion#1421, D8). Only read-only public metadata (show) is agent-allowed.
+	"project.git-key":           true,
+	"project.git-key.show":      true,
+	"set-message-mode":          true,
+	"conversation":              true,
+	"conversation.list":         true,
+	"conversation.messages":     true,
+	"conversation.get":          true,
+	"conversation.get-message":  true,
+	"conversation.create":       true,
+	"conversation.set-default":  true,
+	"conversation.participants": true,
+	"conversation.join":         true,
+	"conversation.leave":        true,
+	"conversation.catch-up":     true,
+	"artifact":                  true,
+	"artifact.publish":          true,
+	"artifact.get":              true,
+	"artifact.versions":         true,
+	"artifact.list":             true,
+	"artifact.view":             true,
+	"artifact.comments":         true,
+	"artifact.request-review":   true,
+	"artifact.review-requests":  true,
 	// artifact share, artifact grants, artifact transfer and artifact delete
 	// are human-only and deliberately absent (ptone/scion#4529, ptone/scion#4579,
 	// ptone/scion#9337): agents may not share, transfer or delete artifacts, or
 	// manage their grants.
-	// artifact request-review and artifact dismiss-review are also human-only
-	// in Phase 1 (ptone/scion#9306): agents are never requested reviewers, and
-	// agent requesters arrive in Phase 4.
+	// artifact dismiss-review is human-only: agents are never requested reviewers
+	// (ptone/scion#9296).
 	// Target-hub profiles and test identities (ptone/scion#4240).
 	// These run in agent mode only against a target-hub profile whose
 	// endpoint is not the agent's own hub; the run-time refusal is in
@@ -260,15 +276,16 @@ var agentAllowed = map[string]bool{
 
 	// Event triggers and webhook endpoints (ptone/scion#8028, Stage 1 §12):
 	// Hub routes enforce hub.triggers and caller-scoped ownership for agents.
-	"trigger":         true,
-	"trigger.create":  true,
-	"trigger.get":     true,
-	"trigger.list":    true,
-	"trigger.delete":  true,
-	"trigger.pause":   true,
-	"trigger.resume":  true,
-	"trigger.render":  true,
-	"trigger.history": true,
+	"trigger":          true,
+	"trigger.create":   true,
+	"trigger.get":      true,
+	"trigger.list":     true,
+	"trigger.delete":   true,
+	"trigger.pause":    true,
+	"trigger.resume":   true,
+	"trigger.render":   true,
+	"trigger.simulate": true,
+	"trigger.history":  true,
 	// trigger.update is deliberately absent: agent callers cannot PATCH
 	// trigger definitions (agentTriggerEditAllowed = false).
 	"trigger.event":                 true,
@@ -299,6 +316,11 @@ var agentAllowed = map[string]bool{
 	"message-policy":      true,
 	"message-policy.list": true,
 	"message-policy.get":  true,
+
+	// Standalone System One evaluation (ptone/scion#10138, D7(a)):
+	// Hub enforces hub.system_one_evaluate, project opt-in, and project isolation.
+	"system-one":          true,
+	"system-one.evaluate": true,
 }
 
 // resolveMode determines the active CLI mode from environment and settings.

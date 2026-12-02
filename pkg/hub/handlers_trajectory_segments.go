@@ -25,13 +25,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
@@ -53,6 +57,17 @@ const (
 	trajectoryUploadURLMaxClockSkew = time.Minute
 
 	trajectoryContentTypeGzip = "application/gzip"
+
+	// trajectoryMetadataFieldMaxLen bounds client-supplied provenance/metadata
+	// fields (session_id, origin_hub_id) persisted into the DB row and manifest.
+	trajectoryMetadataFieldMaxLen = 256
+)
+
+var (
+	errTrajectoryUploadSizeMismatch = errors.New("uploaded size does not match expected compressed_size")
+	errTrajectoryUploadHashMismatch = errors.New("uploaded compressed_sha256 does not match prepared segment")
+	errTrajectoryObjectNotFound     = errors.New("segment object not found")
+	errTrajectoryObjectConflict     = errors.New("segment object content mismatch")
 )
 
 func (s *Server) maxTrajectorySegmentRawBytes() int64 {
@@ -69,6 +84,23 @@ func (s *Server) maxTrajectoryRunRawBytes() int64 {
 	return telemetrycontract.DefaultTrajectoryMaxRunRawBytes
 }
 
+func (s *Server) maxTrajectoryRunSegments() int64 {
+	if s.trajectoryMaxRunSegments > 0 {
+		return s.trajectoryMaxRunSegments
+	}
+	return telemetrycontract.DefaultTrajectoryMaxRunSegments
+}
+
+// maxTrajectoryCompressedSizeForRaw returns a generous deflate/gzip worst-case
+// upper bound for compressed_size given rawSize. RFC 1951 stored blocks add 5
+// bytes per 65,535 bytes (~0.008%) plus 18 bytes of RFC 1952 gzip framing;
+// rawSize + rawSize/1000 + 1024 leaves comfortable headroom for standard gzip
+// output at every size while rejecting padded or arbitrary multi-MiB blobs
+// attached to tiny raw ranges.
+func maxTrajectoryCompressedSizeForRaw(rawSize int64) int64 {
+	return rawSize + rawSize/1000 + 1024
+}
+
 func (s *Server) trajectoryPrepareTTLDuration() time.Duration {
 	if s.trajectoryPrepareTTL > 0 {
 		return s.trajectoryPrepareTTL
@@ -83,14 +115,62 @@ func (s *Server) trajectoryUploadURLTTLDuration() time.Duration {
 	return telemetrycontract.DefaultTrajectoryUploadURLExpiry
 }
 
+// trajectoryAllowProjectOptOut reports whether projects are permitted to lower
+// telemetry.trajectory.capture below "full". Defaults to true when unset or
+// when experiment tokenomics.trajectory_capture is off. Single reader across
+// the Hub.
+func (s *Server) trajectoryAllowProjectOptOut() bool {
+	if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+		return true
+	}
+	s.mu.RLock()
+	allow := s.config.TrajectoryAllowProjectOptOut
+	s.mu.RUnlock()
+	if allow == nil {
+		return true
+	}
+	return *allow
+}
+
+// writeTrajectoryCaptureExperimentDisabled writes the 412 experiment_disabled
+// refusal when saving a trajectory capture policy setting while experiment
+// tokenomics.trajectory_capture is off.
+func writeTrajectoryCaptureExperimentDisabled(w http.ResponseWriter, field string) {
+	writeError(w, http.StatusPreconditionFailed, ErrCodeExperimentDisabled,
+		field+" is not enabled on this Hub (experiment "+experiments.TokenomicsTrajectoryCapture+" is off)",
+		map[string]interface{}{
+			"experiment": experiments.TokenomicsTrajectoryCapture,
+			"field":      field,
+		})
+}
+
+// resolveTrajectoryCapturePolicy resolves the effective Track 2 capture policy
+// for project along with whether it is enforced by the Hub opt-out lock.
+//
+// Precedence:
+//  1. When the Hub opt-out lock is active (telemetry.trajectory.allow_project_opt_out == false),
+//     the effective policy is always "full" with EnforcedByHub = true, regardless
+//     of any stored project setting.
+//  2. Otherwise, if the project has a valid stored projectSettingTrajectoryCapture
+//     annotation ("full", "metadata_only", or "off"), that policy is effective
+//     with EnforcedByHub = false.
+//  3. Otherwise (unset or invalid), the effective policy defaults to "full"
+//     with EnforcedByHub = false.
+func (s *Server) resolveTrajectoryCapturePolicy(_ context.Context, project *store.Project) telemetrycontract.TrajectoryCapturePolicyStatus {
+	var annotation string
+	if project != nil && project.Annotations != nil {
+		annotation = project.Annotations[projectSettingTrajectoryCapture]
+	}
+	return telemetrycontract.ResolveTrajectoryCapturePolicy(s.trajectoryAllowProjectOptOut(), annotation)
+}
+
 // effectiveTrajectoryCapturePolicy returns the effective Track 2 capture policy
-// for project ("full", "metadata_only", or "off"). In P5 wave 1 this defaults
-// to "full"; a later slice wires project settings and the Hub opt-out lock.
+// for project ("full", "metadata_only", or "off").
 func (s *Server) effectiveTrajectoryCapturePolicy(ctx context.Context, project *store.Project) string {
 	if s.trajectoryCapturePolicyOverride != nil {
 		return s.trajectoryCapturePolicyOverride(ctx, project)
 	}
-	return telemetrycontract.TrajectoryCapturePolicyFull
+	return s.resolveTrajectoryCapturePolicy(ctx, project).Policy
 }
 
 // isValidHexSHA256 reports whether s is a 64-character lowercase hex SHA-256 digest.
@@ -226,6 +306,48 @@ func (s *Server) resolveTrajectoryRunAttribution(ctx context.Context, agent *sto
 	return attr, nil
 }
 
+// authenticateBrokerTrajectoryAgent validates experiment gating, broker HMAC
+// identity matching {bid}, agent existence (including mid-delete and
+// soft-deleted agents), and owning broker match (agent.RuntimeBrokerID == {bid})
+// per P6.1 contract §2–§3.
+func (s *Server) authenticateBrokerTrajectoryAgent(w http.ResponseWriter, r *http.Request, allowedMethod, brokerID, agentID string) (*store.Agent, bool) {
+	if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+		NotFound(w, "route")
+		return nil, false
+	}
+	if r.Method != allowedMethod {
+		MethodNotAllowed(w, allowedMethod)
+		return nil, false
+	}
+
+	ctx := r.Context()
+	brokerIdent := GetBrokerIdentityFromContext(ctx)
+	if brokerIdent == nil {
+		Unauthorized(w)
+		return nil, false
+	}
+	if brokerIdent.BrokerID() != brokerID {
+		Forbidden(w)
+		return nil, false
+	}
+
+	agent, err := s.store.GetAgent(ctx, agentID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return nil, false
+	}
+	if agent == nil {
+		NotFound(w, "Agent")
+		return nil, false
+	}
+	if agent.RuntimeBrokerID != brokerID {
+		writeError(w, http.StatusForbidden, ErrCodeForbidden,
+			"Broker does not own target agent", nil)
+		return nil, false
+	}
+	return agent, true
+}
+
 // handleAgentTrajectorySegmentsPrepare serves
 // POST /api/v1/agents/{id}/trajectory/segments:prepare.
 func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *http.Request, id string) {
@@ -262,6 +384,35 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 		NotFound(w, "Agent")
 		return
 	}
+
+	s.prepareTrajectorySegmentCore(w, r, agent, trajectoryPrepareCaller{
+		uploadSource: telemetrycontract.TrajectoryUploadSourceAgent,
+		tokenRunID:   presentedAgentTokenRunID(ctx),
+	})
+}
+
+// handleBrokerTrajectorySegmentsPrepare serves
+// POST /api/v1/brokers/{bid}/agents/{id}/trajectory/segments:prepare.
+func (s *Server) handleBrokerTrajectorySegmentsPrepare(w http.ResponseWriter, r *http.Request, brokerID, agentID string) {
+	agent, ok := s.authenticateBrokerTrajectoryAgent(w, r, http.MethodPost, brokerID, agentID)
+	if !ok {
+		return
+	}
+	s.prepareTrajectorySegmentCore(w, r, agent, trajectoryPrepareCaller{
+		brokerID:     brokerID,
+		uploadSource: telemetrycontract.TrajectoryUploadSourceBrokerHarvest,
+	})
+}
+
+type trajectoryPrepareCaller struct {
+	brokerID     string
+	uploadSource string
+	tokenRunID   string
+}
+
+func (s *Server) prepareTrajectorySegmentCore(w http.ResponseWriter, r *http.Request, agent *store.Agent, caller trajectoryPrepareCaller) {
+	ctx := r.Context()
+	id := agent.ID
 
 	project, err := s.store.GetProject(ctx, agent.ProjectID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -325,14 +476,44 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 		return
 	}
 
-	attr, err := s.resolveTrajectoryRunAttribution(ctx, agent, presentedAgentTokenRunID(ctx))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	var attr *store.RunAttribution
+	if caller.brokerID != "" {
+		runID := strings.TrimSpace(req.RunID)
+		if runID == "" {
 			writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
-				"unable to resolve run attribution for agent", nil)
+				"run_id is required", map[string]interface{}{"reason": "run_mismatch"})
 			return
 		}
-		writeErrorFromErr(w, err, "")
+		attr, err = s.store.GetRunAttribution(ctx, runID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+					"run_id does not match a known run for this agent", map[string]interface{}{"reason": "run_mismatch"})
+				return
+			}
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if attr == nil || attr.AgentID != agent.ID {
+			writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+				"run_id does not match a known run for this agent", map[string]interface{}{"reason": "run_mismatch"})
+			return
+		}
+	} else {
+		attr, err = s.resolveTrajectoryRunAttribution(ctx, agent, caller.tokenRunID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+					"unable to resolve run attribution for agent", nil)
+				return
+			}
+			writeErrorFromErr(w, err, "")
+			return
+		}
+	}
+	if err := validateTrajectoryPrepareHarness(req.Harness, attr); err != nil {
+		writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+			err.Error(), map[string]any{"reason": "harness_mismatch"})
 		return
 	}
 
@@ -347,6 +528,16 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 	originHubID := strings.TrimSpace(req.OriginHubID)
 	if originHubID == "" {
 		originHubID = hubID
+	}
+
+	// Best-effort, first-writer-wins recording of optional harness_version into
+	// run_attribution.harness_build via a conditional UPDATE safe across
+	// concurrent replicas. A transient store failure must not block the upload.
+	if req.HarnessVersion != "" && (attr.HarnessBuild == nil || *attr.HarnessBuild == "") {
+		if err := s.store.SetRunAttributionHarnessBuildIfUnset(ctx, attr.RunID, req.HarnessVersion); err != nil {
+			slog.WarnContext(ctx, "trajectory segment prepare: failed to record harness_version on run_attribution",
+				"agent_id", id, "run_id", attr.RunID, "error", err)
+		}
 	}
 
 	// Check existing segment first so idempotent replays of already-committed
@@ -365,7 +556,11 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 		return
 	}
 	if existing != nil && existing.Status == telemetrycontract.TrajectorySegmentStatusCommitted {
-		if existing.RawSHA256 == req.RawSHA256 && existing.ByteEnd == req.ByteEnd {
+		if existing.RawSHA256 == req.RawSHA256 &&
+			existing.ByteEnd == req.ByteEnd &&
+			equalOptionalInt64(existing.ArtifactSize, req.ArtifactSize) &&
+			existing.ArtifactSHA256 == req.ArtifactSHA256 &&
+			existing.SnapshotMethod == req.SnapshotMethod {
 			writeJSON(w, http.StatusOK, telemetrycontract.TrajectorySegmentPrepareResponse{
 				SegmentID:  existing.ID,
 				State:      telemetrycontract.TrajectorySegmentStateCommitted,
@@ -378,21 +573,101 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 		return
 	}
 
+	// For snapshot/export kinds, every segment of a generation must agree on
+	// artifact_size, artifact_sha256, and snapshot_method so downstream
+	// converters can unambiguously verify completeness from manifests alone.
+	if req.ArtifactKind == telemetrycontract.TrajectoryArtifactKindSnapshot ||
+		req.ArtifactKind == telemetrycontract.TrajectoryArtifactKindExport {
+		genSeg, gerr := s.store.GetTrajectorySegmentForGeneration(
+			ctx, attr.AgentID, attr.RunID, req.Harness, req.NativeRelativePath, req.Generation,
+		)
+		if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+			writeErrorFromErr(w, gerr, "")
+			return
+		}
+		if genSeg != nil && (existing == nil || genSeg.ID != existing.ID) {
+			if !equalOptionalInt64(genSeg.ArtifactSize, req.ArtifactSize) ||
+				genSeg.ArtifactSHA256 != req.ArtifactSHA256 ||
+				genSeg.SnapshotMethod != req.SnapshotMethod {
+				writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+					"artifact_size, artifact_sha256, and snapshot_method must match existing segments of the same generation", nil)
+				return
+			}
+		}
+	}
+
+	// If a pending row already exists and the re-prepare changes content
+	// (hashes, compressed_size, byte_end, incomplete_tail, or snapshot metadata),
+	// verify no object has been uploaded at the immutable ObjectPath yet. Once an
+	// object exists at ObjectPath, it can never be overwritten or committed with
+	// different content, and refreshing the pending row to smaller values would
+	// shrink its apparent size while leaving the uploaded object behind.
+	// Same-content re-prepares (e.g. lost-ACK replays) remain idempotent, and
+	// probes that prepared without uploading can still refresh freely.
+	if existing != nil && existing.Status == telemetrycontract.TrajectorySegmentStatusPending {
+		contentChanged := existing.RawSHA256 != req.RawSHA256 ||
+			existing.CompressedSHA256 != req.CompressedSHA256 ||
+			existing.CompressedSize != req.CompressedSize ||
+			existing.ByteEnd != req.ByteEnd ||
+			existing.IncompleteTail != req.IncompleteTail ||
+			!equalOptionalInt64(existing.ArtifactSize, req.ArtifactSize) ||
+			existing.ArtifactSHA256 != req.ArtifactSHA256 ||
+			existing.SnapshotMethod != req.SnapshotMethod
+		if contentChanged {
+			exists, existsErr := stor.Exists(ctx, existing.ObjectPath)
+			if existsErr != nil {
+				slog.ErrorContext(ctx, "trajectory segment prepare: failed to check existing object",
+					"agent_id", id, "segment_id", existing.ID, "error", existsErr)
+				RuntimeError(w, "Failed to verify existing trajectory segment object")
+				return
+			}
+			if exists {
+				writeError(w, http.StatusConflict, telemetrycontract.TrajectoryErrSegmentConflict,
+					"segment object already exists; cannot change content of pending segment", nil)
+				return
+			}
+		}
+	}
+
 	excludeID := ""
+	chargedBytes := max(rawSize, req.CompressedSize)
 	if existing != nil {
 		excludeID = existing.ID
+		// Maintain monotonic per-row high-water charge across pending refreshes.
+		chargedBytes = max(chargedBytes, existing.ChargedBytes, existing.ByteEnd-existing.ByteStart, existing.CompressedSize)
 	}
-	// Enforce per-run raw byte cap. Note: this check-then-insert accounting is
-	// not serialized per run in wave 1, so concurrent prepares for the same run
-	// can overshoot maxTrajectoryRunRawBytes by up to concurrency * maxSegmentRawBytes.
-	usedRunRaw, err := s.store.SumTrajectoryRunRawBytes(ctx, attr.AgentID, attr.RunID, excludeID, now)
+	// Enforce per-run byte and segment-row caps across all committed and pending
+	// rows (including expired pending rows). Each row is charged its monotonic
+	// high-water MAX(charged_bytes, byte_end - byte_start, compressed_size) so
+	// orphaned uncommitted objects cannot bypass the storage bound by declaring
+	// a tiny raw range with a larger compressed payload or by re-preparing to a
+	// smaller size, and the per-run row cap prevents tiny segments from
+	// inflating the database. No retention sweep exists in P5, so pending charges
+	// persist for the lifetime of the run. Re-prepares of the same identity
+	// (retries or repeated capture probes) reuse the existing row and exclude it
+	// via excludeID; a successful capture probe followed by a client rebaseline
+	// past that range leaves one uncommitted row per refusal->accept cycle.
+	// Note: this check-then-insert accounting is not serialized per run in
+	// wave 1, so concurrent prepares for the same run can overshoot
+	// maxTrajectoryRunRawBytes by up to concurrency * maxSegmentRawBytes.
+	usedRunBytes, err := s.store.SumTrajectoryRunRawBytes(ctx, attr.AgentID, attr.RunID, excludeID)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
 	}
-	if usedRunRaw+rawSize > s.maxTrajectoryRunRawBytes() {
+	if usedRunBytes+chargedBytes > s.maxTrajectoryRunRawBytes() {
 		writeError(w, http.StatusRequestEntityTooLarge, telemetrycontract.TrajectoryErrRunCapExceeded,
-			fmt.Sprintf("run raw trajectory cap of %d bytes exceeded", s.maxTrajectoryRunRawBytes()), nil)
+			fmt.Sprintf("run trajectory cap of %d bytes exceeded", s.maxTrajectoryRunRawBytes()), nil)
+		return
+	}
+	usedRunSegments, err := s.store.CountTrajectoryRunSegments(ctx, attr.AgentID, attr.RunID, excludeID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	if usedRunSegments+1 > s.maxTrajectoryRunSegments() {
+		writeError(w, http.StatusRequestEntityTooLarge, telemetrycontract.TrajectoryErrRunCapExceeded,
+			fmt.Sprintf("run trajectory segment count cap of %d exceeded", s.maxTrajectoryRunSegments()), nil)
 		return
 	}
 
@@ -415,9 +690,14 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 		ByteEnd:            req.ByteEnd,
 		RawSHA256:          req.RawSHA256,
 		CompressedSize:     req.CompressedSize,
+		ChargedBytes:       chargedBytes,
 		CompressedSHA256:   req.CompressedSHA256,
 		IncompleteTail:     req.IncompleteTail,
 		SessionID:          req.SessionID,
+		ArtifactSize:       copyOptionalInt64(req.ArtifactSize),
+		ArtifactSHA256:     req.ArtifactSHA256,
+		SnapshotMethod:     req.SnapshotMethod,
+		UploadSource:       caller.uploadSource,
 		ObjectPath:         objectPath,
 		Status:             telemetrycontract.TrajectorySegmentStatusPending,
 		NormalizeStatus:    telemetrycontract.TrajectoryNormalizeStatusPending,
@@ -443,7 +723,7 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 		return
 	}
 
-	uploadInst, err := s.buildTrajectoryUploadInstruction(ctx, r, stor, seg, now)
+	uploadInst, err := s.buildTrajectoryUploadInstruction(ctx, r, stor, seg, caller.brokerID, now)
 	if err != nil {
 		slog.ErrorContext(ctx, "trajectory segment prepare: failed to issue upload URL",
 			"agent_id", seg.AgentID, "segment_id", seg.ID, "provider", stor.Provider(), "error", err)
@@ -459,15 +739,29 @@ func (s *Server) handleAgentTrajectorySegmentsPrepare(w http.ResponseWriter, r *
 	})
 }
 
-func validateTrajectoryPrepareRequest(req *telemetrycontract.TrajectorySegmentPrepareRequest) error {
-	if req.Harness != "claude" {
-		return fmt.Errorf("unsupported harness %q", req.Harness)
+// validateTrajectoryPrepareHarness binds req.Harness to the run's recorded
+// harness on run_attribution.harness. If the run's harness is known (non-empty)
+// and differs from reqHarness, prepare rejects the request with 400
+// invalid_segment (reason: harness_mismatch). When run_attribution.harness is
+// empty/unknown, existing behaviour is preserved.
+func validateTrajectoryPrepareHarness(reqHarness string, attr *store.RunAttribution) error {
+	if attr == nil {
+		return nil
 	}
-	if err := telemetrycontract.ValidateTrajectoryRelativePath(req.Harness, req.NativeRelativePath); err != nil {
+	recorded := strings.TrimSpace(attr.Harness)
+	if recorded == "" || recorded == reqHarness {
+		return nil
+	}
+	return fmt.Errorf("harness_mismatch: request harness %q does not match run attribution harness %q", reqHarness, recorded)
+}
+
+func validateTrajectoryPrepareRequest(req *telemetrycontract.TrajectorySegmentPrepareRequest) error {
+	rule, err := telemetrycontract.MatchTrajectoryArtifactRule(req.Harness, req.NativeRelativePath)
+	if err != nil {
 		return err
 	}
-	if req.ArtifactKind != telemetrycontract.TrajectoryArtifactKindJSONLAppend {
-		return fmt.Errorf("unsupported artifact_kind %q", req.ArtifactKind)
+	if req.ArtifactKind != rule.Kind {
+		return fmt.Errorf("artifact_kind %q does not match rule kind %q", req.ArtifactKind, rule.Kind)
 	}
 	if req.ContentEncoding != telemetrycontract.TrajectoryContentEncodingGzip {
 		return fmt.Errorf("unsupported content_encoding %q", req.ContentEncoding)
@@ -478,8 +772,50 @@ func validateTrajectoryPrepareRequest(req *telemetrycontract.TrajectorySegmentPr
 	if req.ByteStart < 0 || req.ByteEnd <= req.ByteStart {
 		return fmt.Errorf("invalid byte range [%d, %d)", req.ByteStart, req.ByteEnd)
 	}
+	switch req.ArtifactKind {
+	case telemetrycontract.TrajectoryArtifactKindJSONLAppend:
+		if req.ArtifactSize != nil {
+			return fmt.Errorf("artifact_size is not allowed for artifact_kind %q", req.ArtifactKind)
+		}
+		if req.ArtifactSHA256 != "" {
+			return fmt.Errorf("artifact_sha256 is not allowed for artifact_kind %q", req.ArtifactKind)
+		}
+		if req.SnapshotMethod != "" {
+			return fmt.Errorf("snapshot_method is not allowed for artifact_kind %q", req.ArtifactKind)
+		}
+	case telemetrycontract.TrajectoryArtifactKindSnapshot, telemetrycontract.TrajectoryArtifactKindExport:
+		if req.ArtifactSize == nil || *req.ArtifactSize <= 0 {
+			return fmt.Errorf("artifact_size must be positive for artifact_kind %q", req.ArtifactKind)
+		}
+		if req.ByteEnd > *req.ArtifactSize {
+			return fmt.Errorf("byte_end %d exceeds artifact_size %d", req.ByteEnd, *req.ArtifactSize)
+		}
+		if !isValidHexSHA256(req.ArtifactSHA256) {
+			return fmt.Errorf("artifact_sha256 must be a 64-character lowercase hex digest")
+		}
+		if req.IncompleteTail {
+			return fmt.Errorf("incomplete_tail must be false for artifact_kind %q", req.ArtifactKind)
+		}
+		if req.ArtifactKind == telemetrycontract.TrajectoryArtifactKindSnapshot {
+			if req.SnapshotMethod != "" &&
+				req.SnapshotMethod != telemetrycontract.TrajectorySnapshotMethodVacuumInto &&
+				req.SnapshotMethod != telemetrycontract.TrajectorySnapshotMethodRawCopy &&
+				req.SnapshotMethod != telemetrycontract.TrajectorySnapshotMethodRawCopyTar {
+				return fmt.Errorf("unsupported snapshot_method %q", req.SnapshotMethod)
+			}
+		} else if req.SnapshotMethod != "" {
+			return fmt.Errorf("snapshot_method is not allowed for artifact_kind %q", req.ArtifactKind)
+		}
+	default:
+		return fmt.Errorf("unsupported artifact_kind %q", req.ArtifactKind)
+	}
 	if req.CompressedSize <= 0 {
 		return fmt.Errorf("compressed_size must be positive")
+	}
+	rawSize := req.ByteEnd - req.ByteStart
+	if maxCompForRaw := maxTrajectoryCompressedSizeForRaw(rawSize); req.CompressedSize > maxCompForRaw {
+		return fmt.Errorf("compressed_size %d exceeds deflate worst-case bound %d for raw size %d",
+			req.CompressedSize, maxCompForRaw, rawSize)
 	}
 	if !isValidHexSHA256(req.RawSHA256) {
 		return fmt.Errorf("raw_sha256 must be a 64-character lowercase hex digest")
@@ -487,10 +823,46 @@ func validateTrajectoryPrepareRequest(req *telemetrycontract.TrajectorySegmentPr
 	if !isValidHexSHA256(req.CompressedSHA256) {
 		return fmt.Errorf("compressed_sha256 must be a 64-character lowercase hex digest")
 	}
-	if strings.ContainsRune(req.SessionID, 0) || strings.ContainsRune(req.OriginHubID, 0) {
-		return fmt.Errorf("fields must not contain NUL bytes")
+	if len(req.SessionID) > trajectoryMetadataFieldMaxLen {
+		return fmt.Errorf("session_id exceeds maximum length of %d bytes", trajectoryMetadataFieldMaxLen)
+	}
+	if !isPrintableTrajectoryField(req.SessionID) {
+		return fmt.Errorf("session_id must contain only printable UTF-8 characters")
+	}
+	if req.OriginHubID != "" {
+		if err := validateTrajectoryOriginHubID(req.OriginHubID); err != nil {
+			return err
+		}
+	}
+	if err := telemetrycontract.ValidateTrajectoryHarnessVersion(req.HarnessVersion); err != nil {
+		return err
 	}
 	return nil
+}
+
+// validateTrajectoryOriginHubID validates a client-supplied origin_hub_id
+// using the shared telemetrycontract hub-ID syntax validator (1..128 bytes of
+// [A-Za-z0-9._:-], excluding "." and "..", with no surrounding whitespace).
+func validateTrajectoryOriginHubID(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if err := telemetrycontract.ValidateHubID(raw); err != nil {
+		return fmt.Errorf("invalid origin_hub_id: %w", err)
+	}
+	return nil
+}
+
+func isPrintableTrajectoryField(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // buildTrajectoryUploadInstruction produces either a GCS V4 no-overwrite signed
@@ -501,6 +873,7 @@ func (s *Server) buildTrajectoryUploadInstruction(
 	r *http.Request,
 	stor storage.Storage,
 	seg *store.TrajectorySegment,
+	brokerID string,
 	now time.Time,
 ) (*telemetrycontract.TrajectorySegmentUploadInstruction, error) {
 	ttl := s.trajectoryUploadURLTTLDuration()
@@ -545,7 +918,11 @@ func (s *Server) buildTrajectoryUploadInstruction(
 	if err != nil {
 		return nil, err
 	}
-	uploadURL := s.requestBaseURL(r) + telemetrycontract.TrajectorySegmentContentAgentPath(seg.AgentID, seg.ID) + "?" + sigQuery
+	contentPath := telemetrycontract.TrajectorySegmentContentAgentPath(seg.AgentID, seg.ID)
+	if brokerID != "" {
+		contentPath = telemetrycontract.TrajectorySegmentContentBrokerPath(brokerID, seg.AgentID, seg.ID)
+	}
+	uploadURL := s.trajectoryProxyBaseURL(r) + contentPath + "?" + sigQuery
 	return &telemetrycontract.TrajectorySegmentUploadInstruction{
 		Method: http.MethodPut,
 		URL:    uploadURL,
@@ -554,6 +931,75 @@ func (s *Server) buildTrajectoryUploadInstruction(
 		},
 		ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
 	}, nil
+}
+
+// trajectoryProxyBaseURL returns the base URL for Hub-proxied trajectory
+// segment PUTs so the upload URL's scheme and host match the Hub URL the agent
+// actually called. Starting from s.requestBaseURL(r) (which honours
+// X-Forwarded-Host and X-Forwarded-Proto only when the immediate peer is in
+// server.trusted_proxies), it checks the Hub's configured candidate endpoints
+// (AgentEndpoint, HubEndpointForAgents, Public, Operator, InternalURL): if the
+// effective request host matches a candidate's host:port (normalising default
+// ports :443/:80), it returns that candidate's scheme with the exact request
+// host string (fixing TLS-terminating proxies without server.trusted_proxies
+// while matching the client's exact-Host origin check). Otherwise it returns
+// s.requestBaseURL(r), preserving broker-rewritten internal and
+// container-bridge endpoints.
+func (s *Server) trajectoryProxyBaseURL(r *http.Request) string {
+	base := s.requestBaseURL(r)
+	baseU, err := url.Parse(base)
+	reqHost := ""
+	if err == nil {
+		reqHost = strings.TrimSpace(baseU.Host)
+	}
+	if reqHost != "" {
+		endpoints := s.HubEndpoints()
+		candidates := []string{
+			s.config.AgentEndpoint,
+			s.HubEndpointFor(HubEndpointForAgents),
+			endpoints.Public,
+			endpoints.Operator,
+			s.config.InternalURL,
+		}
+		for _, raw := range candidates {
+			ep := strings.TrimRight(strings.TrimSpace(raw), "/")
+			if ep == "" {
+				continue
+			}
+			u, parseErr := url.Parse(ep)
+			if parseErr != nil || u.Scheme == "" || u.Host == "" {
+				continue
+			}
+			if trajectoryHostPortMatches(reqHost, u.Host, u.Scheme) {
+				return u.Scheme + "://" + reqHost + strings.TrimRight(u.Path, "/")
+			}
+		}
+	}
+	return base
+}
+
+func trajectoryHostPortMatches(reqHost, candHost, candScheme string) bool {
+	if strings.EqualFold(reqHost, candHost) {
+		return true
+	}
+	cHost, cPort := trajectorySplitHostPort(candHost, candScheme)
+	reqH, reqP := trajectorySplitHostPort(reqHost, candScheme)
+	return cHost != "" && strings.EqualFold(reqH, cHost) && reqP == cPort
+}
+
+func trajectorySplitHostPort(hostport, defaultScheme string) (host, port string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	host = strings.Trim(hostport, "[]")
+	switch strings.ToLower(defaultScheme) {
+	case "https":
+		return host, "443"
+	case "http":
+		return host, "80"
+	default:
+		return host, ""
+	}
 }
 
 // handleAgentTrajectorySegmentContent serves
@@ -565,12 +1011,16 @@ func (s *Server) buildTrajectoryUploadInstruction(
 //   - object already exists with identical bytes -> returns 200
 //   - object already exists with different bytes -> returns 412 Precondition Failed
 func (s *Server) handleAgentTrajectorySegmentContent(w http.ResponseWriter, r *http.Request, id, segmentID string) {
+	if r.Method == http.MethodGet {
+		s.handleAgentTrajectorySegmentContentRead(w, r, id, segmentID)
+		return
+	}
 	if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
 		NotFound(w, "route")
 		return
 	}
 	if r.Method != http.MethodPut {
-		MethodNotAllowed(w, http.MethodPut)
+		MethodNotAllowed(w, http.MethodGet, http.MethodPut)
 		return
 	}
 
@@ -585,6 +1035,21 @@ func (s *Server) handleAgentTrajectorySegmentContent(w http.ResponseWriter, r *h
 			"Agents can only upload their own trajectory segments", nil)
 		return
 	}
+
+	s.putTrajectorySegmentContentCore(w, r, id, segmentID)
+}
+
+// handleBrokerTrajectorySegmentContent serves
+// PUT /api/v1/brokers/{bid}/agents/{id}/trajectory/segments/{segment_id}/content.
+func (s *Server) handleBrokerTrajectorySegmentContent(w http.ResponseWriter, r *http.Request, brokerID, agentID, segmentID string) {
+	if _, ok := s.authenticateBrokerTrajectoryAgent(w, r, http.MethodPut, brokerID, agentID); !ok {
+		return
+	}
+	s.putTrajectorySegmentContentCore(w, r, agentID, segmentID)
+}
+
+func (s *Server) putTrajectorySegmentContentCore(w http.ResponseWriter, r *http.Request, id, segmentID string) {
+	ctx := r.Context()
 
 	seg, err := s.store.GetTrajectorySegment(ctx, segmentID)
 	if err != nil {
@@ -613,35 +1078,33 @@ func (s *Server) handleAgentTrajectorySegmentContent(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Read bounded by seg.CompressedSize + 1 so we detect oversized payloads
-	// without buffering unbounded memory.
-	payload, err := io.ReadAll(io.LimitReader(r.Body, seg.CompressedSize+1))
-	if err != nil {
-		BadRequest(w, "Failed to read upload body")
-		return
-	}
-	if int64(len(payload)) != seg.CompressedSize {
-		writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
-			fmt.Sprintf("uploaded size %d does not match expected compressed_size %d", len(payload), seg.CompressedSize), nil)
-		return
-	}
-	// Verify compressed_sha256 against the HMAC-bound value before attempting
-	// the create-only write so corrupt same-length bytes never occupy the
-	// immutable object path and block a valid retry.
-	payloadSum := sha256.Sum256(payload)
-	if hex.EncodeToString(payloadSum[:]) != seg.CompressedSHA256 {
-		writeError(w, http.StatusUnprocessableEntity, telemetrycontract.TrajectoryErrVerificationFailed,
-			"uploaded compressed_sha256 does not match prepared segment", nil)
-		return
-	}
-
+	// Stream the upload body directly into storage while hashing and enforcing
+	// the exact compressed_size and compressed_sha256 bound to the HMAC.
+	// On size or hash mismatch, trajectoryVerifyingReader returns an error
+	// before EOF so neither LocalStorage (temp file unlinked) nor GCSStorage
+	// (CloseWithError + cancel) finalizes corrupt bytes at the immutable path.
+	vr := newTrajectoryVerifyingReader(r.Body, seg.CompressedSize, seg.CompressedSHA256)
 	zero := int64(0)
-	_, err = stor.Upload(ctx, seg.ObjectPath, bytes.NewReader(payload), storage.UploadOptions{
+	_, err = stor.Upload(ctx, seg.ObjectPath, vr, storage.UploadOptions{
 		ContentType:       trajectoryContentTypeGzip,
 		IfGenerationMatch: &zero,
 	})
 	if err == nil {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if errors.Is(err, errTrajectoryUploadSizeMismatch) {
+		writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+			fmt.Sprintf("uploaded size %d does not match expected compressed_size %d", vr.bytesRead, seg.CompressedSize), nil)
+		return
+	}
+	if errors.Is(err, errTrajectoryUploadHashMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, telemetrycontract.TrajectoryErrVerificationFailed,
+			"uploaded compressed_sha256 does not match prepared segment", nil)
+		return
+	}
+	if vr.readErr != nil {
+		BadRequest(w, "Failed to read upload body")
 		return
 	}
 	if !errors.Is(err, storage.ErrPreconditionFailed) {
@@ -651,8 +1114,28 @@ func (s *Server) handleAgentTrajectorySegmentContent(w http.ResponseWriter, r *h
 		return
 	}
 
+	// If the storage backend returned 412 before the stream reached EOF (e.g.
+	// GCS mid-stream chunk rejection), finish verifying the client body so we
+	// never return 200 for a corrupt or wrong-sized upload.
+	if !vr.verified {
+		if _, drainErr := io.Copy(io.Discard, vr); drainErr != nil {
+			if errors.Is(drainErr, errTrajectoryUploadSizeMismatch) {
+				writeError(w, http.StatusBadRequest, telemetrycontract.TrajectoryErrInvalidSegment,
+					fmt.Sprintf("uploaded size %d does not match expected compressed_size %d", vr.bytesRead, seg.CompressedSize), nil)
+				return
+			}
+			if errors.Is(drainErr, errTrajectoryUploadHashMismatch) {
+				writeError(w, http.StatusUnprocessableEntity, telemetrycontract.TrajectoryErrVerificationFailed,
+					"uploaded compressed_sha256 does not match prepared segment", nil)
+				return
+			}
+			BadRequest(w, "Failed to read upload body")
+			return
+		}
+	}
+
 	// Object already exists: identical bytes -> 200, different bytes -> 412.
-	identical, cmpErr := storageObjectMatchesBytes(ctx, stor, seg.ObjectPath, payload)
+	identical, cmpErr := storageObjectMatchesHash(ctx, stor, seg.ObjectPath, seg.CompressedSize, seg.CompressedSHA256)
 	if cmpErr != nil {
 		slog.ErrorContext(ctx, "trajectory segment upload: failed to compare existing object",
 			"agent_id", id, "segment_id", seg.ID, "error", cmpErr)
@@ -667,22 +1150,77 @@ func (s *Server) handleAgentTrajectorySegmentContent(w http.ResponseWriter, r *h
 		"trajectory segment object already exists with different bytes", nil)
 }
 
-func storageObjectMatchesBytes(ctx context.Context, stor storage.Storage, objectPath string, want []byte) (bool, error) {
+type trajectoryVerifyingReader struct {
+	r            io.Reader
+	hash         hash.Hash
+	expectedSize int64
+	expectedHash string
+	bytesRead    int64
+	verified     bool
+	readErr      error
+}
+
+func newTrajectoryVerifyingReader(body io.Reader, expectedSize int64, expectedSHA256 string) *trajectoryVerifyingReader {
+	return &trajectoryVerifyingReader{
+		r:            io.LimitReader(body, expectedSize+1),
+		hash:         sha256.New(),
+		expectedSize: expectedSize,
+		expectedHash: expectedSHA256,
+	}
+}
+
+func (v *trajectoryVerifyingReader) Read(p []byte) (int, error) {
+	n, err := v.r.Read(p)
+	if n > 0 {
+		v.bytesRead += int64(n)
+		if v.bytesRead > v.expectedSize {
+			return 0, errTrajectoryUploadSizeMismatch
+		}
+		_, _ = v.hash.Write(p[:n])
+	}
+	if err == io.EOF {
+		if v.bytesRead != v.expectedSize {
+			return 0, errTrajectoryUploadSizeMismatch
+		}
+		if hex.EncodeToString(v.hash.Sum(nil)) != v.expectedHash {
+			return 0, errTrajectoryUploadHashMismatch
+		}
+		v.verified = true
+		return n, io.EOF
+	}
+	if err != nil {
+		v.readErr = err
+		return n, err
+	}
+	return n, nil
+}
+
+type trajectoryCountingReader struct {
+	r io.Reader
+	n *int64
+}
+
+func (c *trajectoryCountingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	*c.n += int64(n)
+	return n, err
+}
+
+func storageObjectMatchesHash(ctx context.Context, stor storage.Storage, objectPath string, expectedSize int64, expectedSHA256 string) (bool, error) {
 	rc, _, err := stor.Download(ctx, objectPath)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = rc.Close() }()
-	existing, err := io.ReadAll(io.LimitReader(rc, int64(len(want))+1))
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(rc, expectedSize+1))
 	if err != nil {
 		return false, err
 	}
-	if len(existing) != len(want) {
+	if n != expectedSize {
 		return false, nil
 	}
-	wantSum := sha256.Sum256(want)
-	gotSum := sha256.Sum256(existing)
-	return bytes.Equal(wantSum[:], gotSum[:]), nil
+	return hex.EncodeToString(h.Sum(nil)) == expectedSHA256, nil
 }
 
 // handleAgentTrajectorySegmentsCommit serves
@@ -708,6 +1246,21 @@ func (s *Server) handleAgentTrajectorySegmentsCommit(w http.ResponseWriter, r *h
 			"Agents can only commit their own trajectory segments", nil)
 		return
 	}
+
+	s.commitTrajectorySegmentCore(w, r, id)
+}
+
+// handleBrokerTrajectorySegmentsCommit serves
+// POST /api/v1/brokers/{bid}/agents/{id}/trajectory/segments:commit.
+func (s *Server) handleBrokerTrajectorySegmentsCommit(w http.ResponseWriter, r *http.Request, brokerID, agentID string) {
+	if _, ok := s.authenticateBrokerTrajectoryAgent(w, r, http.MethodPost, brokerID, agentID); !ok {
+		return
+	}
+	s.commitTrajectorySegmentCore(w, r, agentID)
+}
+
+func (s *Server) commitTrajectorySegmentCore(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, trajectorySegmentRequestMaxBody+1))
 	if err != nil {
@@ -766,6 +1319,11 @@ func (s *Server) handleAgentTrajectorySegmentsCommit(w http.ResponseWriter, r *h
 	}
 
 	if err := s.verifyStoredTrajectorySegment(ctx, stor, seg); err != nil {
+		if errors.Is(err, errTrajectoryObjectConflict) {
+			writeError(w, http.StatusConflict, telemetrycontract.TrajectoryErrObjectConflict,
+				err.Error(), nil)
+			return
+		}
 		writeError(w, http.StatusUnprocessableEntity, telemetrycontract.TrajectoryErrVerificationFailed,
 			err.Error(), nil)
 		return
@@ -788,7 +1346,7 @@ func (s *Server) handleAgentTrajectorySegmentsCommit(w http.ResponseWriter, r *h
 	}
 
 	manifestPath := telemetrycontract.TrajectoryRawManifestPath(seg.ObjectPath)
-	manifestBytes, err := buildTrajectorySegmentManifestJSON(seg, attr, now)
+	manifestBytes, err := buildTrajectorySegmentManifestJSON(seg, attr, agent, now)
 	if err != nil {
 		RuntimeError(w, "Failed to build trajectory segment manifest")
 		return
@@ -808,6 +1366,11 @@ func (s *Server) handleAgentTrajectorySegmentsCommit(w http.ResponseWriter, r *h
 		// so the DB row agrees with the immutable manifest.
 		existingCommittedAt, verr := verifyExistingTrajectoryManifest(ctx, stor, manifestPath, seg, attr)
 		if verr != nil {
+			if errors.Is(verr, errTrajectoryObjectConflict) {
+				writeError(w, http.StatusConflict, telemetrycontract.TrajectoryErrObjectConflict,
+					"existing trajectory manifest mismatch: "+verr.Error(), nil)
+				return
+			}
 			writeError(w, http.StatusUnprocessableEntity, telemetrycontract.TrajectoryErrVerificationFailed,
 				"existing trajectory manifest mismatch: "+verr.Error(), nil)
 			return
@@ -827,6 +1390,11 @@ func (s *Server) handleAgentTrajectorySegmentsCommit(w http.ResponseWriter, r *h
 		RawSHA256:        seg.RawSHA256,
 		CompressedSize:   seg.CompressedSize,
 		CompressedSHA256: seg.CompressedSHA256,
+		IncompleteTail:   seg.IncompleteTail,
+		SessionID:        seg.SessionID,
+		ArtifactSize:     copyOptionalInt64(seg.ArtifactSize),
+		ArtifactSHA256:   seg.ArtifactSHA256,
+		SnapshotMethod:   seg.SnapshotMethod,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrTrajectorySegmentConflict) {
@@ -854,38 +1422,33 @@ func (s *Server) verifyStoredTrajectorySegment(ctx context.Context, stor storage
 	obj, err := stor.GetObject(ctx, seg.ObjectPath)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return fmt.Errorf("segment object not found")
+			return fmt.Errorf("%w", errTrajectoryObjectNotFound)
 		}
 		return fmt.Errorf("failed to stat segment object: %w", err)
 	}
 	if obj.Size != seg.CompressedSize {
-		return fmt.Errorf("segment object size %d does not match expected %d", obj.Size, seg.CompressedSize)
+		return fmt.Errorf("%w: segment object size %d does not match expected %d", errTrajectoryObjectConflict, obj.Size, seg.CompressedSize)
 	}
 
 	rc, _, err := stor.Download(ctx, seg.ObjectPath)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return fmt.Errorf("segment object not found")
+			return fmt.Errorf("%w", errTrajectoryObjectNotFound)
 		}
 		return fmt.Errorf("failed to download segment object: %w", err)
 	}
 	defer func() { _ = rc.Close() }()
 
-	compBytes, err := io.ReadAll(io.LimitReader(rc, seg.CompressedSize+1))
-	if err != nil {
-		return fmt.Errorf("failed to read segment object: %w", err)
-	}
-	if int64(len(compBytes)) != seg.CompressedSize {
-		return fmt.Errorf("segment object byte length %d does not match expected %d", len(compBytes), seg.CompressedSize)
-	}
-	compSum := sha256.Sum256(compBytes)
-	if hex.EncodeToString(compSum[:]) != seg.CompressedSHA256 {
-		return fmt.Errorf("compressed_sha256 mismatch")
+	compHash := sha256.New()
+	var compLen int64
+	compReader := &trajectoryCountingReader{
+		r: io.TeeReader(io.LimitReader(rc, seg.CompressedSize+1), compHash),
+		n: &compLen,
 	}
 
-	gz, err := gzip.NewReader(bytes.NewReader(compBytes))
+	gz, err := gzip.NewReader(compReader)
 	if err != nil {
-		return fmt.Errorf("invalid gzip content: %w", err)
+		return fmt.Errorf("%w: invalid gzip content: %w", errTrajectoryObjectConflict, err)
 	}
 	defer func() { _ = gz.Close() }()
 
@@ -893,16 +1456,27 @@ func (s *Server) verifyStoredTrajectorySegment(ctx context.Context, stor storage
 	rawHash := sha256.New()
 	rawLen, err := io.Copy(rawHash, io.LimitReader(gz, expectedRawLen+1))
 	if err != nil {
-		return fmt.Errorf("failed to decompress gzip content: %w", err)
+		return fmt.Errorf("%w: failed to decompress gzip content: %w", errTrajectoryObjectConflict, err)
 	}
 	if rawLen != expectedRawLen {
-		return fmt.Errorf("decompressed raw length %d does not match expected %d", rawLen, expectedRawLen)
+		return fmt.Errorf("%w: decompressed raw length %d does not match expected %d", errTrajectoryObjectConflict, rawLen, expectedRawLen)
 	}
 	if err := gz.Close(); err != nil {
-		return fmt.Errorf("corrupt gzip trailer: %w", err)
+		return fmt.Errorf("%w: corrupt gzip trailer: %w", errTrajectoryObjectConflict, err)
+	}
+	// Drain any remaining compressed bytes (up to the +1 limit) so compLen and
+	// compHash cover the entire stored object without buffering it in memory.
+	if _, err := io.Copy(io.Discard, compReader); err != nil {
+		return fmt.Errorf("failed to read segment object: %w", err)
+	}
+	if compLen != seg.CompressedSize {
+		return fmt.Errorf("%w: segment object byte length %d does not match expected %d", errTrajectoryObjectConflict, compLen, seg.CompressedSize)
+	}
+	if hex.EncodeToString(compHash.Sum(nil)) != seg.CompressedSHA256 {
+		return fmt.Errorf("%w: compressed_sha256 mismatch", errTrajectoryObjectConflict)
 	}
 	if hex.EncodeToString(rawHash.Sum(nil)) != seg.RawSHA256 {
-		return fmt.Errorf("raw_sha256 mismatch")
+		return fmt.Errorf("%w: raw_sha256 mismatch", errTrajectoryObjectConflict)
 	}
 	return nil
 }
@@ -912,31 +1486,73 @@ func (s *Server) verifyStoredTrajectorySegment(ctx context.Context, stor storage
 // encoding with "manifest_digest":"" present (verifiers must blank the field,
 // not omit it). Both the object path and the manifest use seg.Harness as the
 // single canonical harness source.
-func buildTrajectorySegmentManifestJSON(seg *store.TrajectorySegment, attr *store.RunAttribution, committedAt time.Time) ([]byte, error) {
+func buildTrajectorySegmentManifestJSON(seg *store.TrajectorySegment, attr *store.RunAttribution, agent *store.Agent, committedAt time.Time) ([]byte, error) {
+	uploadSource := seg.UploadSource
+	if uploadSource == "" {
+		uploadSource = telemetrycontract.TrajectoryUploadSourceAgent
+	}
+	agentSlug := attr.AgentSlug
+	if agentSlug == "" && agent != nil {
+		agentSlug = agent.Slug
+	}
+	var parentAgentID string
+	if agent != nil && len(agent.Ancestry) > 1 {
+		parentAgentID = agent.Ancestry[len(agent.Ancestry)-1]
+	}
+	var harnessConfigDigest string
+	if attr.HarnessConfigDigest != nil {
+		harnessConfigDigest = *attr.HarnessConfigDigest
+	}
+	var templateDigest string
+	if attr.TemplateDigest != nil {
+		templateDigest = *attr.TemplateDigest
+	}
+	var harnessVersion string
+	if attr.HarnessBuild != nil {
+		harnessVersion = *attr.HarnessBuild
+	}
+	var labelsAtLaunch map[string]string
+	if len(attr.LabelsAtLaunch) > 0 {
+		labelsAtLaunch = make(map[string]string, len(attr.LabelsAtLaunch))
+		for k, v := range attr.LabelsAtLaunch {
+			labelsAtLaunch[k] = v
+		}
+	}
 	m := telemetrycontract.TrajectorySegmentManifest{
-		SchemaVersion:      telemetrycontract.TrajectoryManifestSchemaVersion,
-		HubID:              seg.HubID,
-		OriginHubID:        seg.OriginHubID,
-		ProjectID:          attr.ProjectID,
-		AgentID:            attr.AgentID,
-		RunID:              attr.RunID,
-		Harness:            seg.Harness,
-		HarnessConfig:      attr.HarnessConfig,
-		Template:           attr.Template,
-		BillingUserID:      copyUsageStringPtr(attr.BillingUserID),
-		NativeRelativePath: seg.NativeRelativePath,
-		ArtifactKind:       seg.ArtifactKind,
-		Generation:         seg.Generation,
-		ByteStart:          seg.ByteStart,
-		ByteEnd:            seg.ByteEnd,
-		RawSHA256:          seg.RawSHA256,
-		CompressedSize:     seg.CompressedSize,
-		CompressedSHA256:   seg.CompressedSHA256,
-		ContentEncoding:    telemetrycontract.TrajectoryContentEncodingGzip,
-		IncompleteTail:     seg.IncompleteTail,
-		SessionID:          seg.SessionID,
-		ObjectPath:         seg.ObjectPath,
-		CommittedAt:        committedAt.UTC().Format(time.RFC3339),
+		SchemaVersion:       telemetrycontract.TrajectoryManifestSchemaVersion,
+		HubID:               seg.HubID,
+		OriginHubID:         seg.OriginHubID,
+		ProjectID:           attr.ProjectID,
+		AgentID:             attr.AgentID,
+		AgentSlug:           agentSlug,
+		ParentAgentID:       parentAgentID,
+		RunID:               attr.RunID,
+		LaunchID:            attr.LaunchID,
+		Harness:             seg.Harness,
+		HarnessConfig:       attr.HarnessConfig,
+		HarnessConfigDigest: harnessConfigDigest,
+		HarnessVersion:      harnessVersion,
+		Template:            attr.Template,
+		TemplateDigest:      templateDigest,
+		LabelsAtLaunch:      labelsAtLaunch,
+		BillingUserID:       copyUsageStringPtr(attr.BillingUserID),
+		NativeRelativePath:  seg.NativeRelativePath,
+		ArtifactKind:        seg.ArtifactKind,
+		Generation:          seg.Generation,
+		ByteStart:           seg.ByteStart,
+		ByteEnd:             seg.ByteEnd,
+		RawSHA256:           seg.RawSHA256,
+		CompressedSize:      seg.CompressedSize,
+		CompressedSHA256:    seg.CompressedSHA256,
+		ContentEncoding:     telemetrycontract.TrajectoryContentEncodingGzip,
+		IncompleteTail:      seg.IncompleteTail,
+		SessionID:           seg.SessionID,
+		ArtifactSize:        copyOptionalInt64(seg.ArtifactSize),
+		ArtifactSHA256:      seg.ArtifactSHA256,
+		SnapshotMethod:      seg.SnapshotMethod,
+		UploadSource:        uploadSource,
+		ObjectPath:          seg.ObjectPath,
+		CommittedAt:         committedAt.UTC().Format(time.RFC3339),
 	}
 	canonical, err := json.Marshal(m)
 	if err != nil {
@@ -945,6 +1561,24 @@ func buildTrajectorySegmentManifestJSON(seg *store.TrajectorySegment, attr *stor
 	digest := sha256.Sum256(canonical)
 	m.ManifestDigest = hex.EncodeToString(digest[:])
 	return json.Marshal(m)
+}
+
+func copyOptionalInt64(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func equalOptionalInt64(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func verifyExistingTrajectoryManifest(ctx context.Context, stor storage.Storage, manifestPath string, seg *store.TrajectorySegment, attr *store.RunAttribution) (time.Time, error) {
@@ -959,25 +1593,31 @@ func verifyExistingTrajectoryManifest(ctx context.Context, stor storage.Storage,
 		return time.Time{}, fmt.Errorf("read existing manifest: %w", err)
 	}
 	if len(data) > trajectorySegmentRequestMaxBody {
-		return time.Time{}, fmt.Errorf("existing manifest exceeds maximum size")
+		return time.Time{}, fmt.Errorf("%w: existing manifest exceeds maximum size", errTrajectoryObjectConflict)
 	}
 	var m telemetrycontract.TrajectorySegmentManifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return time.Time{}, fmt.Errorf("parse existing manifest: %w", err)
+		return time.Time{}, fmt.Errorf("%w: parse existing manifest: %w", errTrajectoryObjectConflict, err)
 	}
 	if m.ProjectID != attr.ProjectID ||
 		m.AgentID != attr.AgentID ||
 		m.RunID != attr.RunID ||
 		m.Harness != seg.Harness ||
 		m.NativeRelativePath != seg.NativeRelativePath ||
+		m.ArtifactKind != seg.ArtifactKind ||
 		m.Generation != seg.Generation ||
 		m.ByteStart != seg.ByteStart ||
 		m.ByteEnd != seg.ByteEnd ||
 		m.RawSHA256 != seg.RawSHA256 ||
 		m.CompressedSize != seg.CompressedSize ||
 		m.CompressedSHA256 != seg.CompressedSHA256 ||
+		m.IncompleteTail != seg.IncompleteTail ||
+		m.SessionID != seg.SessionID ||
+		!equalOptionalInt64(m.ArtifactSize, seg.ArtifactSize) ||
+		m.ArtifactSHA256 != seg.ArtifactSHA256 ||
+		m.SnapshotMethod != seg.SnapshotMethod ||
 		m.ObjectPath != seg.ObjectPath {
-		return time.Time{}, fmt.Errorf("existing manifest identity or hashes do not match segment")
+		return time.Time{}, fmt.Errorf("%w: existing manifest identity or hashes do not match segment", errTrajectoryObjectConflict)
 	}
 	if m.CommittedAt != "" {
 		if ts, err := time.Parse(time.RFC3339, m.CommittedAt); err == nil {

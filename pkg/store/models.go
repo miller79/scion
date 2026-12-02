@@ -290,10 +290,13 @@ type Agent struct {
 
 	// Idle auto-suspend delivery handshake (see idle_suspend.go).
 	// LastDeliveryAt is the store-clock time an inbound item was last handed
-	// to a running/starting agent; IdleSuspendClaimUntil is the lease expiry
-	// of an in-flight idle auto-suspend. Internal bookkeeping, untagged like
-	// the start_claim_* columns; UpdateAgent and CreateAgent never write them.
+	// to a running/starting agent; LastAttachedAt is the store-clock time an
+	// attached terminal was last reported on a running/idle shell execution
+	// container; IdleSuspendClaimUntil is the lease expiry of an in-flight
+	// idle auto-suspend. Internal bookkeeping, untagged like the
+	// start_claim_* columns; UpdateAgent and CreateAgent never write them.
 	LastDeliveryAt        *time.Time `json:"-"`
+	LastAttachedAt        *time.Time `json:"-"`
 	IdleSuspendClaimUntil *time.Time `json:"-"`
 	// IdleSuspendClaimActive is true when MarkAgentDelivery observed an
 	// unexpired IdleSuspendClaimUntil against the store clock (storeNow) on
@@ -1256,6 +1259,7 @@ type Project struct {
 	GitHubInstallationID *int64                  `json:"githubInstallationId,omitempty"`
 	GitHubPermissions    *GitHubTokenPermissions `json:"githubPermissions,omitempty"`
 	GitHubAppStatus      *GitHubAppProjectStatus `json:"githubAppStatus,omitempty"`
+	GitHubExtraRepos     []GitHubExtraRepo       `json:"githubExtraRepos,omitempty"`
 
 	// Git commit attribution (used when GitHub App generates commits)
 	GitIdentity *GitIdentityConfig `json:"gitIdentity,omitempty"`
@@ -1264,6 +1268,11 @@ type Project struct {
 	// Controls which external agents may deliver messages to this project's agents.
 	CrossProjectInbound         string `json:"crossProjectInbound,omitempty"`         // none, members, any
 	CrossProjectInboundRevision int64  `json:"crossProjectInboundRevision,omitempty"` // optimistic concurrency revision
+
+	// Optimistic concurrency revision for project settings (annotations).
+	// json:"-": exposed by the project settings endpoints as "revision", not
+	// on project resource payloads.
+	SettingsRevision int64 `json:"-"`
 
 	// Computed fields (not stored, populated on read)
 	AgentCount        int    `json:"agentCount,omitempty"`
@@ -1610,6 +1619,10 @@ type BrokerCapabilities struct {
 	// keys (ptone/scion#8058). The hub refuses to dispatch installation-only
 	// agents to a broker without it.
 	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+	// HubGHCredentialRef indicates the broker populates githubCredentialRef
+	// on Hub-resolved gh:// skills so it resolves GH_* project PATs locally
+	// when the Hub omits DownloadToken (ptone/scion#9549).
+	HubGHCredentialRef bool `json:"hubGhCredentialRef,omitempty"`
 	// ReprovisionEmptyPerAgent indicates the broker's reprovision reuses an
 	// empty-per-agent agent's private workspace in place (same-broker
 	// `scion reincarnate`, miller79/scion#167). The hub refuses same-broker
@@ -2081,6 +2094,12 @@ func (u *User) IsHumanKind() bool {
 // IsFederated reports whether u is a federated account (kind federated).
 func (u *User) IsFederated() bool {
 	return u != nil && u.Kind == UserKindFederated
+}
+
+// IsFederatedWorkload reports whether u is a federated workload account
+// (kind federated with a workload marker in FederatedEmail).
+func (u *User) IsFederatedWorkload() bool {
+	return u.IsFederated() && u.FederatedEmail != nil && IsFederatedWorkloadMarker(*u.FederatedEmail)
 }
 
 // IsTestIdentity reports whether u is any hub-issued test identity: every
@@ -2812,13 +2831,39 @@ const (
 	MessageNotReachedNoSession = "no_session"
 )
 
+// HoldQueueMode selects how PrepareOrHoldMessage queues behind an existing
+// agent_delivery_holds marker.
+type HoldQueueMode int
+
+const (
+	// HoldQueueModeAny (Conduit delivery path) queues behind any active hold
+	// marker (session or ready), preserving the ready kind when ready rows are
+	// held and otherwise recording a session hold (hold_kind IS NULL).
+	HoldQueueModeAny HoldQueueMode = iota
+	// HoldQueueModeReadyOnly (non-Conduit / exec delivery path) only queues
+	// behind a ready hold or an active zero-count redrive drain (never behind
+	// a session-only marker that exec redrive cannot claim), and always
+	// records hold_kind="ready".
+	HoldQueueModeReadyOnly
+)
+
 // PrepareOrHoldResult reports what PrepareOrHoldMessage recorded on a row
 // before broker dispatch.
 type PrepareOrHoldResult struct {
 	Held         bool
 	HoldUntil    *time.Time
 	HoldLaunchID string
+	HoldKind     string
 }
+
+// MessageHoldKind values stored in messages.hold_kind (ptone/scion#10319).
+// Empty (SQL NULL) represents the original Conduit session hold; "ready" holds
+// a message until the agent's harness becomes ready (AcceptsInput).
+const (
+	MessageHoldKindSession            = ""
+	MessageHoldKindReady              = "ready"
+	MessageHoldFailReasonReadyTimeout = "agent did not become ready"
+)
 
 // HoldMessageParams carries the inputs for HoldMessageAwaitingSession's
 // atomic compare-and-set transition into awaiting_session.
@@ -2828,6 +2873,11 @@ type HoldMessageParams struct {
 	MaxProofAge time.Duration
 	HoldTTL     time.Duration
 	MaxHeld     int
+	// HoldKind selects the hold reason: "" (MessageHoldKindSession, default)
+	// requires a fresh no_session proof on a dispatched row; "ready"
+	// (MessageHoldKindReady) holds a pending or dispatched row awaiting
+	// harness readiness without requiring a Conduit no_session proof.
+	HoldKind string
 }
 
 // DeliveryOutcomeUnknownPartial is the delivery_outcome stored when a row
@@ -2996,6 +3046,16 @@ const (
 	// NotificationResourceDecisions and ResourceID stores the previous
 	// waiting count P as a decimal string ("0" when cleared).
 	NotificationKindDecisionsWaiting = "decisions_waiting"
+	// NotificationKindTriggerFireFailed: a trigger fire reached a failing
+	// outcome (failed, refused, expired, or opt-in skipped / project cap)
+	// and notified the definition's creator or delegating user (Stage 2 §10).
+	// ResourceType is NotificationResourceTrigger and ResourceID is the
+	// trigger UUID.
+	NotificationKindTriggerFireFailed = "trigger_fire_failed"
+	// NotificationKindBudgetThreshold: a raw-token usage budget crossed a soft
+	// (50%, 80%) or hard (100%) threshold. ResourceType is
+	// NotificationResourceBudget and ResourceID is the usage_budget_state UUID.
+	NotificationKindBudgetThreshold = "budget_threshold"
 )
 
 // Notification.ResourceType values.
@@ -3007,6 +3067,10 @@ const (
 	// NotificationResourceDecisions: ResourceID is the coalesced waiting
 	// decision count string for NotificationKindDecisionsWaiting.
 	NotificationResourceDecisions = "decisions"
+	// NotificationResourceTrigger: ResourceID is a trigger id.
+	NotificationResourceTrigger = "trigger"
+	// NotificationResourceBudget: ResourceID is a usage_budget_state UUID.
+	NotificationResourceBudget = "usage_budget"
 )
 
 // Notification.Status values of NotificationKindArtifactGrant rows.
@@ -3034,6 +3098,17 @@ const NotificationStatusSecretPending = "SECRET_PENDING"
 // NotificationStatusDecisionsWaiting is the Status of a
 // NotificationKindDecisionsWaiting row.
 const NotificationStatusDecisionsWaiting = "DECISIONS_WAITING"
+
+// NotificationStatusTriggerFireFailed is the Status of a
+// NotificationKindTriggerFireFailed row (Stage 2 §10).
+const NotificationStatusTriggerFireFailed = "TRIGGER_FIRE_FAILED"
+
+// Notification.Status values of NotificationKindBudgetThreshold rows.
+const (
+	NotificationStatusBudgetWarn50    = "BUDGET_WARN_50"
+	NotificationStatusBudgetWarn80    = "BUDGET_WARN_80"
+	NotificationStatusBudgetExhausted = "BUDGET_EXHAUSTED"
+)
 
 // MatchesActivity returns true if the given activity matches any of the subscription's
 // trigger activities. Comparison is case-insensitive.
@@ -3918,13 +3993,18 @@ type Message struct {
 	DispatchedAt          *time.Time `json:"dispatchedAt,omitempty"`
 	DispatchFailureReason *string    `json:"dispatchFailureReason,omitempty"`
 
-	// Hold-until-session re-drive fields (ptone/scion#7881). Internal store
-	// fields only — never serialized to API, history, or SSE responses.
+	// Hold-until-session re-drive fields (ptone/scion#7881, #10319). Internal
+	// store fields only — never serialized to API, history, or SSE responses.
 	HoldUntil        *time.Time `json:"-"`
 	HoldLaunchID     string     `json:"-"`
+	HoldKind         string     `json:"-"`
 	NotReached       string     `json:"-"`
 	NotReachedAt     *time.Time `json:"-"`
 	ScheduledEventID string     `json:"-"`
+	// ChatV2Origin records that the row was created by the chat-v2 send path
+	// (sendAgentRouted) so held-message redrive can translate @mentions without
+	// consulting ThreadID (ptone/scion#9633). Internal store field only.
+	ChatV2Origin bool `json:"-"`
 
 	// ConversationSeq is the commit-ordered per-conversation sequence number
 	// allocated in CreateMessage (ptone/scion#8136). Internal store field only;
@@ -4077,12 +4157,35 @@ type MessageAddressee struct {
 	FailureReason *string `json:"failureReason,omitempty"`
 }
 
+// ArchivedFilter controls whether archived conversations are excluded,
+// included, or exclusively returned by list queries.
+type ArchivedFilter string
+
+const (
+	// ArchivedExclude omits archived conversations (the default when empty).
+	ArchivedExclude ArchivedFilter = "exclude"
+	// ArchivedInclude returns both active and archived conversations.
+	ArchivedInclude ArchivedFilter = "include"
+	// ArchivedOnly returns only archived conversations.
+	ArchivedOnly ArchivedFilter = "only"
+)
+
+// ArchivePredicate carries optional row-level conditions evaluated inside
+// SetConversationArchived's predicated UPDATE.
+type ArchivePredicate struct {
+	// InactiveBefore, when non-nil, requires last_activity_at < *InactiveBefore
+	// so bulk archive does not archive a conversation that became active
+	// concurrently.
+	InactiveBefore *time.Time
+}
+
 // ConversationFilter defines query parameters for listing conversations.
 type ConversationFilter struct {
 	ProjectID  string
 	Kind       string
 	Surface    string
 	DriftState string
+	Archived   ArchivedFilter // "" or "exclude" (default) | "include" | "only"
 }
 
 // =============================================================================
@@ -4334,6 +4437,9 @@ type ScheduledExecRunFinish struct {
 	// firing or fired, along with trigger counters and subject-claim release.
 	FireStatus string
 	FireError  string
+	// ReleasedClaims, when non-nil, receives the number of active trigger
+	// subject claims released by FinishScheduledExecRun when the CAS wins.
+	ReleasedClaims *int
 }
 
 // ScheduledEventSort constants for ordering ListScheduledEvents results.
@@ -5943,9 +6049,37 @@ type EntitlementBinding struct {
 	ScopeType         string    `json:"scopeType"` // "system" or "project"
 	ScopeID           string    `json:"scopeId"`   // "" for system, project ID for project
 	Value             int64     `json:"value"`
+	TokenAction       *string   `json:"tokenAction,omitempty"` // NULL = "pause_new"; valid only for llm_tokens limits
 	CreatedBy         string    `json:"createdBy"`
 	CreatedAt         time.Time `json:"createdAt"`
 	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+// Token budget breach action values for EntitlementBinding.TokenAction
+// (Tokenomics design §4.4). NULL is equivalent to TokenActionPauseNew.
+const (
+	TokenActionPauseNew        = "pause_new"
+	TokenActionSuspendAndPause = "suspend_and_pause"
+	TokenActionNotifyOnly      = "notify_only"
+)
+
+// ValidTokenAction reports whether action is a recognized token budget breach action.
+func ValidTokenAction(action string) bool {
+	switch action {
+	case TokenActionPauseNew, TokenActionSuspendAndPause, TokenActionNotifyOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveTokenAction returns the effective breach action for a nullable
+// TokenAction pointer, defaulting NULL or empty to TokenActionPauseNew.
+func EffectiveTokenAction(action *string) string {
+	if action == nil || *action == "" {
+		return TokenActionPauseNew
+	}
+	return *action
 }
 
 // UsageReservation tracks a single unit of quota consumption.
@@ -6005,6 +6139,20 @@ const (
 	// them, regardless of which project or user created them. It is seeded
 	// with a non-zero default rather than 0/unlimited. See seedLimitDefinitions.
 	LimitMaxAgentsPerBroker = "max_agents_per_broker"
+
+	// Raw-token budget limit definitions (Tokenomics P3, §4.4).
+	// All use resource_type = "llm_tokens", unit = "tokens", DefaultValue = 0 (unlimited).
+	LimitResourceTypeLLMTokens = "llm_tokens"
+	LimitUnitTokens            = "tokens"
+
+	LimitLLMTokensPerProjectDay       = "llm_tokens_per_project_day"
+	LimitLLMTokensPerProjectMonth     = "llm_tokens_per_project_month"
+	LimitLLMTokensPerUserDay          = "llm_tokens_per_user_day"
+	LimitLLMTokensPerUserMonth        = "llm_tokens_per_user_month"
+	LimitLLMTokensPerUserProjectDay   = "llm_tokens_per_user_project_day"
+	LimitLLMTokensPerUserProjectMonth = "llm_tokens_per_user_project_month"
+	LimitLLMTokensPerGroupDay         = "llm_tokens_per_group_day"
+	LimitLLMTokensPerGroupMonth       = "llm_tokens_per_group_month"
 )
 
 // =============================================================================

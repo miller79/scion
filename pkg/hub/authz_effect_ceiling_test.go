@@ -162,13 +162,14 @@ func TestUATChildRoleCappedWithinCeiling(t *testing.T) {
 	}
 
 	// The baseline cap carries project:read, the four self-op scopes and the
-	// ceiling-optional project:artifact:read and project:artifact:write. The
-	// minimal set holds no artifact permission, so the ceiling filter issues
-	// all but the two artifact scopes: optional scopes never decide the fit
-	// and are never issued beyond the ceiling.
+	// ceiling-optional project:artifact:read, project:artifact:write and
+	// project:artifact:request_review. The minimal set holds no artifact
+	// permission, so the ceiling filter issues all but the three artifact
+	// scopes: optional scopes never decide the fit and are never issued
+	// beyond the ceiling.
 	capped, _, _ := childRoleWithinCeiling(minimal, AgentRoleFull, false)
 	want := []AgentTokenScope{ScopeProjectRead, ScopeAgentStatusUpdate, ScopeAgentTokenRefresh, ScopeAgentNotify, ScopeAgentPortForward}
-	assert.ElementsMatch(t, append(append([]AgentTokenScope{}, want...), ScopeProjectArtifactRead, ScopeProjectArtifactWrite), ScopesForRole(capped))
+	assert.ElementsMatch(t, append(append([]AgentTokenScope{}, want...), ScopeProjectArtifactRead, ScopeProjectArtifactWrite, ScopeProjectArtifactRequestReview, ScopeSystemOneEvaluate), ScopesForRole(capped))
 	assert.ElementsMatch(t, want, filterScopes(ScopesForRole(capped), minimal, ScopeCeilings{}))
 }
 
@@ -400,7 +401,7 @@ func TestChainEffectCeilingFold(t *testing.T) {
 		c := f.agent(t, "fold-amb-c", AgentRoleFull)
 		f.edge(t, store.DelegationPrincipalUser, f.userID, p.ID, ceilPrincip, provSession)
 		f.edge(t, store.DelegationPrincipalAgent, p.ID, c.ID, ceilPrincip, provAgent)
-		_, err := f.authz(&ambiguousEdgeStore{Store: f.store, dupID: p.ID}, false, false).chainEffectCeiling(ctx, c)
+		_, err := f.authz(newAmbiguousEdgeStore(f.store, p.ID), false, false).chainEffectCeiling(ctx, c)
 		assert.ErrorIs(t, err, ErrProvenanceAmbiguous)
 		cause, ok := ceilingDenyCauseForError(err)
 		assert.True(t, ok)
@@ -438,7 +439,7 @@ func TestChainEffectCeilingFold(t *testing.T) {
 	t.Run("lookup error is not structural", func(t *testing.T) {
 		f := newCeilingFixture(t, "fold-err")
 		a := f.agent(t, "fold-err", AgentRoleFull)
-		_, err := f.authz(&edgeLookupErrStore{Store: f.store, failID: a.ID}, false, false).chainEffectCeiling(ctx, a)
+		_, err := f.authz(newEdgeLookupErrStore(f.store, a.ID), false, false).chainEffectCeiling(ctx, a)
 		require.Error(t, err)
 		assert.False(t, isStructuralProvenanceError(err))
 	})
@@ -488,7 +489,7 @@ func TestChainEffectCeilingDevLocalHop(t *testing.T) {
 		f := newCeilingFixture(t, "dl-err")
 		a := f.agent(t, "dl-err", AgentRoleFull)
 		f.edge(t, store.DelegationPrincipalUser, DevUserID, a.ID, ceilPrincip, provDevLocal)
-		_, err := f.authz(&getUserErrStore{Store: f.store, failID: DevUserID}, true, false).chainEffectCeiling(ctx, a)
+		_, err := f.authz(newGetUserErrStore(f.store, DevUserID), true, false).chainEffectCeiling(ctx, a)
 		require.Error(t, err)
 		assert.False(t, isStructuralProvenanceError(err))
 	})
@@ -511,7 +512,7 @@ func TestParentDeliverEligibilityStructuralGivesNone(t *testing.T) {
 	require.NoError(t, err, "dev_local hop with dev auth disabled")
 	assert.Nil(t, ids)
 
-	ids, err = f.authz(&ambiguousEdgeStore{Store: f.store, dupID: p.ID}, true, false).parentDeliverEligibility(ctx, p)
+	ids, err = f.authz(newAmbiguousEdgeStore(f.store, p.ID), true, false).parentDeliverEligibility(ctx, p)
 	require.NoError(t, err, "ambiguous hop")
 	assert.Nil(t, ids)
 
@@ -519,7 +520,7 @@ func TestParentDeliverEligibilityStructuralGivesNone(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, hubDeliveryPermissionList, ids, "principal chain carries every delivery ID")
 
-	_, err = f.authz(&edgeLookupErrStore{Store: f.store, failID: p.ID}, true, false).parentDeliverEligibility(ctx, p)
+	_, err = f.authz(newEdgeLookupErrStore(f.store, p.ID), true, false).parentDeliverEligibility(ctx, p)
 	assert.Error(t, err, "lookup fault is returned")
 }
 

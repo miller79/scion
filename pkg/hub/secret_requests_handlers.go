@@ -482,17 +482,18 @@ func (s *Server) handleSecretRequestGet(w http.ResponseWriter, r *http.Request, 
 	}
 
 	writeJSON(w, http.StatusOK, SecretRequestCardResponse{
-		MessageID:      msgID,
-		ProjectID:      rows[0].ProjectID,
-		ProjectName:    projectName,
-		AgentID:        rows[0].AgentID,
-		AgentName:      rows[0].AgentName,
-		ConversationID: rows[0].ConversationID,
-		ThreadID:       chatKey,
-		Intro:          intro,
-		Rows:           s.secretRequestViewsFor(ctx, rows),
-		CanRespond:     canRespond,
-		Reason:         reason,
+		MessageID:       msgID,
+		ProjectID:       rows[0].ProjectID,
+		ProjectName:     projectName,
+		AgentID:         rows[0].AgentID,
+		AgentName:       rows[0].AgentName,
+		ConversationID:  rows[0].ConversationID,
+		ThreadID:        chatKey,
+		Intro:           intro,
+		Rows:            s.secretRequestViewsFor(ctx, rows),
+		CanRespond:      canRespond,
+		PromptAvailable: promptMsg != nil,
+		Reason:          reason,
 	})
 }
 
@@ -892,7 +893,6 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 			RecipientID:    finRes.ResponseMessage.RecipientID,
 			Msg:            respText,
 			Type:           messages.TypeSecretResponse,
-			ThreadID:       chatKey,
 			ConversationID: finRes.ResponseMessage.ConversationID,
 		}
 		_, _ = s.dispatchActionResponse(ctx, actionResponse{
@@ -1177,7 +1177,6 @@ func (s *Server) handleSecretRequestDismiss(w http.ResponseWriter, r *http.Reque
 			RecipientID:    res.ResponseMessage.RecipientID,
 			Msg:            res.ResponseMessage.Msg,
 			Type:           messages.TypeSecretResponse,
-			ThreadID:       chatKey,
 			ConversationID: res.ResponseMessage.ConversationID,
 		}
 		_, _ = s.dispatchActionResponse(ctx, actionResponse{

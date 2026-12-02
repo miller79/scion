@@ -496,11 +496,9 @@ func TestAttachmentArtifacts_ArtifactRoutesAnswerNotFound(t *testing.T) {
 }
 
 // While the experiment is on, an attachment stored as an artifact sent to
-// an agent reaches it by delivery into its home (ptone/scion#4596), and is
-// additionally projected into the project's scratchpad through the layout
-// authority so sibling agents find it (ptone/scion#5827): the
-// projection holds the stored bytes under .attachments/_webchat/<id>/.
-func TestAttachmentArtifacts_ProjectedForSiblings(t *testing.T) {
+// an agent reaches it by delivery into its home (ptone/scion#4596) only,
+// with no scratchpad copy even in a project topic thread (ptone/scion#9694).
+func TestAttachmentArtifacts_ProjectTopicNotCopiedToScratchpad(t *testing.T) {
 	f := newRefFixture(t)
 	enableAttachmentArtifacts(t, f)
 	stagingDir := f.enableScratchpad(t)
@@ -508,22 +506,18 @@ func TestAttachmentArtifacts_ProjectedForSiblings(t *testing.T) {
 
 	id := f.uploadAs(t, f.ua, f.projA.ID, "log.txt", "agent bytes")
 	f.sendWith(t, f.ua, f.topicA, id)
-	got, err := os.ReadFile(filepath.Join(stagingDir, id, "log.txt"))
-	require.NoError(t, err, "the attachment is projected into the scratchpad")
-	assert.Equal(t, "agent bytes", string(got))
+	assert.NoDirExists(t, filepath.Join(stagingDir, id), "artifact attachments are not copied into the scratchpad")
 }
 
-// stageChatAttachments records an artifact attachment's projection on its
-// reference (experiment on, project topic thread) and adds no legacy entry
-// for it; the delivery built from the reference carries the projection after
-// the inbox path. On a direct conversation's key the same attachment is not
-// projected.
-func TestStageChatAttachments_ArtifactProjectionOnRef(t *testing.T) {
+// stageChatAttachments skips artifact-backed attachment references on both
+// direct conversations and project topic threads, adding no legacy staged
+// paths or mounts and writing nothing to the scratchpad.
+func TestStageChatAttachments_SkipsArtifactRefs(t *testing.T) {
 	f := newRefFixture(t)
 	enableAttachmentArtifacts(t, f)
 	stagingDir := f.enableScratchpad(t)
 	dm := dmKeyFor(t, "user", f.ua.ID, "user", f.uc.ID)
-	id := f.uploadAs(t, f.ua, f.projA.ID, "p.txt", "projected")
+	id := f.uploadAs(t, f.ua, f.projA.ID, "p.txt", "inbox-only")
 	resp := f.sendWith(t, f.ua, dm, id)
 
 	info, err := f.srv.attachmentService().MessageAttachments(context.Background(), []string{resp.ID})
@@ -532,25 +526,21 @@ func TestStageChatAttachments_ArtifactProjectionOnRef(t *testing.T) {
 
 	// Direct conversation key: inbox only.
 	refs := []AttachmentRef{newArtifactAttachmentRef(info[resp.ID][0])}
-	paths, mounts := f.srv.stageChatAttachments(context.Background(), dm, f.projA.ID, resp.ID, refs)
+	paths, mounts := f.srv.stageChatAttachments(context.Background(), dm, f.projA.ID, refs)
 	assert.Empty(t, paths)
 	assert.Empty(t, mounts)
-	assert.Empty(t, refs[0].projectedPath, "a DM attachment is never projected")
 	assert.NoDirExists(t, filepath.Join(stagingDir, id))
 
-	// Project topic thread key: projected.
+	// Project topic thread key: also inbox only.
 	refs = []AttachmentRef{newArtifactAttachmentRef(info[resp.ID][0])}
-	paths, mounts = f.srv.stageChatAttachments(context.Background(), f.topicA, f.projA.ID, resp.ID, refs)
+	paths, mounts = f.srv.stageChatAttachments(context.Background(), f.topicA, f.projA.ID, refs)
 	assert.Empty(t, paths, "a delivered artifact attachment adds no legacy entry")
 	assert.Empty(t, mounts)
-	assert.Equal(t, "/scion-volumes/scratchpad/.attachments/_webchat/"+id+"/p.txt", refs[0].projectedPath)
-	assert.Equal(t, attachmentSharedDirName, refs[0].projectedMount)
-	assert.FileExists(t, filepath.Join(stagingDir, id, "p.txt"))
+	assert.NoDirExists(t, filepath.Join(stagingDir, id))
 
 	dels := attachmentDeliveries(resp.ID, refs)
 	require.Len(t, dels, 1)
-	assert.Equal(t, refs[0].projectedPath, dels[0].ProjectedPath)
-	assert.Equal(t, attachmentSharedDirName, dels[0].ProjectedMount)
+	assert.Equal(t, id, dels[0].ArtifactID)
 }
 
 // TestAttachmentArtifacts_DMToAgentNotProjected: with artifacts on, an
@@ -577,12 +567,12 @@ func TestAttachmentArtifacts_DMToAgentNotProjected(t *testing.T) {
 	assert.Equal(t, "legacy bytes", string(got))
 }
 
-// TestAttachmentArtifacts_UploadedOnSentOffNotProjectedInDM: an attachment
+// TestAttachmentArtifacts_UploadedOnSentOffNotProjected: an attachment
 // uploaded as an artifact while the experiment was on, and sent after it
-// was turned off, is still delivered into the recipient's inbox, so in a
-// direct conversation it gets no scratchpad copy either; in a project topic
-// thread it is staged as before.
-func TestAttachmentArtifacts_UploadedOnSentOffNotProjectedInDM(t *testing.T) {
+// was turned off, is still delivered into the recipient's inbox only —
+// neither a direct conversation nor a project topic thread gets a scratchpad
+// copy (avoiding double-listing on ON->OFF transition, ptone/scion#9694).
+func TestAttachmentArtifacts_UploadedOnSentOffNotProjected(t *testing.T) {
 	f := newRefFixture(t)
 	enableAttachmentArtifacts(t, f)
 	stagingDir := f.enableScratchpad(t)
@@ -608,12 +598,13 @@ func TestAttachmentArtifacts_UploadedOnSentOffNotProjectedInDM(t *testing.T) {
 	require.Len(t, plan, 1)
 	assert.NotEqual(t, messages.AttachmentWithheld, plan[0].State, "the recipient reads the attachment")
 	assert.Equal(t, attachmentInboxPath(resp.ID, "dm.txt"), plan[0].InboxPath)
-	assert.Empty(t, plan[0].ProjectedPath)
 
-	f.sendWith(t, f.ua, f.topicA, inTopic)
-	got, err := os.ReadFile(filepath.Join(stagingDir, inTopic, "topic.txt"))
-	require.NoError(t, err, "a project topic thread still gets the copy")
-	assert.Equal(t, "topic bytes", string(got))
+	topicResp := f.sendWith(t, f.ua, f.topicA, inTopic)
+	assert.NoDirExists(t, filepath.Join(stagingDir, inTopic), "an artifact attachment in a project topic thread gets no scratchpad copy even after experiment is toggled off")
+	topicInfo, err := f.srv.attachmentService().MessageAttachments(context.Background(), []string{topicResp.ID})
+	require.NoError(t, err)
+	require.Len(t, topicInfo[topicResp.ID], 1, "the attachment is bound to the topic message")
+	assert.Equal(t, inTopic, topicInfo[topicResp.ID][0].ID)
 }
 
 // TestChatKeyReadAudience: the classification the send authorization, the
@@ -866,9 +857,9 @@ func TestAttachmentArtifacts_FederatedUploadEndToEnd(t *testing.T) {
 	st := enableAttachmentArtifacts(t, f)
 	ctx := context.Background()
 	fed := fedIdentity("att-upload")
-	fs := &federatedBindingStore{Store: f.srv.authzService.store, groups: map[string][]string{}, users: map[string]*store.User{}}
+	fs := newFederatedBindingStore(f.srv.authzService.store)
 	orig := f.srv.authzService.store
-	f.srv.authzService.store = fs
+	f.srv.authzService.store = fs.asStore()
 	t.Cleanup(func() { f.srv.authzService.store = orig })
 	rd, err := f.st.GetRoleDefinitionByName(ctx, store.ProjectRoleMember, store.RoleScopeProject)
 	require.NoError(t, err)
@@ -918,30 +909,129 @@ func TestAttachmentArtifacts_SettingsSectionDisabled(t *testing.T) {
 	require.Equal(t, http.StatusOK, f.download(t, f.uc, sent).status)
 }
 
-// failBindStore is an artifact store whose BindAttachment always loses, as
-// to a concurrent send of the same upload.
-type failBindStore struct{ artifacts.Store }
-
-func (failBindStore) BindAttachment(context.Context, string, string, string, string, string, time.Time) error {
-	return artifacts.ErrAttachmentBound
-}
-
 // An attachment whose bind is lost after the message is stored is left out
-// of the message: not in the response, not in history.
+// of the message (not in the response, not in history) and reported back to
+// the sender in attachmentWarnings (ptone/scion#6766).
 func TestAttachmentArtifacts_LostBindLeftOut(t *testing.T) {
 	f := newRefFixture(t)
 	st := enableAttachmentArtifacts(t, f)
 	dm := dmKeyFor(t, "user", f.ua.ID, "user", f.uc.ID)
 	id := f.uploadAs(t, f.ua, "", "race.txt", "lost")
-	f.srv.SetArtifactStore(failBindStore{st})
+	f.srv.SetArtifactStore(failBindStore{Store: st})
 
 	resp := f.sendWith(t, f.ua, dm, id)
 	assert.Empty(t, resp.Attachments, "the response names no attachment it could not bind")
+	require.Len(t, resp.AttachmentWarnings, 1, "the dropped attachment must be reported to the sender")
+	assert.Equal(t, AttachmentWarning{
+		ID:     id,
+		Path:   "race.txt",
+		Reason: attachmentWarnAlreadyBound,
+	}, resp.AttachmentWarnings[0])
 	hist := f.history(t, f.ua, dm)
 	assert.Empty(t, hist.MessageAttachments[resp.ID], "history names none either")
 	a, err := st.GetAttachment(context.Background(), id)
 	require.NoError(t, err)
 	assert.Equal(t, artifacts.ScopeKindUpload, a.ScopeKind, "the upload is still unsent")
+}
+
+// TestAttachmentArtifacts_LostBindChatV2AgentRouted verifies the agent-routed
+// chat v2 send path reports dropped attachments in attachmentWarnings when
+// binding fails after persistence (ptone/scion#6766).
+func TestAttachmentArtifacts_LostBindChatV2AgentRouted(t *testing.T) {
+	f := newRefFixture(t)
+	st := enableAttachmentArtifacts(t, f)
+	ctx := context.Background()
+	brokerID := uuid.NewString()
+	require.NoError(t, f.st.CreateRuntimeBroker(ctx, &store.RuntimeBroker{
+		ID: brokerID, Name: "chat-v2-bind-broker", Slug: "chat-v2-bind-broker", Status: store.BrokerStatusOnline,
+	}))
+	f.aa.Phase = "running"
+	f.aa.RuntimeBrokerID = brokerID
+	require.NoError(t, f.st.UpdateAgent(ctx, f.aa))
+	f.srv.SetDispatcher(&recordingDispatcher{})
+
+	dm := dmKeyFor(t, "agent", f.aa.ID, "user", f.ua.ID)
+	id := f.uploadAs(t, f.ua, f.projA.ID, "agent-race.txt", "lost")
+	f.srv.SetArtifactStore(failBindStore{Store: st})
+
+	resp := f.sendWith(t, f.ua, dm, id)
+	assert.Empty(t, resp.Attachments, "the response names no attachment it could not bind")
+	require.Len(t, resp.AttachmentWarnings, 1, "the dropped attachment must be reported to the sender")
+	assert.Equal(t, AttachmentWarning{
+		ID:     id,
+		Path:   "agent-race.txt",
+		Reason: attachmentWarnAlreadyBound,
+	}, resp.AttachmentWarnings[0])
+}
+
+// TestBindChatAttachments_Warnings tests bindChatAttachments directly for
+// an already-sent upload (real ErrAttachmentBound from the artifact store),
+// a missing message project, other bind errors, and a mixed bound/dropped
+// batch (ptone/scion#6766).
+func TestBindChatAttachments_Warnings(t *testing.T) {
+	f := newRefFixture(t)
+	st := enableAttachmentArtifacts(t, f)
+	ctx := context.Background()
+	proj := f.projA.ID
+
+	// 1. Real already-sent upload: bind once to msg-1, then attempt to bind
+	// the same upload to msg-2 alongside a fresh upload.
+	alreadySentID := f.uploadAs(t, f.ua, proj, "sent-earlier.txt", "first")
+	freshID := f.uploadAs(t, f.ua, proj, "fresh.txt", "second")
+	require.NoError(t, f.srv.attachmentService().BindAttachment(ctx, alreadySentID, artifacts.PrincipalKindUser, f.ua.ID, "msg-1", proj))
+
+	bound, warnings := f.srv.bindChatAttachments(ctx, artifacts.PrincipalKindUser, f.ua.ID, "msg-2", &proj, []AttachmentRef{
+		newArtifactAttachmentRef(artifacts.AttachmentInfo{ID: alreadySentID, Name: "sent-earlier.txt"}),
+		newArtifactAttachmentRef(artifacts.AttachmentInfo{ID: freshID, Name: "fresh.txt"}),
+	})
+	require.Len(t, bound, 1)
+	assert.Equal(t, freshID, bound[0].ID)
+	require.Len(t, warnings, 1)
+	assert.Equal(t, AttachmentWarning{
+		ID:     alreadySentID,
+		Path:   "sent-earlier.txt",
+		Reason: attachmentWarnAlreadyBound,
+	}, warnings[0])
+
+	// 2. Nil project (project could not be derived) drops every artifact ref
+	// with attachmentWarnNoProject.
+	noProjID := f.uploadAs(t, f.ua, proj, "no-proj.txt", "third")
+	bound, warnings = f.srv.bindChatAttachments(ctx, artifacts.PrincipalKindUser, f.ua.ID, "msg-3", nil, []AttachmentRef{
+		newArtifactAttachmentRef(artifacts.AttachmentInfo{ID: noProjID, Name: "no-proj.txt"}),
+	})
+	assert.Empty(t, bound)
+	require.Len(t, warnings, 1)
+	assert.Equal(t, AttachmentWarning{
+		ID:     noProjID,
+		Path:   "no-proj.txt",
+		Reason: attachmentWarnNoProject,
+	}, warnings[0])
+
+	// 3. Error mapping for ErrAttachmentNotOwned, ErrNotFound, and generic errors.
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reason string
+	}{
+		{name: "not_owned", err: artifacts.ErrAttachmentNotOwned, reason: attachmentWarnNotOwned},
+		{name: "not_found", err: artifacts.ErrNotFound, reason: attachmentWarnMissingUpload},
+		{name: "unavailable", err: artifacts.ErrUnavailable, reason: attachmentWarnBindFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.srv.SetArtifactStore(failBindStore{Store: st, err: tc.err})
+			t.Cleanup(func() { f.srv.SetArtifactStore(st) })
+			bound, warnings := f.srv.bindChatAttachments(ctx, artifacts.PrincipalKindUser, f.ua.ID, "msg-err", &proj, []AttachmentRef{
+				newArtifactAttachmentRef(artifacts.AttachmentInfo{ID: noProjID, Name: ""}),
+			})
+			assert.Empty(t, bound)
+			require.Len(t, warnings, 1)
+			assert.Equal(t, AttachmentWarning{
+				ID:     noProjID,
+				Path:   noProjID, // falls back to ID when Name is empty
+				Reason: tc.reason,
+			}, warnings[0])
+		})
+	}
 }
 
 // With the artifact service serving the route and no legacy store, an

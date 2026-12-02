@@ -27,6 +27,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventfeed"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventstreams"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/ssemetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -115,6 +116,10 @@ type EventPublisher interface {
 	// participant of the DM on user.<id>.chat.dm.promoted so the client
 	// can close the DM view and navigate to the new thread.
 	PublishDMPromotedEvent(ctx context.Context, dmKey string, topic WebChatTopic)
+	// PublishChatDMLifecycleEvent publishes a DM lifecycle event (deleted,
+	// archived, unarchived) to each user participant on
+	// user.<id>.chat.dm.lifecycle.
+	PublishChatDMLifecycleEvent(ctx context.Context, dmKey, action, conversationID string)
 	// PublishChatScheduledEvent publishes a change to one of a user's
 	// scheduled chat messages on user.<id>.chat.scheduled. Only the
 	// sender is ever told about a scheduled message.
@@ -177,6 +182,7 @@ func (noopEventPublisher) PublishChatMessageEdited(_ context.Context, _ string, 
 func (noopEventPublisher) PublishChatMessageDeleted(_ context.Context, _ string, _ string, _ ChatMessageDeletedEvent) {
 }
 func (noopEventPublisher) PublishDMPromotedEvent(_ context.Context, _ string, _ WebChatTopic) {}
+func (noopEventPublisher) PublishChatDMLifecycleEvent(_ context.Context, _, _, _ string)      {}
 func (noopEventPublisher) PublishRaw(_ string, _ interface{})                                 {}
 func (noopEventPublisher) Close()                                                             {}
 
@@ -367,10 +373,15 @@ type UserMessageEvent struct {
 	// ConversationID mirrors the stored message (and the REST message
 	// JSON). The agent messages stream filters on it when the conversation
 	// setting is on.
-	ConversationID string          `json:"conversationId,omitempty"`
-	Read           bool            `json:"read"`
-	DispatchState  string          `json:"dispatchState,omitempty"`
-	Attachments    []AttachmentRef `json:"attachments,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
+	// Cursor is the per-conversation eventfeed cursor for this message
+	// (v1.<conversationID>.<seq>), populated when ConversationID and
+	// ConversationSeq are known at publish time so best-effort inbox
+	// stream consumers can reconcile via conversation watch/read.
+	Cursor        string          `json:"cursor,omitempty"`
+	Read          bool            `json:"read"`
+	DispatchState string          `json:"dispatchState,omitempty"`
+	Attachments   []AttachmentRef `json:"attachments,omitempty"`
 
 	// DispatchFailureReason and DispatchFailureCode carry the same failure
 	// detail as chatMessageResponse (nc-delivery-unreachable review R2), so
@@ -789,14 +800,24 @@ func agentStatusEvent(agent *store.Agent, now time.Time) AgentStatusEvent {
 // from before's, both built at the same instant: whether a status write
 // changed anything a subscriber sees. LastSeen and Updated are not in the
 // event, so a write that only bumps them reports false (ptone/scion#5233).
+// ContainerStatus is also excluded from the comparison: container runtimes
+// rewrite uptime strings ("Up 1 minute" -> "Up 2 minutes", "Exited (0) 2
+// minutes ago" -> "Exited (0) 3 minutes ago") on every broker heartbeat, and
+// no SSE or notification subscriber acts on ContainerStatus alone
+// (ptone/scion#10336). ContainerStatus is still carried on AgentStatusEvent
+// whenever another visible field changes.
 // A marshal failure reports true, so the event is published.
 func agentStatusVisiblyChanged(before, after *store.Agent) bool {
 	if before == nil || after == nil {
 		return true
 	}
 	now := time.Now()
-	a, errA := json.Marshal(agentStatusEvent(before, now))
-	b, errB := json.Marshal(agentStatusEvent(after, now))
+	evtBefore := agentStatusEvent(before, now)
+	evtAfter := agentStatusEvent(after, now)
+	evtBefore.ContainerStatus = ""
+	evtAfter.ContainerStatus = ""
+	a, errA := json.Marshal(evtBefore)
+	b, errB := json.Marshal(evtAfter)
 	return errA != nil || errB != nil || !bytes.Equal(a, b)
 }
 
@@ -1062,7 +1083,8 @@ func (p *eventBuilder) PublishUserMessage(ctx context.Context, msg *store.Messag
 	// the hub's agent messages stream, which a user access token may open,
 	// reads agent.<id>.message (ptone/scion#4596).
 	evt := userMessageEvent(msg, legacyAttachmentRefs(attachments))
-	chatEvt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs), chatEventOptionsOf(opts).decision)
+	chatOpts := chatEventOptionsOf(opts)
+	chatEvt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs), chatOpts.decision)
 	// Only fan out to user-inbox and project-level subjects when the
 	// recipient is actually a human user. For user→agent messages the
 	// RecipientID is the agent UUID, so publishing to user.<agentID>
@@ -1101,6 +1123,16 @@ func (p *eventBuilder) PublishUserMessage(ctx context.Context, msg *store.Messag
 				p.sink("user."+id2+".chat.dm", chatEvt)
 			}
 		}
+	} else if msg.Channel == "web" && msg.ThreadID == "" && msg.ConversationID != "" &&
+		chatOpts.conversationKind == "direct" &&
+		msg.SenderID != "" && msg.RecipientID != "" &&
+		(strings.HasPrefix(msg.Sender, "user:") || strings.HasPrefix(msg.Recipient, "user:")) {
+		// P5d: web DMs sent via /agents/{id}/message no longer carry wire ThreadID;
+		// fan out to user.<id>.chat.dm only when the conversation is kind=direct.
+		p.sink("user."+msg.SenderID+".chat.dm", chatEvt)
+		if msg.RecipientID != msg.SenderID {
+			p.sink("user."+msg.RecipientID+".chat.dm", chatEvt)
+		}
 	}
 }
 
@@ -1132,6 +1164,18 @@ type ChatEventOption func(*chatEventOptions)
 type chatEventOptions struct {
 	// decision is a decision prompt's decisions or a decision response.
 	decision *decisionEventPayload
+	// conversationKind is the resolved conversation kind ("direct", "group",
+	// etc.) when known by the caller, used to gate DM SSE fan-out when
+	// storeMsg.ThreadID is empty.
+	conversationKind string
+}
+
+// WithChatConversationKind records the resolved conversation kind on a
+// PublishUserMessage call so DM SSE fan-out only fires for kind="direct".
+func WithChatConversationKind(kind string) ChatEventOption {
+	return func(o *chatEventOptions) {
+		o.conversationKind = kind
+	}
 }
 
 // chatEventOptionsOf applies opts.
@@ -1185,6 +1229,9 @@ func userMessageEvent(msg *store.Message, attachments []AttachmentRef) UserMessa
 		DispatchState:  msg.DispatchState,
 		Attachments:    attachments,
 	}
+	if msg.ConversationID != "" && msg.ConversationSeq > 0 {
+		evt.Cursor = string(eventfeed.EncodeCursor(msg.ConversationID, msg.ConversationSeq))
+	}
 	// nc-delivery-unreachable review R2: carry the failure reason/code onto
 	// the event for a row that is already known to be failed at publish
 	// time (the phase gate and the unreachable-default override both set
@@ -1219,13 +1266,17 @@ func (p *eventBuilder) PublishChatMemberMessage(ctx context.Context, msg *store.
 
 // PublishChatTopicEvent publishes a topic lifecycle event on
 // project.<projectID>.chat.topic.
-func (p *eventBuilder) PublishChatTopicEvent(_ context.Context, projectID string, action string, topic WebChatTopic) {
+func (p *eventBuilder) PublishChatTopicEvent(ctx context.Context, projectID string, action string, topic WebChatTopic) {
 	if projectID == "" {
 		return
 	}
 	evt := TopicEvent{
 		Action: action,
 		Topic:  topic,
+	}
+	if actor := topicEventActorFromContext(ctx); actor.Kind != "" || actor.ID != "" {
+		evt.ActorKind = actor.Kind
+		evt.ActorID = actor.ID
 	}
 	p.sink("project."+projectID+".chat.topic", evt)
 }
@@ -1327,6 +1378,19 @@ func (p *eventBuilder) PublishDMPromotedEvent(_ context.Context, dmKey string, t
 	}
 	for _, userID := range dmUserParticipants(dmKey) {
 		p.sink("user."+userID+".chat.dm.promoted", evt)
+	}
+}
+
+// PublishChatDMLifecycleEvent publishes a DM lifecycle event to each user
+// participant of the DM on user.<id>.chat.dm.lifecycle.
+func (p *eventBuilder) PublishChatDMLifecycleEvent(_ context.Context, dmKey, action, conversationID string) {
+	evt := ChatDMLifecycleEvent{
+		ConversationKey: dmKey,
+		ConversationID:  conversationID,
+		Action:          action,
+	}
+	for _, userID := range dmUserParticipants(dmKey) {
+		p.sink("user."+userID+".chat.dm.lifecycle", evt)
 	}
 }
 

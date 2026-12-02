@@ -46,9 +46,11 @@ import {
   FEATURE_FLAGS_CHANGED_EVENT,
   VIEW_AS_MEMBER_FLAG,
   agentSecretsEnabled,
+  commandRequestsEnabled,
   decisionsEnabled,
   isFeatureEnabled,
   isInboxDashboardEnabled,
+  tokenBudgetsEnabled,
 } from '../../utils/feature-flags.js';
 import { showToast } from '../../utils/toast.js';
 
@@ -89,7 +91,7 @@ const PROFILE_SECTIONS: NavSection[] = [
       { path: '/profile/env', label: 'Environment Variables', icon: 'terminal' },
       { path: '/profile/secrets', label: 'Secrets', icon: 'shield-lock' },
       { path: '/profile/tokens', label: 'Access Tokens', icon: 'key' },
-      { path: '/profile/skills', label: 'Skills', icon: 'puzzle' },
+      { path: '/profile/skills', label: 'Skills', icon: 'book' },
       { path: '/profile/templates', label: 'Templates', icon: 'file-earmark-code' },
     ],
   },
@@ -102,6 +104,7 @@ const PROFILE_SECTIONS: NavSection[] = [
     items: [
       { path: '/profile/telegram', label: 'Telegram', icon: 'send' },
       { path: '/profile/teams', label: 'Microsoft Teams', icon: 'chat-square' },
+      { path: '/profile/slack', label: 'Slack', icon: 'hash' },
     ],
   },
 ];
@@ -151,9 +154,17 @@ export class ScionProfileNav extends LitElement {
   @state()
   private agentSecretsFlagEnabled = false;
 
+  /** Whether `hub.command_requests` is enabled. */
+  @state()
+  private commandRequestsFlagEnabled = false;
+
   /** Whether `web.inbox_dashboard` is enabled. */
   @state()
   private inboxEnabled = false;
+
+  /** Whether `tokenomics.token_budgets` (and `usage_ledger`) is enabled. */
+  @state()
+  private tokenBudgetsFlagEnabled = false;
 
   /** Formatted total badge for the Inbox nav link (`N` / `N+` / null). */
   @state()
@@ -219,6 +230,10 @@ export class ScionProfileNav extends LitElement {
     if (nextAgentSecrets !== this.agentSecretsFlagEnabled) {
       this.agentSecretsFlagEnabled = nextAgentSecrets;
     }
+    const nextCommandRequests = commandRequestsEnabled();
+    if (nextCommandRequests !== this.commandRequestsFlagEnabled) {
+      this.commandRequestsFlagEnabled = nextCommandRequests;
+    }
     const nextInbox = isInboxDashboardEnabled();
     if (nextInbox !== this.inboxEnabled) {
       this.inboxEnabled = nextInbox;
@@ -229,6 +244,10 @@ export class ScionProfileNav extends LitElement {
       } else {
         this.inboxBadge = null;
       }
+    }
+    const nextTokenBudgets = tokenBudgetsEnabled();
+    if (nextTokenBudgets !== this.tokenBudgetsFlagEnabled) {
+      this.tokenBudgetsFlagEnabled = nextTokenBudgets;
     }
   };
 
@@ -750,7 +769,9 @@ export class ScionProfileNav extends LitElement {
     }
     this.decisionsEnabled = decisionsEnabled();
     this.agentSecretsFlagEnabled = agentSecretsEnabled();
+    this.commandRequestsFlagEnabled = commandRequestsEnabled();
     this.inboxEnabled = isInboxDashboardEnabled();
+    this.tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
     if (this.decisionsEnabled || this.inboxEnabled) {
       this.ensureProfileStateScope();
     }
@@ -976,7 +997,8 @@ export class ScionProfileNav extends LitElement {
               </div>
             `
           : (this.decisionsEnabled && this.decisionsNavVisibility === 'visible') ||
-              this.agentSecretsFlagEnabled
+              this.agentSecretsFlagEnabled ||
+              this.commandRequestsFlagEnabled
             ? html`
                 <div class="nav-section nav-section-decisions">
                   <ul class="nav-list">
@@ -1009,6 +1031,22 @@ export class ScionProfileNav extends LitElement {
                             >
                               <sl-icon name="shield-lock"></sl-icon>
                               <span class="nav-link-text">Agent Secrets</span>
+                            </a>
+                          </li>
+                        `
+                      : nothing}
+                    ${this.commandRequestsFlagEnabled
+                      ? html`
+                          <li class="nav-item">
+                            <a
+                              href="/profile/agent-executions"
+                              data-agent-executions-nav-link
+                              class="nav-link ${this.isActive('/profile/agent-executions')
+                                ? 'active'
+                                : ''}"
+                            >
+                              <sl-icon name="terminal"></sl-icon>
+                              <span class="nav-link-text">Agent Executions</span>
                             </a>
                           </li>
                         `
@@ -1056,6 +1094,25 @@ export class ScionProfileNav extends LitElement {
             </div>
           `
         )}
+        ${this.tokenBudgetsFlagEnabled
+          ? html`
+              <div class="nav-section" data-token-budgets-nav-section>
+                <div class="nav-section-title">Usage</div>
+                <ul class="nav-list">
+                  <li class="nav-item">
+                    <a
+                      href="/profile/budgets"
+                      data-token-budgets-nav-link
+                      class="nav-link ${this.isActive('/profile/budgets') ? 'active' : ''}"
+                    >
+                      <sl-icon name="speedometer2"></sl-icon>
+                      <span class="nav-link-text">My Budgets</span>
+                    </a>
+                  </li>
+                </ul>
+              </div>
+            `
+          : nothing}
       </nav>
 
       ${renderAttribution('sidebar-attribution')}

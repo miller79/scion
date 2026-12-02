@@ -637,8 +637,17 @@ type Store interface {
 	// Tokenomics Track 2 raw trajectory segments (ptone/scion#9250)
 	TrajectorySegmentStore
 
+	// Tokenomics Track 2 broker harvest outcome records (ptone/scion#9253)
+	TrajectoryHarvestStore
+
 	// Pre-suspend terminal screen snapshots (ptone/scion#8530)
 	AgentSuspendScreenStore
+
+	// Resumable chunked web upload sessions (ptone/scion#8654)
+	UploadSessionStore
+
+	// Per-project Git SSH key metadata and pinned known_hosts (ptone/scion#1421)
+	ProjectGitSSHKeyStore
 }
 
 // StallCutoffs holds the activity-age cutoffs used by MarkStalledAgents.
@@ -679,12 +688,23 @@ type AgentStore interface {
 	// DeletedAt is set. Missing or malformed IDs are silently skipped.
 	GetAgentsByIDsIncludingDeleted(ctx context.Context, ids []string) (map[string]*Agent, error)
 
-	// UpdateAgent updates an existing agent.
+	// UpdateAgent updates an existing non-deleted agent.
 	// Uses optimistic locking via StateVersion.
-	// Returns ErrNotFound if agent doesn't exist.
-	// Returns ErrVersionConflict if the version doesn't match.
-	// It never writes soft_delete_op_id (see SetAgentSoftDeleteOpID).
+	// Returns ErrVersionConflict if the version doesn't match (including when
+	// a concurrent soft delete bumped StateVersion).
+	// Returns ErrNotFound if the agent doesn't exist, or if StateVersion
+	// matches on a soft-deleted row.
+	// It never writes soft_delete_op_id (see SetAgentSoftDeleteOpID),
+	// deleted_at (see UpdateAgentDeletion / FinalizeAgentDeletion / RestoreAgent),
+	// or last_seen (see CreateAgent / UpdateAgentStatus).
 	UpdateAgent(ctx context.Context, agent *Agent) error
+
+	// RestoreAgent clears deleted_at on a soft-deleted agent, compare-and-set
+	// on expectedVersion, and bumps state_version. It is the only post-create
+	// path that clears deleted_at. Returns the new state version; ErrNotFound
+	// if the agent does not exist or is not soft-deleted; ErrVersionConflict
+	// if the version does not match.
+	RestoreAgent(ctx context.Context, id string, expectedVersion int64) (int64, error)
 
 	// UpdateAgentConfig writes only the agent's applied config (and its
 	// harness_config shadow) and pending config, compare-and-set on
@@ -696,6 +716,28 @@ type AgentStore interface {
 	// state version; ErrNotFound if the agent doesn't exist or is
 	// soft-deleted; ErrVersionConflict if the version doesn't match.
 	UpdateAgentConfig(ctx context.Context, agentID string, expectedVersion int64, applied *AgentAppliedConfig, pending *AgentPendingConfig) (int64, error)
+
+	// UpdateAgentAppliedConfigMaintenance writes only the agent's applied
+	// config (and its harness_config shadow) for maintenance migrations,
+	// compare-and-set on expectedVersion, and bumps state_version. Unlike
+	// UpdateAgent and UpdateAgentConfig, it permits soft-deleted rows (no
+	// deleted_at IS NULL predicate) so maintenance sweeps scanning
+	// IncludeDeleted: true can rewrite persisted config on retained
+	// soft-deleted agents without touching deleted_at, last_seen, phase,
+	// status, or pending_config. Preserves the row's recorded native Cloud
+	// Run decision. Returns the new state version; ErrNotFound if the agent
+	// does not exist; ErrVersionConflict if expectedVersion does not match.
+	UpdateAgentAppliedConfigMaintenance(ctx context.Context, agentID string, expectedVersion int64, applied *AgentAppliedConfig) (int64, error)
+
+	// FailSoftDeletedAgentReincarnation records reincarnation_state="failed"
+	// (and, when applied is non-nil, restores applied_config and its
+	// harness_config shadow) on a soft-deleted agent, compare-and-set on
+	// expectedVersion, and bumps state_version. It matches only rows with
+	// deleted_at IS NOT NULL and never writes deleted_at, last_seen, phase,
+	// status, or pending_config. Returns the new state version; ErrNotFound
+	// if the agent does not exist or is not soft-deleted; ErrVersionConflict
+	// if expectedVersion does not match.
+	FailSoftDeletedAgentReincarnation(ctx context.Context, agentID string, expectedVersion int64, applied *AgentAppliedConfig, now time.Time) (int64, error)
 
 	// SetAgentSoftDeleteOpID sets the agent's soft_delete_op_id to opID, or
 	// clears it to NULL when opID is empty. It is the only writer of that
@@ -1770,6 +1812,16 @@ type AgentStatusUpdate struct {
 	// (ptone/scion#7855); nil when there is none. It sets
 	// last_live_process_at, and last_live_work_at when SuppressStall is set.
 	LiveWork *LiveWork `json:"liveWork,omitempty"`
+	// BackgroundWork is Tier 3 low-CPU background work reported on the
+	// container's heartbeat (ptone/scion#9751). Carried separately from
+	// LiveWork so older Hubs that lack runtime-tiered caps drop it as an
+	// unknown JSON field. Subject to BackgroundLivenessCaps; never sets
+	// last_live_work_at or un-stalls.
+	BackgroundWork *LiveWork `json:"backgroundWork,omitempty"`
+	// BackgroundLivenessCaps supplies the Hub's effective runtime-tiered
+	// extension caps for BackgroundWork (ptone/scion#9751). Nil falls back
+	// to the compiled defaults. Internal to the hub — json:"-".
+	BackgroundLivenessCaps *BackgroundLivenessCaps `json:"-"`
 
 	// Limits tracking (reported by sciontool)
 	CurrentTurns      *int   `json:"currentTurns,omitempty"`
@@ -1972,6 +2024,26 @@ type ProjectStore interface {
 	// Returns ErrNotFound if the project doesn't exist.
 	UpdateProjectGitHubAppStatus(ctx context.Context, projectID string, status *GitHubAppProjectStatus) error
 
+	// UpdateProjectGitHubExtraRepos is the sole full-list writer for the
+	// project's github_extra_repos column (UpdateProject never writes it).
+	// It performs a compare-and-set on expectedVersion (the SHA-256 hash of
+	// the previously stored value from HashGitHubExtraRepos), returning the
+	// new version hash on success, ErrVersionConflict on mismatch, or
+	// ErrNotFound if the project does not exist.
+	UpdateProjectGitHubExtraRepos(ctx context.Context, projectID string, expectedVersion string, repos []GitHubExtraRepo) (string, error)
+
+	// MarkProjectGitHubExtraReposRemoved sets RemovedFromInstallationAt on any
+	// stored extra-repo entry matching repos (case-insensitive) that is not
+	// already flagged, in a single-column read-modify-write transaction. It
+	// never deletes entries. Returns the count of newly flagged entries.
+	MarkProjectGitHubExtraReposRemoved(ctx context.Context, projectID string, repos []string, removedAt time.Time) (int, error)
+
+	// ClearProjectGitHubExtraReposRemoved clears RemovedFromInstallationAt on
+	// any stored extra-repo entry matching repos (case-insensitive) that is
+	// currently flagged, in a single-column read-modify-write transaction.
+	// Returns the count of cleared entries.
+	ClearProjectGitHubExtraReposRemoved(ctx context.Context, projectID string, repos []string) (int, error)
+
 	// DeleteProject removes a project by ID.
 	// It does not deactivate the delegation edges or service-account
 	// assignments of the project's agents, which have no foreign key to the
@@ -2019,6 +2091,12 @@ type ProjectStore interface {
 	// ErrRevisionConflict on mismatch. This is the only path that may change
 	// the policy; generic UpdateProject must NOT update these fields.
 	UpdateProjectMessagingPolicy(ctx context.Context, projectID string, inbound string, expectedRevision int64) (*Project, error)
+
+	// UpdateProjectSettings atomically updates a project's annotations and
+	// increments its settings_revision counter. When expectedRevision is non-nil,
+	// the update succeeds only if the stored settings_revision matches
+	// *expectedRevision; otherwise ErrRevisionConflict is returned.
+	UpdateProjectSettings(ctx context.Context, projectID string, annotations map[string]string, expectedRevision *int64) (*Project, error)
 
 	// GetProjectSystemOneInstances returns the sorted, deduplicated list of
 	// System One hub instance names allowed for projectID (empty by default on
@@ -2477,13 +2555,16 @@ type MessageHoldStore interface {
 	UnbindMessageDeliveryWithProof(ctx context.Context, deliveryID string, messageIDs []string, notReached string) error
 
 	// PrepareOrHoldMessage runs before broker dispatch for conduit-delivered
-	// agents: in one transaction under the target agent's row lock it captures
+	// agents (and for non-conduit sends when an agent delivery hold marker is
+	// present): in one transaction under the target agent's row lock it captures
 	// the agent's current run_id into hold_launch_id on messageID, and if the
 	// agent currently has a hold marker (agent_delivery_holds), is eligible
 	// for holding, and is under maxHeld, transitions the row to
 	// awaiting_session with hold_until = COALESCE(hold_until, marker.hold_until)
-	// and updates held_count.
-	PrepareOrHoldMessage(ctx context.Context, agentID, messageID string, maxHeld int) (PrepareOrHoldResult, error)
+	// and updates held_count. queueMode selects whether to queue behind any
+	// active hold (HoldQueueModeAny, Conduit path) or only behind ready holds
+	// and active zero-count drains (HoldQueueModeReadyOnly, non-Conduit path).
+	PrepareOrHoldMessage(ctx context.Context, agentID, messageID string, maxHeld int, queueMode HoldQueueMode) (PrepareOrHoldResult, error)
 
 	// HoldMessageAwaitingSession atomically evaluates the hold preconditions
 	// for a broker awaiting_session report and, when all hold, consumes and
@@ -2500,8 +2581,10 @@ type MessageHoldStore interface {
 	// awaiting_session) and syncing or deleting the agent's hold marker in the
 	// same transaction. When an active re-drive lease is held on agentID's
 	// marker, only the lease owner (passed via WithRedriveLeaseOwner) may
-	// claim rows.
-	ClaimHeldMessages(ctx context.Context, agentID string, limit int) ([]Message, error)
+	// claim rows. When holdKinds is non-empty, only rows whose hold_kind
+	// matches one of holdKinds ("" matches SQL NULL / session holds) are
+	// claimed.
+	ClaimHeldMessages(ctx context.Context, agentID string, limit int, holdKinds ...string) ([]Message, error)
 
 	// AcquireAgentRedriveLease acquires or re-enters an exclusive cross-replica
 	// re-drive lease (claim_owner, claim_until) on agentID's agent_delivery_holds
@@ -2539,11 +2622,13 @@ type MessageHoldStore interface {
 	// an agent_delivery_holds marker row, ordered by marker creation time.
 	ListAgentDeliveryHoldAgentIDs(ctx context.Context) ([]string, error)
 
-	// ExpireHeldMessagesForAgent atomically fails all awaiting_session rows
-	// for agentID with reason, removes the agent's hold marker in the same
-	// transaction, and returns the rows that transitioned so callers can send
-	// sender failure notices.
-	ExpireHeldMessagesForAgent(ctx context.Context, agentID, reason string) ([]Message, error)
+	// ExpireHeldMessagesForAgent atomically fails awaiting_session rows
+	// for agentID with reason, syncs or removes the agent's hold marker in
+	// the same transaction, and returns the rows that transitioned so callers
+	// can send sender failure notices. When holdKinds is non-empty, only rows
+	// whose hold_kind matches one of holdKinds ("" matches SQL NULL / session
+	// holds) are expired.
+	ExpireHeldMessagesForAgent(ctx context.Context, agentID, reason string, holdKinds ...string) ([]Message, error)
 
 	// ExpireHeldMessagesPastDeadline atomically fails up to limit
 	// awaiting_session rows whose hold_until <= database now with reason,
@@ -3313,6 +3398,11 @@ type GroupStore interface {
 	// GetEffectiveGroupsForAgent returns all groups an agent belongs to,
 	// including the implicit project_agents group and transitive parent groups.
 	GetEffectiveGroupsForAgent(ctx context.Context, agentID string) ([]string, error)
+
+	// GetEffectiveGroupMemberUserIDs returns all distinct active (non-expired)
+	// user IDs who belong to groupID directly or transitively through nested
+	// child groups, sorted ascending.
+	GetEffectiveGroupMemberUserIDs(ctx context.Context, groupID string) ([]string, error)
 
 	// GetParentGroups returns all ancestor groups of the given group —
 	// i.e., groups that transitively contain this group as a child.
@@ -4672,8 +4762,13 @@ type ConversationStore interface {
 	// Returns ErrNotFound if the conversation doesn't exist.
 	GetConversation(ctx context.Context, id string) (*Conversation, error)
 
-	// UpdateConversation updates an existing conversation.
+	// UpdateConversation updates an existing conversation's mutable metadata.
 	// Returns ErrNotFound if the conversation doesn't exist.
+	//
+	// Lifecycle timestamps (ArchivedAt and DeletedAt) are ignored by
+	// UpdateConversation: they are owned solely by dedicated lifecycle methods
+	// (such as DeleteConversation) so a caller with a stale Conversation
+	// snapshot cannot clear or resurrect a concurrent archive or delete.
 	//
 	// A conversation keeps the project it was created with. The row is
 	// written only when the requested ProjectID equals the stored one; a nil
@@ -4686,6 +4781,14 @@ type ConversationStore interface {
 	// DeleteConversation soft-deletes a conversation by setting DeletedAt.
 	// Returns ErrNotFound if the conversation doesn't exist.
 	DeleteConversation(ctx context.Context, id string) error
+
+	// SetConversationArchived sets (when at != nil) or clears (when at == nil)
+	// conversations.archived_at on a live (deleted_at IS NULL) conversation.
+	// Archiving an already-archived conversation is idempotent and preserves
+	// its existing ArchivedAt timestamp. If pred.InactiveBefore is non-nil,
+	// the row must also have last_activity_at < *pred.InactiveBefore.
+	// Returns ErrNotFound if no live conversation matches the predicates.
+	SetConversationArchived(ctx context.Context, id string, at *time.Time, pred ArchivePredicate) (*Conversation, error)
 
 	// ListConversations returns conversations matching the filter.
 	ListConversations(ctx context.Context, filter ConversationFilter, opts ListOptions) (*ListResult[Conversation], error)
@@ -4728,6 +4831,12 @@ type ConversationStore interface {
 
 	// GetConversationsForPrincipal returns conversations a principal participates in (active, left_at IS NULL).
 	GetConversationsForPrincipal(ctx context.Context, principalKind, principalID string) ([]Conversation, error)
+
+	// GetConversationsForPrincipalFiltered returns conversations a principal
+	// actively participates in (left_at IS NULL, conversation deleted_at IS NULL),
+	// honouring filter.Archived ("exclude" default | "include" | "only") and any
+	// other non-empty filter fields.
+	GetConversationsForPrincipalFiltered(ctx context.Context, principalKind, principalID string, filter ConversationFilter) ([]Conversation, error)
 
 	// AddAddressee adds an addressee record to a message.
 	// Returns ErrAlreadyExists if the addressee already exists.
@@ -5488,6 +5597,12 @@ type QuotaStore interface {
 	// UpdateEntitlementBinding updates an existing entitlement binding.
 	// Returns ErrNotFound if the binding doesn't exist.
 	UpdateEntitlementBinding(ctx context.Context, binding *EntitlementBinding) (*EntitlementBinding, error)
+
+	// UpdateEntitlementBindingIfMatch atomically updates an existing entitlement
+	// binding only if its stored updated_at (at microsecond precision) matches
+	// expectedUpdatedAt. Returns ErrRevisionConflict on mismatch or ErrNotFound
+	// if the binding does not exist.
+	UpdateEntitlementBindingIfMatch(ctx context.Context, binding *EntitlementBinding, expectedUpdatedAt time.Time) (*EntitlementBinding, error)
 
 	// DeleteEntitlementBinding deletes an entitlement binding by ID.
 	// Returns ErrNotFound if the binding doesn't exist.

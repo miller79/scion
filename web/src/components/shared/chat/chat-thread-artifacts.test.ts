@@ -181,7 +181,6 @@ describe('scion-chat-thread artifact references', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: '',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -204,6 +203,51 @@ describe('scion-chat-thread artifact references', () => {
     });
     expect(internals.getMessageArtifactRefs('sent-1')).toEqual([VIEW]);
     expect(showToastMock).toHaveBeenCalledWith('1 artifact reference(s) not attached', 'warning');
+  });
+
+  it('surfaces attachmentWarnings from the send response as a warning toast', async () => {
+    apiFetch.mockResolvedValue(history({ items: [] }));
+    const el = await mount();
+    apiFetch.mockImplementation((url: string, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === 'POST'
+          ? ({
+              ok: true,
+              status: 201,
+              json: () =>
+                Promise.resolve({
+                  id: 'sent-warn-1',
+                  attachmentWarnings: [
+                    {
+                      id: 'att-1',
+                      path: 'race.txt',
+                      reason: 'attachment was already sent in another message',
+                    },
+                  ],
+                }),
+            } as unknown as Response)
+          : history({ items: [] })
+      )
+    );
+    const internals = el as unknown as {
+      handleChatSendV2(e: CustomEvent<ChatSendDetail>): Promise<void>;
+    };
+    await internals.handleChatSendV2(
+      new CustomEvent<ChatSendDetail>('chat-send', {
+        detail: {
+          text: 'see file',
+          plain: false,
+          interrupt: false,
+          onSuccess: vi.fn(),
+          mentions: [],
+          attachmentIds: ['att-1'],
+        },
+      })
+    );
+    expect(showToastMock).toHaveBeenCalledWith(
+      'Attachment "race.txt" was not attached: attachment was already sent in another message',
+      'warning'
+    );
   });
 
   /** Dispatches a live chat event for message id, with optional metadata.artifacts. */

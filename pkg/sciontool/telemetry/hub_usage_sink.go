@@ -109,10 +109,11 @@ func (c HubUsageSinkConfig) heartbeatInterval() time.Duration {
 // HubUsageSink drains finalized usage batches from an AnalyticsOutbox to the
 // Hub and sends periodic meter-health heartbeats.
 type HubUsageSink struct {
-	cfg          HubUsageSinkConfig
-	outbox       *AnalyticsOutbox
-	lastActivity atomic.Int64 // UnixNano of most recent observed source activity
-	now          func() time.Time
+	cfg              HubUsageSinkConfig
+	outbox           *AnalyticsOutbox
+	lastActivity     atomic.Int64 // UnixNano of most recent observed source activity
+	lastBudgetNotice atomic.Pointer[string]
+	now              func() time.Time
 }
 
 // NewHubUsageSink creates a Hub usage sink for outbox. Returns nil if outbox
@@ -185,14 +186,14 @@ func (s *HubUsageSink) directOTelSuppressed() bool {
 	return s.cfg.SuppressDirectOTel
 }
 
-func (s *HubUsageSink) ledgerMeta() (epoch string, seq int64) {
+func (s *HubUsageSink) ledgerMeta() (epoch string, seq int64, relocatedUndelivered, relocatedHubCount int64) {
 	if s.outbox == nil {
-		return "", 0
+		return "", 0, 0, 0
 	}
 	if ledger, err := s.outbox.LedgerSnapshot(); err == nil {
-		return ledger.Epoch, ledger.LastSeq
+		return ledger.Epoch, ledger.LastSeq, ledger.RelocatedUndelivered, ledger.RelocatedHubCount
 	}
-	return "", 0
+	return "", 0, 0, 0
 }
 
 // EffectiveMaxBatchBytes returns the payload byte budget for DrainBatch after
@@ -200,7 +201,7 @@ func (s *HubUsageSink) ledgerMeta() (epoch string, seq int64) {
 // serialized HTTP request body stays within MaxBatchBytes.
 func (s *HubUsageSink) EffectiveMaxBatchBytes() int {
 	limit := s.cfg.maxBatchBytes()
-	epoch, seq := s.ledgerMeta()
+	epoch, seq, relocUndelivered, relocHubCount := s.ledgerMeta()
 	probe := telemetrycontract.UsageIngestRequest{
 		Events:               []telemetrycontract.UsageEvent{},
 		RunID:                s.cfg.RunID,
@@ -210,6 +211,8 @@ func (s *HubUsageSink) EffectiveMaxBatchBytes() int {
 		SupportedSignals:     s.supportedSignals(),
 		SchemaDriftDetected:  s.schemaDriftDetected(),
 		FinalState:           telemetrycontract.MeterFinalStateIncomplete,
+		RelocatedUndelivered: relocUndelivered,
+		RelocatedHubCount:    relocHubCount,
 	}
 	overhead := 256
 	if b, err := json.Marshal(probe); err == nil {
@@ -259,7 +262,7 @@ func (s *HubUsageSink) SendBatch(ctx context.Context, lines [][]byte) (BatchSend
 		return BatchSendOutcome{RejectedIndices: rejected}, nil
 	}
 
-	ledgerEpoch, ledgerSeq := s.ledgerMeta()
+	ledgerEpoch, ledgerSeq, relocUndelivered, relocHubCount := s.ledgerMeta()
 
 	// Partition into contiguous groups sharing (run_id, producer_epoch,
 	// direct_otel_suppressed) so each Hub ingest request has a single
@@ -277,7 +280,7 @@ func (s *HubUsageSink) SendBatch(ctx context.Context, lines [][]byte) (BatchSend
 			eventDirectOTelSuppressed(&events[end]) == groupSuppressed {
 			end++
 		}
-		if err := s.sendGroup(ctx, events[start:end], origIndex[start:end], ledgerEpoch, ledgerSeq, &rejected); err != nil {
+		if err := s.sendGroup(ctx, events[start:end], origIndex[start:end], ledgerEpoch, ledgerSeq, relocUndelivered, relocHubCount, &rejected); err != nil {
 			return BatchSendOutcome{}, err
 		}
 		start = end
@@ -292,6 +295,8 @@ func (s *HubUsageSink) sendGroup(
 	origIndices []int,
 	ledgerEpoch string,
 	ledgerSeq int64,
+	relocUndelivered int64,
+	relocHubCount int64,
 	rejected *[]int,
 ) error {
 	if len(events) == 0 {
@@ -332,6 +337,8 @@ func (s *HubUsageSink) sendGroup(
 		SupportedSignals:     s.supportedSignals(),
 		DirectOTelSuppressed: directSuppressed,
 		SchemaDriftDetected:  s.schemaDriftDetected(),
+		RelocatedUndelivered: relocUndelivered,
+		RelocatedHubCount:    relocHubCount,
 	}
 
 	// Proactive re-encoded size check (O2): encoding/json HTML-escaping or
@@ -341,10 +348,10 @@ func (s *HubUsageSink) sendGroup(
 	if len(events) > 1 {
 		if encoded, err := json.Marshal(req); err == nil && len(encoded) > s.cfg.maxBatchBytes() {
 			mid := len(events) / 2
-			if err := s.sendGroup(ctx, events[:mid], origIndices[:mid], ledgerEpoch, ledgerSeq, rejected); err != nil {
+			if err := s.sendGroup(ctx, events[:mid], origIndices[:mid], ledgerEpoch, ledgerSeq, relocUndelivered, relocHubCount, rejected); err != nil {
 				return err
 			}
-			return s.sendGroup(ctx, events[mid:], origIndices[mid:], ledgerEpoch, ledgerSeq, rejected)
+			return s.sendGroup(ctx, events[mid:], origIndices[mid:], ledgerEpoch, ledgerSeq, relocUndelivered, relocHubCount, rejected)
 		}
 	}
 
@@ -353,10 +360,10 @@ func (s *HubUsageSink) sendGroup(
 		if errors.Is(err, ErrPayloadTooLarge) {
 			if len(events) > 1 {
 				mid := len(events) / 2
-				if err := s.sendGroup(ctx, events[:mid], origIndices[:mid], ledgerEpoch, ledgerSeq, rejected); err != nil {
+				if err := s.sendGroup(ctx, events[:mid], origIndices[:mid], ledgerEpoch, ledgerSeq, relocUndelivered, relocHubCount, rejected); err != nil {
 					return err
 				}
-				return s.sendGroup(ctx, events[mid:], origIndices[mid:], ledgerEpoch, ledgerSeq, rejected)
+				return s.sendGroup(ctx, events[mid:], origIndices[mid:], ledgerEpoch, ledgerSeq, relocUndelivered, relocHubCount, rejected)
 			}
 			// Single event exceeded the Hub's payload limit on its own: dead-letter only this event.
 			log.Warn("Hub usage sink: single event %s exceeded payload limit (413); dead-lettering", events[0].EventID)
@@ -370,6 +377,7 @@ func (s *HubUsageSink) sendGroup(
 		if s.cfg.OnSuppressChanged != nil {
 			s.cfg.OnSuppressChanged(resp.SuppressDirectOTel)
 		}
+		s.logBudgetNotice(resp.BudgetNotice)
 		for _, rej := range resp.Rejected {
 			if rej.Index >= 0 && rej.Index < len(origIndices) {
 				*rejected = append(*rejected, origIndices[rej.Index])
@@ -390,7 +398,7 @@ func (s *HubUsageSink) SendHeartbeat(ctx context.Context, finalState string) err
 	if s.cfg.RunID != "" {
 		_ = s.outbox.EnsureRunEpoch(s.cfg.RunID)
 	}
-	epoch, seq := s.ledgerMeta()
+	epoch, seq, relocUndelivered, relocHubCount := s.ledgerMeta()
 	if epoch == "" {
 		return nil
 	}
@@ -404,15 +412,33 @@ func (s *HubUsageSink) SendHeartbeat(ctx context.Context, finalState string) err
 		DirectOTelSuppressed: s.directOTelSuppressed(),
 		SchemaDriftDetected:  s.schemaDriftDetected(),
 		FinalState:           finalState,
+		RelocatedUndelivered: relocUndelivered,
+		RelocatedHubCount:    relocHubCount,
 	}
 	resp, err := s.cfg.Post(ctx, req)
 	if err != nil {
 		return err
 	}
-	if resp != nil && s.cfg.OnSuppressChanged != nil {
-		s.cfg.OnSuppressChanged(resp.SuppressDirectOTel)
+	if resp != nil {
+		if s.cfg.OnSuppressChanged != nil {
+			s.cfg.OnSuppressChanged(resp.SuppressDirectOTel)
+		}
+		s.logBudgetNotice(resp.BudgetNotice)
 	}
 	return nil
+}
+
+func (s *HubUsageSink) logBudgetNotice(n *telemetrycontract.UsageBudgetNotice) {
+	if n == nil {
+		return
+	}
+	key := n.State + "|" + n.Limit + "|" + n.ScopeKind + "|" + n.WindowEnd + "|" + n.TokenAction
+	if prev := s.lastBudgetNotice.Load(); prev != nil && *prev == key {
+		return
+	}
+	s.lastBudgetNotice.Store(&key)
+	log.Warn("Hub usage sink: token budget %s (%s, scope=%s, %d/%d tokens, resets %s, action=%s)",
+		n.State, n.Limit, n.ScopeKind, n.Consumed, n.Max, n.WindowEnd, n.TokenAction)
 }
 
 func eventDirectOTelSuppressed(ev *telemetrycontract.UsageEvent) bool {

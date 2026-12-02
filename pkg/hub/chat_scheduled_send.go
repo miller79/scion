@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -224,8 +225,8 @@ func scheduledSendCaller(w http.ResponseWriter, r *http.Request, action Action) 
 		return nil
 	}
 	logAuthzDenial(r, GetIdentityFromContext(ctx), Resource{Type: "chat_scheduled_message"}, action, refusal)
-	writeError(w, http.StatusForbidden, ErrCodeForbidden,
-		"scheduled messages require a signed-in session", nil)
+	writeSessionOnlyDenial(w, ErrCodeForbidden,
+		"scheduled messages require a signed-in session", authzop.ReasonInteractiveState)
 	return nil
 }
 
@@ -1120,7 +1121,14 @@ func (s *Server) checkScheduledFire(ctx context.Context, m *ScheduledChatMessage
 		if err != nil {
 			return scheduledFireCheck{transient: true}
 		}
-		if ref := refs[replyToID]; ref == nil || ref.ThreadID != m.ConversationKey {
+		s.mu.RLock()
+		wcs := s.webChatStore
+		s.mu.RUnlock()
+		convID, err := s.conversationIDForKey(ctx, wcs, m.ConversationKey)
+		if err != nil {
+			return scheduledFireCheck{transient: true}
+		}
+		if ref := refs[replyToID]; ref == nil || !sameConversation(ref, convID) {
 			replyToID = ""
 		}
 	}
@@ -1301,7 +1309,7 @@ func (s *Server) fireScheduledMessage(ctx context.Context, sms ScheduledMessageS
 		// detached resume completed) leave no stored message row. If the
 		// sweeper was cut short, hand the row back to pending so the next
 		// sweep retries it instead of recording a false failure.
-		if (serr.wakeFailure != "" || serr.notPersisted) && cutShort() {
+		if (serr.wakeFailure != "" || serr.notPersisted) && (cutShort() || (serr.Code == ErrCodeUnavailable && s.ShuttingDown())) {
 			return s.releaseScheduledMessage(base, sms, m)
 		}
 		scheduledSendLog().Info("scheduled send: delivery refused", "id", m.ID, "status", serr.Status, "code", serr.Code)

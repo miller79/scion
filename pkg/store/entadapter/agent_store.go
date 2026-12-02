@@ -84,15 +84,20 @@ type AgentStore struct {
 	// shared with transactional copies of this store (usage_ledger_store.go).
 	// Nil when tokenomics.usage_ledger is off.
 	runAttribution *runAttributionConfigSlot
-	entTx          *ent.Tx
+	// trajectoryCapture is the optional Hub state reader used to stamp
+	// capture_policy and notice_version on new run_attribution rows. Shared
+	// with UsageLedgerStore and transactional copies of this store.
+	trajectoryCapture *trajectoryCaptureStateSlot
+	entTx             *ent.Tx
 }
 
 // NewAgentStore creates a new Ent-backed AgentStore.
 func NewAgentStore(client *ent.Client) *AgentStore {
 	return &AgentStore{
-		client:         client,
-		lifecycle:      newLifecycleObserverSlot(),
-		runAttribution: newRunAttributionConfigSlot(),
+		client:            client,
+		lifecycle:         newLifecycleObserverSlot(),
+		runAttribution:    newRunAttributionConfigSlot(),
+		trajectoryCapture: newTrajectoryCaptureStateSlot(),
 	}
 }
 
@@ -238,6 +243,7 @@ func entAgentToStore(a *ent.Agent) *store.Agent {
 	sa.LastLiveProcessAt = copyTimePtr(a.LastLiveProcessAt)
 	sa.LastLiveWorkAt = copyTimePtr(a.LastLiveWorkAt)
 	sa.LastDeliveryAt = copyTimePtr(a.LastDeliveryAt)
+	sa.LastAttachedAt = copyTimePtr(a.LastAttachedAt)
 	sa.IdleSuspendClaimUntil = copyTimePtr(a.IdleSuspendClaimUntil)
 	if a.StartedAt != nil {
 		sa.StartedAt = *a.StartedAt
@@ -783,11 +789,13 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 		// WP1 design 5.2 (N11): while an observer is installed, both fast
 		// paths take the transactional route, so the observer sees the
 		// locked before row and runs in the write's transaction.
-		if err := s.updateAgentObserved(ctx, obs, uid, a, expectedVersion, newVersion, now); err != nil {
+		effectiveLAE, err := s.updateAgentObserved(ctx, obs, uid, a, expectedVersion, newVersion, now)
+		if err != nil {
 			return err
 		}
 		a.Updated = now
 		a.StateVersion = newVersion
+		a.LastActivityEvent = effectiveLAE
 		return nil
 	}
 
@@ -799,7 +807,7 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 		// buildAgentUpdate reads the row's recorded native Cloud Run
 		// decision first (appliedConfigForWrite), so the write is one read
 		// and one conditional update.
-		update, err := buildAgentUpdate(ctx, s.client.Agent, uid, a, expectedVersion, newVersion, now, false)
+		update, effectiveLAE, err := buildAgentUpdate(ctx, s.client.Agent, uid, a, expectedVersion, newVersion, now, false)
 		if err != nil {
 			return err
 		}
@@ -808,10 +816,11 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 			return mapError(err)
 		}
 		if affected == 0 {
-			return agentUpdateConflictError(ctx, s.client.Agent, uid)
+			return agentUpdateConflictError(ctx, s.client.Agent, uid, expectedVersion)
 		}
 		a.Updated = now
 		a.StateVersion = newVersion
+		a.LastActivityEvent = effectiveLAE
 		return nil
 	}
 
@@ -820,13 +829,14 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 	// is already atomic on its own — no transaction needed — and it is the
 	// only path taken by a row that has never had a launch (the overwhelming
 	// majority of UpdateAgent calls while the feature is off or unused).
-	affected, err := s.tryRunningFastPath(ctx, uid, a, expectedVersion, newVersion, now)
+	affected, effectiveLAE, err := s.tryRunningFastPath(ctx, uid, a, expectedVersion, newVersion, now)
 	if err != nil {
 		return err
 	}
 	if affected {
 		a.Updated = now
 		a.StateVersion = newVersion
+		a.LastActivityEvent = effectiveLAE
 		return nil
 	}
 
@@ -839,7 +849,7 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 	// it needs (state_version, launch_state) rather than the full row, and
 	// wraps a read error the same way main's Exist-based check does.
 	injectAgentRunningRace("before_probe")
-	probeVersion, probeLaunchState, err := s.probeAgentVersionAndLaunchState(ctx, uid)
+	probeVersion, probeLaunchState, probeDeleted, err := s.probeAgentVersionAndLaunchState(ctx, uid)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return store.ErrNotFound
@@ -849,6 +859,12 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 	if probeVersion != expectedVersion {
 		return store.ErrVersionConflict
 	}
+	if probeDeleted {
+		// Short-circuit before the fast-path retry and transactional path:
+		// a current-version write on a soft-deleted row always fails with
+		// ErrNotFound, so avoid opening a transaction.
+		return store.ErrNotFound
+	}
 	if probeLaunchState != store.LaunchStateActive {
 		// The version still matches, but launch_state is no longer active —
 		// a narrow race (e.g. a concurrent EndLaunch, which never bumps
@@ -856,13 +872,14 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 		// failed UPDATE and this probe. Retry the fast path once; it should
 		// now match.
 		injectAgentRunningRace("before_retry")
-		affected, err := s.tryRunningFastPath(ctx, uid, a, expectedVersion, newVersion, now)
+		affected, effectiveLAE, err := s.tryRunningFastPath(ctx, uid, a, expectedVersion, newVersion, now)
 		if err != nil {
 			return err
 		}
 		if affected {
 			a.Updated = now
 			a.StateVersion = newVersion
+			a.LastActivityEvent = effectiveLAE
 			return nil
 		}
 		// Yet another race landed in between (e.g. a BeginLaunch
@@ -902,14 +919,17 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 		// store.WithTx) — run directly on it so this participates in the
 		// caller's transaction instead of starting (and failing to start) a
 		// nested one. The caller owns commit/rollback.
-		if err := s.updateAgentRunningTx(ctx, s.client, uid, a, expectedVersion, newVersion, now); err != nil {
+		effectiveLAE, err := s.updateAgentRunningTx(ctx, s.client, uid, a, expectedVersion, newVersion, now)
+		if err != nil {
 			return err
 		}
 		a.Updated = now
 		a.StateVersion = newVersion
+		a.LastActivityEvent = effectiveLAE
 		return nil
 	}
-	if err := s.updateAgentRunningTx(ctx, tx.Client(), uid, a, expectedVersion, newVersion, now); err != nil {
+	effectiveLAE, err = s.updateAgentRunningTx(ctx, tx.Client(), uid, a, expectedVersion, newVersion, now)
+	if err != nil {
 		_ = tx.Rollback()
 		return err
 	}
@@ -918,6 +938,7 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 	}
 	a.Updated = now
 	a.StateVersion = newVersion
+	a.LastActivityEvent = effectiveLAE
 	return nil
 }
 
@@ -925,45 +946,46 @@ func (s *AgentStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 // write, excluding rows with an active launch (agent_store.go's UpdateAgent
 // running branch). It reports whether the statement matched a row; it never
 // opens a transaction.
-func (s *AgentStore) tryRunningFastPath(ctx context.Context, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time) (bool, error) {
-	update, err := buildAgentUpdate(ctx, s.client.Agent, uid, a, expectedVersion, newVersion, now, false)
+func (s *AgentStore) tryRunningFastPath(ctx context.Context, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time) (bool, time.Time, error) {
+	update, effectiveLAE, err := buildAgentUpdate(ctx, s.client.Agent, uid, a, expectedVersion, newVersion, now, false)
 	if err != nil {
-		return false, err
+		return false, time.Time{}, err
 	}
 	update.Where(agent.Or(agent.LaunchStateIsNil(), agent.LaunchStateNEQ(store.LaunchStateActive)))
 	affected, err := update.Save(ctx)
 	if err != nil {
-		return false, mapError(err)
+		return false, time.Time{}, mapError(err)
 	}
-	return affected == 1, nil
+	return affected == 1, effectiveLAE, nil
 }
 
 // agentVersionAndLaunchState is the projection probeAgentVersionAndLaunchState
 // reads; struct tags name the columns for ent's generated Select+Scan.
 type agentVersionAndLaunchState struct {
-	StateVersion int64  `sql:"state_version"`
-	LaunchState  string `sql:"launch_state"`
+	StateVersion int64      `sql:"state_version"`
+	LaunchState  string     `sql:"launch_state"`
+	DeletedAt    *time.Time `sql:"deleted_at"`
 }
 
-// probeAgentVersionAndLaunchState reads just state_version and launch_state
-// for uid — the two columns UpdateAgent's running-write fast-path miss needs
-// to disambiguate a conflict from a genuinely active launch — rather than
-// the full row. Returns store.ErrNotFound if the row doesn't exist; any
-// other read error is wrapped the same way agentUpdateConflictError's
-// Exist-based check wraps main's.
-func (s *AgentStore) probeAgentVersionAndLaunchState(ctx context.Context, uid uuid.UUID) (int64, string, error) {
+// probeAgentVersionAndLaunchState reads just state_version, launch_state, and
+// deleted_at for uid — the columns UpdateAgent's running-write fast-path miss
+// needs to disambiguate a conflict, a soft-deleted row, or a genuinely active
+// launch — rather than the full row. Returns store.ErrNotFound if the row
+// doesn't exist; any other read error is wrapped the same way
+// agentUpdateConflictError's check wraps reads.
+func (s *AgentStore) probeAgentVersionAndLaunchState(ctx context.Context, uid uuid.UUID) (int64, string, bool, error) {
 	var rows []agentVersionAndLaunchState
 	err := s.client.Agent.Query().
 		Where(agent.IDEQ(uid)).
-		Select(agent.FieldStateVersion, agent.FieldLaunchState).
+		Select(agent.FieldStateVersion, agent.FieldLaunchState, agent.FieldDeletedAt).
 		Scan(ctx, &rows)
 	if err != nil {
-		return 0, "", fmt.Errorf("ent: check existence: %w", err)
+		return 0, "", false, fmt.Errorf("ent: check existence: %w", err)
 	}
 	if len(rows) == 0 {
-		return 0, "", store.ErrNotFound
+		return 0, "", false, store.ErrNotFound
 	}
-	return rows[0].StateVersion, rows[0].LaunchState, nil
+	return rows[0].StateVersion, rows[0].LaunchState, rows[0].DeletedAt != nil, nil
 }
 
 // agentRunningTxFailureHook, when non-nil, is called inside
@@ -1016,21 +1038,21 @@ func injectAgentRunningRace(point string) {
 // tx-scoped client when s is already inside one. It returns
 // store.ErrNotFound / store.ErrVersionConflict, without touching
 // launch_state, when the CAS did not match a row.
-func (s *AgentStore) updateAgentRunningTx(ctx context.Context, client *ent.Client, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time) error {
-	update, err := buildAgentUpdate(ctx, client.Agent, uid, a, expectedVersion, newVersion, now, s.usesRowLocks())
+func (s *AgentStore) updateAgentRunningTx(ctx context.Context, client *ent.Client, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time) (time.Time, error) {
+	update, effectiveLAE, err := buildAgentUpdate(ctx, client.Agent, uid, a, expectedVersion, newVersion, now, s.usesRowLocks())
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	affected, err := update.Save(ctx)
 	if err != nil {
-		return mapError(err)
+		return time.Time{}, mapError(err)
 	}
 	if affected == 0 {
-		return agentUpdateConflictError(ctx, client.Agent, uid)
+		return time.Time{}, agentUpdateConflictError(ctx, client.Agent, uid, expectedVersion)
 	}
 
 	if err := injectAgentRunningTxFailure(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 
 	// T1 async agent create (design §3.3): end any still-active launch as
@@ -1047,7 +1069,7 @@ func (s *AgentStore) updateAgentRunningTx(ctx context.Context, client *ent.Clien
 		SetLaunchState(store.LaunchStateEnded).
 		SetLaunchEndReason(store.LaunchEndReasonRunningObserved).
 		Save(ctx)
-	return err
+	return effectiveLAE, err
 }
 
 // updateAgentObserved is UpdateAgent while a lifecycle observer is
@@ -1056,45 +1078,45 @@ func (s *AgentStore) updateAgentRunningTx(ctx context.Context, client *ent.Clien
 // the running write's conditional launch end, a read of the after row and
 // the observer. A CAS miss returns ErrNotFound / ErrVersionConflict and
 // observes nothing.
-func (s *AgentStore) updateAgentObserved(ctx context.Context, obs store.AgentWriteObserver, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time) (err error) {
+func (s *AgentStore) updateAgentObserved(ctx context.Context, obs store.AgentWriteObserver, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time) (effectiveLAE time.Time, err error) {
 	client, tx, done, err := s.lifecycleWriteTx(ctx, obs)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer done()
 	defer markOwnTxErr(&err, tx, s.entTx)
 	before, err := lifecycleBeforeRow(ctx, client, obs, uid)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if a.Phase == "running" {
-		err = s.updateAgentRunningTx(ctx, client, uid, a, expectedVersion, newVersion, now)
+		effectiveLAE, err = s.updateAgentRunningTx(ctx, client, uid, a, expectedVersion, newVersion, now)
 	} else {
 		var update *ent.AgentUpdate
-		if update, err = buildAgentUpdate(ctx, client.Agent, uid, a, expectedVersion, newVersion, now, s.usesRowLocks()); err == nil {
+		if update, effectiveLAE, err = buildAgentUpdate(ctx, client.Agent, uid, a, expectedVersion, newVersion, now, s.usesRowLocks()); err == nil {
 			var affected int
 			if affected, err = update.Save(ctx); err != nil {
 				err = mapError(err)
 			} else if affected == 0 {
-				err = agentUpdateConflictError(ctx, client.Agent, uid)
+				err = agentUpdateConflictError(ctx, client.Agent, uid, expectedVersion)
 			}
 		}
 	}
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if before != nil {
 		after, err := lifecycleAfterRow(ctx, client, uid)
 		if err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if err := observeAgentWrite(ctx, obs, client, tx, store.AgentWrite{
 			Op: store.AgentWriteUpdate, Before: before, After: after, Now: now,
 		}); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
-	return commitLifecycleWriteTx(tx, s.entTx)
+	return effectiveLAE, commitLifecycleWriteTx(tx, s.entTx)
 }
 
 // buildAgentUpdate constructs the CAS update statement shared by both the
@@ -1107,16 +1129,16 @@ func (s *AgentStore) updateAgentObserved(ctx context.Context, obs store.AgentWri
 // row lock for that read inside the caller's transaction). a.AppliedConfig
 // is updated to the row's value, so the caller's copy matches what is
 // written.
-func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time, lock bool) (*ent.AgentUpdate, error) {
+func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a *store.Agent, expectedVersion, newVersion int64, now time.Time, lock bool) (*ent.AgentUpdate, time.Time, error) {
 	appliedRaw, native, keepNative, prior, err := appliedConfigForWrite(ctx, ac, uid, a.AppliedConfig, lock)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if a.AppliedConfig != nil {
 		a.AppliedConfig.NativeCloudRun = native
 	}
 	update := ac.Update().
-		Where(agent.IDEQ(uid), agent.StateVersionEQ(expectedVersion), keepNative).
+		Where(agent.IDEQ(uid), agent.StateVersionEQ(expectedVersion), agent.DeletedAtIsNil(), keepNative).
 		SetSlug(a.Slug).
 		SetName(a.Name).
 		SetTemplate(a.Template).
@@ -1170,7 +1192,7 @@ func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a
 		update.ClearAppliedConfig()
 	}
 	if err := setPendingConfig(update.Mutation(), a.PendingConfig); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	// Always set, never clear to NULL — see CreateAgent's identical comment
 	// and ReconcileHarnessConfigColumn's doc (ptone/scion#2146).
@@ -1182,20 +1204,28 @@ func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a
 		hc = a.HarnessConfig
 	}
 	update.SetHarnessConfig(hc)
-	if a.LastSeen.IsZero() {
-		update.ClearLastSeen()
-	} else {
-		update.SetLastSeen(a.LastSeen)
+	// Whole-row LastActivityEvent writes are monotonic: never rewind below the
+	// stored row's LastActivityEvent (for example when sciontool's first
+	// running status report lands before afterStart's stale-snapshot
+	// UpdateAgent on the sync resume path). Entering running from any
+	// non-running phase also anchors LastActivityEvent at now so a stale
+	// pre-suspension snapshot cannot cause an immediate STALLED false positive
+	// on the next stall sweep (ptone/scion#8304). Routine running -> running
+	// whole-row updates never refresh a stale LastActivityEvent to now.
+	effectiveLAE := a.LastActivityEvent
+	if prior != nil && prior.LastActivityEvent != nil && prior.LastActivityEvent.After(effectiveLAE) {
+		effectiveLAE = *prior.LastActivityEvent
 	}
-	if a.LastActivityEvent.IsZero() {
+	anchoredLAE := prior != nil &&
+		prior.Phase != string(state.PhaseRunning) &&
+		a.Phase == string(state.PhaseRunning)
+	if anchoredLAE && now.After(effectiveLAE) {
+		effectiveLAE = now
+	}
+	if effectiveLAE.IsZero() {
 		update.ClearLastActivityEvent()
 	} else {
-		update.SetLastActivityEvent(a.LastActivityEvent)
-	}
-	if a.DeletedAt.IsZero() {
-		update.ClearDeletedAt()
-	} else {
-		update.SetDeletedAt(a.DeletedAt)
+		update.SetLastActivityEvent(effectiveLAE)
 	}
 	// Execution containers hold human CLI credentials (ptone/scion#8812 §3.4 S8):
 	// changing or clearing owner_id of an execution container is refused at the
@@ -1207,7 +1237,7 @@ func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a
 			priorOwnerID = prior.OwnerID.String()
 		}
 		if a.OwnerID != priorOwnerID {
-			return nil, store.ErrShellAgentOwnerImmutable
+			return nil, time.Time{}, store.ErrShellAgentOwnerImmutable
 		}
 	}
 	if a.OwnerID == "" {
@@ -1215,7 +1245,7 @@ func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a
 	} else {
 		ownerUID, err := parseUUID(a.OwnerID)
 		if err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		update.SetOwnerID(ownerUID)
 	}
@@ -1238,20 +1268,93 @@ func buildAgentUpdate(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, a
 		update.SetLaunchError("").SetLaunchCause("")
 	}
 
-	return update, nil
+	return update, effectiveLAE, nil
 }
 
-// agentUpdateConflictError distinguishes a missing agent from a stale write
-// so callers can retry conflicts, for a CAS update that matched zero rows.
-func agentUpdateConflictError(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID) error {
-	exists, err := ac.Query().Where(agent.IDEQ(uid)).Exist(ctx)
+// agentVersionAndDeletedAt is the projection agentUpdateConflictError and
+// RestoreAgent read to disambiguate missing rows, version conflicts, and
+// soft-deleted rows.
+type agentVersionAndDeletedAt struct {
+	StateVersion int64      `sql:"state_version"`
+	DeletedAt    *time.Time `sql:"deleted_at"`
+}
+
+// agentUpdateConflictError distinguishes a missing or soft-deleted agent from
+// a stale write so callers can retry conflicts, for a CAS update that matched
+// zero rows. When state_version differs (including after a concurrent soft
+// delete that bumped state_version), it returns store.ErrVersionConflict so
+// callers that branch on ErrVersionConflict to detect delete-won continue to
+// do so; when state_version matches on a soft-deleted row, it returns
+// store.ErrNotFound.
+func agentUpdateConflictError(ctx context.Context, ac *ent.AgentClient, uid uuid.UUID, expectedVersion int64) error {
+	var rows []agentVersionAndDeletedAt
+	err := ac.Query().
+		Where(agent.IDEQ(uid)).
+		Select(agent.FieldStateVersion, agent.FieldDeletedAt).
+		Scan(ctx, &rows)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if len(rows) == 0 {
+		return store.ErrNotFound
+	}
+	if rows[0].StateVersion != expectedVersion {
+		return store.ErrVersionConflict
+	}
+	if rows[0].DeletedAt != nil {
 		return store.ErrNotFound
 	}
 	return store.ErrVersionConflict
+}
+
+// RestoreAgent clears deleted_at on a soft-deleted agent, compare-and-set on
+// expectedVersion, and bumps state_version. It is the only post-create writer
+// that clears deleted_at. When a lifecycle observer is installed, the write is
+// observed in its own transaction (or the caller's), matching UpdateAgent and
+// UpdateAgentConfig.
+func (s *AgentStore) RestoreAgent(ctx context.Context, id string, expectedVersion int64) (int64, error) {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now()
+	newVersion := expectedVersion + 1
+	write := func(ac *ent.AgentClient) (int, error) {
+		n, err := ac.Update().
+			Where(agent.IDEQ(uid), agent.StateVersionEQ(expectedVersion), agent.DeletedAtNotNil()).
+			ClearDeletedAt().
+			SetStateVersion(newVersion).
+			SetUpdated(now).
+			Save(ctx)
+		return n, mapError(err)
+	}
+	var affected int
+	if obs := s.lifecycle.load(); obs != nil {
+		affected, err = s.observedAgentWrite(ctx, obs, uid, store.AgentWriteUpdate, store.AgentWriteHints{},
+			func(c *ent.Client) (int, error) { return write(c.Agent) })
+	} else {
+		affected, err = write(s.client.Agent)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		var rows []agentVersionAndDeletedAt
+		if err := s.client.Agent.Query().
+			Where(agent.IDEQ(uid)).
+			Select(agent.FieldStateVersion, agent.FieldDeletedAt).
+			Scan(ctx, &rows); err != nil {
+			return 0, err
+		}
+		if len(rows) == 0 {
+			return 0, store.ErrNotFound
+		}
+		if rows[0].StateVersion != expectedVersion {
+			return 0, store.ErrVersionConflict
+		}
+		return 0, store.ErrNotFound
+	}
+	return newVersion, nil
 }
 
 // DeleteAgent permanently removes an agent by ID (hard delete).
@@ -2366,6 +2469,21 @@ func (s *AgentStore) UpdateAgentStatus(ctx context.Context, id string, su store.
 			}
 		default:
 			if isBrokerHeartbeat(su) {
+				if strings.EqualFold(su.Phase, string(state.PhaseSuspended)) {
+					sa := entAgentToStore(current)
+					sa.SetIdleSuspendFlags(now, s.idleSuspendExtended())
+					if sa.IdleSuspendClaimActive {
+						// Guard the TOCTOU window where ClaimIdleSuspend landed
+						// after handleBrokerHeartbeat read the row: while an
+						// idle-suspend claim is unsettled, keep Phase="suspended"
+						// reserved for the Hub's commit/recovery write and record
+						// the runtime-halted pre-commit state as "stopped".
+						su.Phase = string(state.PhaseStopped)
+						if su.ContainerStatus == string(state.PhaseSuspended) {
+							su.ContainerStatus = "stopped"
+						}
+					}
+				}
 				// The agent's own report applies as before, never as a halt.
 				if ok, from := evaluateHalt(current, su); ok {
 					halting = true
@@ -2422,8 +2540,10 @@ func (s *AgentStore) UpdateAgentStatus(ctx context.Context, id string, su store.
 			state.Activity(current.Activity),
 			state.Activity(current.StalledFromActivity),
 		))
+		uncommittedSuspended := current.Phase == string(state.PhaseSuspended) &&
+			(current.SuspendReason == nil || *current.SuspendReason == "")
 		if retained == "" &&
-			(current.Phase == string(state.PhaseStopped) || current.Phase == string(state.PhaseError)) &&
+			(current.Phase == string(state.PhaseStopped) || current.Phase == string(state.PhaseError) || uncommittedSuspended) &&
 			(current.Activity == "" || isTerminalActivity(current.Activity)) &&
 			su.RetainedActivity != "" {
 			retained = string(state.RetainedSuspendActivity(state.Activity(su.RetainedActivity), ""))
@@ -2461,7 +2581,8 @@ func (s *AgentStore) UpdateAgentStatus(ctx context.Context, id string, su store.
 	// timestamp is refreshed. This only restores stalled_from_activity; it
 	// never writes any other activity (no idle or blocked; ptone/scion#7826).
 	unstalled := false
-	if su.LiveWork != nil && su.LiveWork.SuppressStall && statusOwned && !activityProvided && !halting &&
+	if su.LiveWork != nil && su.LiveWork.SuppressStall && su.LiveWork.Kind != store.LiveWorkKindBackground &&
+		statusOwned && !activityProvided && !halting &&
 		current.Activity == string(state.ActivityStalled) && current.Phase == string(state.PhaseRunning) &&
 		(su.Phase == "" || su.Phase == string(state.PhaseRunning)) {
 		upd.SetActivity(current.StalledFromActivity)
@@ -2535,15 +2656,48 @@ func (s *AgentStore) UpdateAgentStatus(ctx context.Context, id string, su store.
 	}
 
 	// A move from a pre-running phase to running is the new run's first
-	// running write: the exit code and reason describe the previous run, so
-	// they are cleared, whichever path brings running (ptone/scion#5384).
-	// The provisional starting write keeps them, since a rollback restores
-	// the prior stopped or error phase, which still needs them. A running to
-	// running write keeps them too: a disruption reason can be recorded on a
-	// live agent. This reads the final phase, after every guard above.
+	// running write: the exit code and exit reason describe the previous run,
+	// so they are cleared, whichever path brings running (ptone/scion#5384).
+	// The prior message and stalled marker are cleared here too when the row
+	// has no live activity yet (empty or terminal), so a stale launch-failure
+	// error from a prior run does not survive into later notifications
+	// (ptone/scion#9889). If a live activity is already recorded on the
+	// pre-running row (e.g. a DM wake whose starting write already cleared
+	// prior remnants and whose new container posted its readiness status
+	// during the wait), the message belongs to the new generation and is kept
+	// (ptone/scion#2014). The provisional starting write keeps them, since a
+	// rollback restores the prior stopped or error phase, which still needs
+	// them. A running to running write keeps them too: a disruption reason can
+	// be recorded on a live agent, and routine heartbeats must not wipe a live
+	// status message. This reads the final phase, after every guard above.
 	if su.Phase == string(state.PhaseRunning) && isPreRunningPhase(current.Phase) {
 		upd.ClearExitCode()
 		upd.SetExitReason("")
+		if current.Activity == "" || isTerminalActivity(current.Activity) {
+			if su.Message == "" {
+				upd.SetMessage("")
+			}
+			upd.SetStalledFromActivity("")
+		}
+	}
+	// A direct suspended -> running write also starts a new run; clear any
+	// stale message from before suspension unless the update sets one or
+	// restores a rollback (ptone/scion#9889).
+	if su.Phase == string(state.PhaseRunning) && current.Phase == string(state.PhaseSuspended) && !su.Restore && su.Message == "" {
+		upd.SetMessage("")
+	}
+
+	// Entering running from any non-running phase (e.g. waking from suspended
+	// via starting, or a direct suspended/stopped -> running transition)
+	// anchors LastActivityEvent at now so a stall sweep landing before the
+	// container's first activity report does not inherit a stale
+	// pre-suspension timestamp (ptone/scion#8304). Rollback restores
+	// (su.Restore) and routine running -> running updates without activity
+	// leave LastActivityEvent untouched.
+	if !activityProvided && !su.Restore &&
+		current.Phase != string(state.PhaseRunning) &&
+		su.Phase == string(state.PhaseRunning) {
+		upd.SetLastActivityEvent(now)
 	}
 
 	// A stored signaled reason describes the run that ended; it is cleared
@@ -2624,21 +2778,42 @@ func (s *AgentStore) UpdateAgentStatus(ctx context.Context, id string, su store.
 			upd.SetStartedAt(t)
 		}
 	}
-	// Live work from the container's heartbeat (ptone/scion#7855): any
-	// live work guards auto-suspend; work that suppresses STALLED also
-	// keeps the stall sweep off the agent (MarkStalledAgents).
+	// Live work from the container's heartbeat (ptone/scion#7855,
+	// ptone/scion#9751): Tier 1/2/attached/exec live work guards auto-suspend;
+	// Tier 3 (BackgroundWork, or defensive LiveWork with kind "background")
+	// guards auto-suspend only while within the runtime's
+	// BackgroundLivenessCaps and never suppresses STALLED. Work with
+	// SuppressStall also keeps the stall sweep off the agent (MarkStalledAgents).
 	if su.LiveWork != nil {
-		upd.SetLastLiveProcessAt(now)
-		if su.LiveWork.SuppressStall {
-			upd.SetLastLiveWorkAt(now)
+		if su.LiveWork.Kind == store.LiveWorkKindBackground {
+			if store.BackgroundLivenessAllowed(
+				now, current.Runtime, su.BackgroundLivenessCaps,
+				current.LastActivityEvent, current.LastLiveWorkAt, current.LastDeliveryAt, current.StartedAt,
+			) {
+				upd.SetLastLiveProcessAt(now)
+			}
+		} else {
+			upd.SetLastLiveProcessAt(now)
+			if su.LiveWork.SuppressStall {
+				upd.SetLastLiveWorkAt(now)
+			}
+		}
+	} else if su.BackgroundWork != nil {
+		if store.BackgroundLivenessAllowed(
+			now, current.Runtime, su.BackgroundLivenessCaps,
+			current.LastActivityEvent, current.LastLiveWorkAt, current.LastDeliveryAt, current.StartedAt,
+		) {
+			upd.SetLastLiveProcessAt(now)
 		}
 	}
 
 	stampActivitySince(upd.Mutation(), current.Phase, current.Activity, now)
 
-	// Shell execution container attached-terminal guard (ptone/scion#8812 §3.3, AC2):
-	// while a terminal client is attached, refresh activity_since so idle-suspend
-	// measures IdleSuspendAfter from detach rather than from container ready time.
+	// Shell execution container attached-terminal guard (ptone/scion#8812 §3.3, AC2;
+	// ptone/scion#10336): while a terminal client is attached, record last_attached_at
+	// so idle-suspend measures IdleSuspendAfter from detach without refreshing
+	// activity_since (which must stay pinned to when the activity period began so
+	// per-period IDLE notification deduplication is preserved).
 	// Scoped strictly to shell agents in running/idle so LLM-agent behavior is unchanged.
 	if su.LiveWork != nil && su.LiveWork.Kind == "attached" && isShellEntAgent(current) {
 		effPhase, ok := upd.Mutation().Phase()
@@ -2650,7 +2825,7 @@ func (s *AgentStore) UpdateAgentStatus(ctx context.Context, id string, su store.
 			effActivity = current.Activity
 		}
 		if effPhase == string(state.PhaseRunning) && strings.EqualFold(effActivity, string(state.ActivityIdle)) {
-			upd.SetActivitySince(now)
+			upd.SetLastAttachedAt(now)
 		}
 	}
 
@@ -2969,6 +3144,141 @@ func (s *AgentStore) UpdateAgentConfig(ctx context.Context, agentID string, expe
 		}
 		if row.DeletedAt != nil {
 			return 0, store.ErrNotFound
+		}
+		return 0, store.ErrVersionConflict
+	}
+	return newVersion, nil
+}
+
+// UpdateAgentAppliedConfigMaintenance writes only applied_config (and its
+// harness_config shadow) for maintenance migrations, compare-and-set on
+// expectedVersion, bumping state_version. Unlike UpdateAgent and
+// UpdateAgentConfig, it has no deleted_at IS NULL predicate so maintenance
+// sweeps scanning soft-deleted rows can rewrite persisted config while leaving
+// deleted_at, last_seen, phase, status, and pending_config untouched.
+func (s *AgentStore) UpdateAgentAppliedConfigMaintenance(ctx context.Context, agentID string, expectedVersion int64, applied *store.AgentAppliedConfig) (int64, error) {
+	uid, err := parseUUID(agentID)
+	if err != nil {
+		return 0, err
+	}
+	newVersion := expectedVersion + 1
+	write := func(ac *ent.AgentClient) (int, error) {
+		appliedRaw, native, keepNative, prior, err := appliedConfigForWrite(ctx, ac, uid, applied, s.usesRowLocks())
+		if err != nil {
+			return 0, err
+		}
+		if applied != nil {
+			applied.NativeCloudRun = native
+		}
+		update := ac.Update().
+			Where(agent.IDEQ(uid), agent.StateVersionEQ(expectedVersion), keepNative).
+			SetStateVersion(newVersion).
+			SetUpdated(time.Now())
+		if applied != nil {
+			hc := harnessConfigOf(applied)
+			if prior != nil && prior.HarnessConfig == config.ShellHarnessConfigName {
+				hc = prior.HarnessConfig
+			}
+			update.SetHarnessConfig(hc)
+		}
+		if appliedRaw != "" {
+			update.SetAppliedConfig(appliedRaw)
+		} else {
+			update.ClearAppliedConfig()
+		}
+		n, err := update.Save(ctx)
+		return n, mapError(err)
+	}
+	var affected int
+	if obs := s.lifecycle.load(); obs != nil {
+		octx := lifecycleevents.WithoutResolution(ctx)
+		affected, err = s.observedAgentWrite(octx, obs, uid, store.AgentWriteUpdate, store.AgentWriteHints{},
+			func(c *ent.Client) (int, error) { return write(c.Agent) })
+	} else {
+		affected, err = write(s.client.Agent)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		exists, err := s.client.Agent.Query().Where(agent.IDEQ(uid)).Exist(ctx)
+		if err != nil {
+			return 0, mapError(err)
+		}
+		if !exists {
+			return 0, store.ErrNotFound
+		}
+		return 0, store.ErrVersionConflict
+	}
+	return newVersion, nil
+}
+
+// FailSoftDeletedAgentReincarnation marks reincarnation_state="failed" (and,
+// when applied is non-nil, restores applied_config and its harness_config
+// shadow) on a soft-deleted agent row, compare-and-set on expectedVersion.
+// Matches only rows with deleted_at IS NOT NULL and never touches deleted_at,
+// last_seen, phase, status, or pending_config.
+func (s *AgentStore) FailSoftDeletedAgentReincarnation(ctx context.Context, agentID string, expectedVersion int64, applied *store.AgentAppliedConfig, now time.Time) (int64, error) {
+	uid, err := parseUUID(agentID)
+	if err != nil {
+		return 0, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	newVersion := expectedVersion + 1
+	write := func(ac *ent.AgentClient) (int, error) {
+		update := ac.Update().
+			Where(agent.IDEQ(uid), agent.StateVersionEQ(expectedVersion), agent.DeletedAtNotNil()).
+			SetReincarnationState(store.ReincarnationStateFailed).
+			SetReincarnationUpdatedAt(now).
+			SetStateVersion(newVersion).
+			SetUpdated(time.Now())
+		if applied != nil {
+			appliedRaw, native, keepNative, prior, err := appliedConfigForWrite(ctx, ac, uid, applied, s.usesRowLocks())
+			if err != nil {
+				return 0, err
+			}
+			applied.NativeCloudRun = native
+			update.Where(keepNative)
+			hc := harnessConfigOf(applied)
+			if prior != nil && prior.HarnessConfig == config.ShellHarnessConfigName {
+				hc = prior.HarnessConfig
+			}
+			update.SetHarnessConfig(hc)
+			if appliedRaw != "" {
+				update.SetAppliedConfig(appliedRaw)
+			} else {
+				update.ClearAppliedConfig()
+			}
+		}
+		n, err := update.Save(ctx)
+		return n, mapError(err)
+	}
+	var affected int
+	if obs := s.lifecycle.load(); obs != nil {
+		octx := lifecycleevents.WithoutResolution(ctx)
+		affected, err = s.observedAgentWrite(octx, obs, uid, store.AgentWriteUpdate, store.AgentWriteHints{},
+			func(c *ent.Client) (int, error) { return write(c.Agent) })
+	} else {
+		affected, err = write(s.client.Agent)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		var rows []agentVersionAndDeletedAt
+		if err := s.client.Agent.Query().
+			Where(agent.IDEQ(uid)).
+			Select(agent.FieldStateVersion, agent.FieldDeletedAt).
+			Scan(ctx, &rows); err != nil {
+			return 0, err
+		}
+		if len(rows) == 0 || rows[0].DeletedAt == nil {
+			return 0, store.ErrNotFound
+		}
+		if rows[0].StateVersion != expectedVersion {
+			return 0, store.ErrVersionConflict
 		}
 		return 0, store.ErrVersionConflict
 	}
@@ -3768,6 +4078,14 @@ func (s *AgentStore) ListIdleSuspendCandidates(ctx context.Context, cutoff, hear
 			agent.LastLiveProcessAtIsNil(),
 			agent.LastLiveProcessAtLT(liveWorkCutoff.UTC()),
 		),
+		agent.Or(
+			agent.LastDeliveryAtIsNil(),
+			agent.LastDeliveryAtLT(cutoff.UTC()),
+		),
+		agent.Or(
+			agent.LastAttachedAtIsNil(),
+			agent.LastAttachedAtLT(cutoff.UTC()),
+		),
 	)
 	if excludeNeverSuspend {
 		q = q.Where(agent.SuspendPolicyNEQ(agent.SuspendPolicyNever))
@@ -4320,7 +4638,7 @@ func (s *AgentStore) setAgentRunIDOnce(ctx context.Context, uid uuid.UUID, agent
 					return n, mapError(err)
 				}
 				if runAttrCfg != nil {
-					if err := ensureRunAttributionForAgentTx(ctx, c, uid, runID, priorRunID, runAttrCfg.HubID, "", s.beforeRunAttributionInsert); err != nil {
+					if err := ensureRunAttributionForAgentTx(ctx, c, uid, runID, priorRunID, runAttrCfg.HubID, "", s.trajectoryCapture.load(), s.beforeRunAttributionInsert); err != nil {
 						return 0, err
 					}
 				}
@@ -4377,7 +4695,7 @@ func (s *AgentStore) swapWithRunAttribution(ctx context.Context, swap func(*ent.
 		if err != nil || n == 0 {
 			return n, mapError(err)
 		}
-		if err := ensureRunAttributionForAgentTx(ctx, s.client, uid, runID, priorRunID, hubID, overrideLaunchID, s.beforeRunAttributionInsert); err != nil {
+		if err := ensureRunAttributionForAgentTx(ctx, s.client, uid, runID, priorRunID, hubID, overrideLaunchID, s.trajectoryCapture.load(), s.beforeRunAttributionInsert); err != nil {
 			return 0, err
 		}
 		return n, nil
@@ -4395,7 +4713,7 @@ func (s *AgentStore) swapWithRunAttribution(ctx context.Context, swap func(*ent.
 		_ = tx.Rollback()
 		return 0, nil
 	}
-	if err := ensureRunAttributionForAgentTx(ctx, tx.Client(), uid, runID, priorRunID, hubID, overrideLaunchID, s.beforeRunAttributionInsert); err != nil {
+	if err := ensureRunAttributionForAgentTx(ctx, tx.Client(), uid, runID, priorRunID, hubID, overrideLaunchID, s.trajectoryCapture.load(), s.beforeRunAttributionInsert); err != nil {
 		_ = tx.Rollback()
 		return 0, err
 	}
@@ -4425,7 +4743,7 @@ func (s *AgentStore) swapWithCredential(ctx context.Context, swap func(*ent.Agen
 		return 0, nil
 	}
 	if runAttrCfg != nil {
-		if err := ensureRunAttributionForAgentTx(ctx, tx.Client(), uid, runID, priorRunID, runAttrCfg.HubID, "", s.beforeRunAttributionInsert); err != nil {
+		if err := ensureRunAttributionForAgentTx(ctx, tx.Client(), uid, runID, priorRunID, runAttrCfg.HubID, "", s.trajectoryCapture.load(), s.beforeRunAttributionInsert); err != nil {
 			_ = tx.Rollback()
 			return 0, err
 		}
@@ -4603,7 +4921,7 @@ func (s *AgentStore) swapAgentRunID(ctx context.Context, agentID, expectedRunID,
 				if err != nil || n == 0 || !needAttribution {
 					return n, err
 				}
-				if err := ensureRunAttributionForAgentTx(ctx, c, uid, newRunID, priorRunID, runAttrCfg.HubID, launchID, s.beforeRunAttributionInsert); err != nil {
+				if err := ensureRunAttributionForAgentTx(ctx, c, uid, newRunID, priorRunID, runAttrCfg.HubID, launchID, s.trajectoryCapture.load(), s.beforeRunAttributionInsert); err != nil {
 					return 0, err
 				}
 				return n, nil

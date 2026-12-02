@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -44,10 +45,13 @@ func (s *Server) GitHubSourceInstallationResolver() source.InstallationResolver 
 	return &triggithub.InstallationResolver{
 		LookupInstallation: func(ctx context.Context, installationID int64) (source.Installation, error) {
 			if s.store == nil {
-				return source.Installation{}, errors.New("trigger store is not available")
+				return source.Installation{}, fmt.Errorf("%w: trigger store is not available", source.ErrUnavailable)
 			}
 			inst, err := s.store.GetGitHubInstallation(ctx, installationID)
 			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return source.Installation{}, fmt.Errorf("%w: %w", source.ErrInstallationNotFound, err)
+				}
 				return source.Installation{}, err
 			}
 			var routing map[string]string
@@ -68,7 +72,7 @@ func (s *Server) GitHubSourceInstallationResolver() source.InstallationResolver 
 		},
 		ResolveTargets: func(ctx context.Context, inst source.Installation, repoFullName string) ([]source.Target, error) {
 			if s.store == nil {
-				return nil, errors.New("trigger store is not available")
+				return nil, fmt.Errorf("%w: trigger store is not available", source.ErrUnavailable)
 			}
 			instID, err := strconv.ParseInt(strings.TrimSpace(inst.ID), 10, 64)
 			if err != nil || instID <= 0 {
@@ -86,13 +90,21 @@ func (s *Server) GitHubSourceInstallationResolver() source.InstallationResolver 
 				routing[repo] = store.GitHubTriggerRoute{PrimaryProjectID: primaryID}
 			}
 			selected, bypassed, routingStatus := ApplyPrimaryRouting(candidates, routing, repoFullName)
+			sourceRoutingStatus := source.RoutingStatusNone
+			switch routingStatus {
+			case GitHubTriggerRoutingStatusOK:
+				sourceRoutingStatus = source.RoutingStatusOK
+			case GitHubTriggerRoutingStatusStalePrimary:
+				sourceRoutingStatus = source.RoutingStatusStalePrimary
+				s.githubWebhookIngress.maybeWarnStalePrimary(instID, repoFullName, s.githubWebhookIngress.now().UTC())
+			}
 			targets := make([]source.Target, len(selected))
 			for i := range selected {
 				targets[i] = source.Target{
 					ProjectID:          selected[i].ID,
 					InstallationID:     inst.ID,
 					Resource:           repoFullName,
-					RoutingStatus:      routingStatus,
+					RoutingStatus:      sourceRoutingStatus,
 					BypassedProjectIDs: append([]string(nil), bypassed...),
 				}
 			}
@@ -124,6 +136,13 @@ func (s *Server) GitHubSourceNormalizer() source.Normalizer {
 				ReceivedAt:     d.ReceivedAt,
 			}
 		},
+		FinalizeFn: func(ctx context.Context, _ source.Delivery) (string, []string, bool) {
+			slug, aliases, ok := s.GitHubAppMentionIdentities(ctx)
+			if !ok || slug == "" {
+				return "", nil, false
+			}
+			return slug, aliases, true
+		},
 	}
 }
 
@@ -132,7 +151,12 @@ func (s *Server) GitHubSourceNormalizer() source.Normalizer {
 func (s *Server) GitHubSourceActorIdentity() source.ActorIdentity {
 	return &triggithub.AppActorIdentity{
 		Resolve: func(ctx context.Context) (string, int64) {
-			return s.GitHubAppBotLogin(ctx), s.githubAppConfiguredID()
+			botLogin := s.GitHubAppBotLogin(ctx)
+			appID := s.githubAppConfiguredID()
+			if botLogin == "" {
+				s.githubWebhookIngress.maybeWarnUnknownAppIdentity(appID, s.githubWebhookIngress.now().UTC())
+			}
+			return botLogin, appID
 		},
 	}
 }
@@ -154,7 +178,7 @@ func (s *Server) GitHubSourceIdentityMinter() source.IdentityMinter {
 			if err != nil {
 				return source.Credential{}, err
 			}
-			token, expStr, granted, err := s.mintGitHubAppTokenInternal(ctx, project, &perms, true)
+			token, expStr, granted, err := s.mintGitHubAppTokenInternal(ctx, project, &perms, true, nil, false)
 			if err != nil {
 				return source.Credential{}, err
 			}
@@ -206,4 +230,157 @@ func (s *Server) GitHubSourceEnricher() source.Enricher {
 // GitHubSourcePresets returns GitHub's source.Presets catalog.
 func (s *Server) GitHubSourcePresets() source.Presets {
 	return &triggithub.PresetCatalog{}
+}
+
+type githubSourceCommentPoster struct {
+	srv *Server
+}
+
+func (p githubSourceCommentPoster) PostCommentIdempotent(
+	ctx context.Context,
+	installationToken string,
+	opts triggithub.CommentPostOptions,
+) (triggithub.PostedComment, error) {
+	comment, err := p.srv.PostGitHubCommentIdempotent(ctx, installationToken, githubapp.PostCommentOptions{
+		Owner:           opts.Owner,
+		Repo:            opts.Repo,
+		IssueNumber:     opts.IssueNumber,
+		ReviewCommentID: opts.ReviewCommentID,
+		Body:            opts.Body,
+		FireID:          opts.FireID,
+		Attempts:        opts.Attempts,
+		Since:           opts.Since,
+	})
+	if err != nil {
+		return triggithub.PostedComment{}, err
+	}
+	return triggithub.PostedComment{
+		ID:           comment.ID,
+		HTMLURL:      comment.HTMLURL,
+		Deduplicated: comment.Deduplicated,
+	}, nil
+}
+
+// githubTargetFromStoredProject constructs a source.Target strictly from a
+// stored store.Project row (carry #7: Target values passed to IdentityMinter
+// never come from request or event input).
+func githubTargetFromStoredProject(project *store.Project) (source.Target, error) {
+	if project == nil || strings.TrimSpace(project.ID) == "" {
+		return source.Target{}, errors.New("stored project is required")
+	}
+	var instID string
+	if project.GitHubInstallationID != nil && *project.GitHubInstallationID > 0 {
+		instID = strconv.FormatInt(*project.GitHubInstallationID, 10)
+	}
+	return source.Target{
+		ProjectID:      project.ID,
+		InstallationID: instID,
+		Resource:       strings.TrimSpace(project.GitRemote),
+	}, nil
+}
+
+// classifyGitHubCommentMintError maps GitHub installation token mint errors
+// into a terminal ActionFireResult. Returns handled=false for unclassified
+// errors so the caller logs and fails closed with "github comment failed".
+func classifyGitHubCommentMintError(err error) (source.ActionFireResult, bool) {
+	switch {
+	case errors.Is(err, ErrGitHubWriteNotPermitted):
+		return source.ActionFireResult{
+			Status: "refused",
+			Error:  "github write not permitted",
+		}, true
+	case errors.Is(err, ErrGitHubPermissionNotPermitted):
+		return source.ActionFireResult{
+			Status: "refused",
+			Error:  "github permission not permitted",
+		}, true
+	case errors.Is(err, errGitHubAssociationUnauthorized):
+		return source.ActionFireResult{
+			Status: "refused",
+			Error:  "github association not authorized",
+		}, true
+	default:
+		var mintErr *githubapp.TokenMintError
+		if errors.As(err, &mintErr) && mintErr.ErrorCode == githubapp.ErrCodePermissionDenied {
+			return source.ActionFireResult{
+				Status: "failed",
+				Error:  "github comment refused",
+			}, true
+		}
+		return source.ActionFireResult{}, false
+	}
+}
+
+// classifyGitHubCommentPostError classifies a GitHub comment post failure,
+// emits content-free warning logs, and degrades the project's GitHub App
+// status on ErrCommentRefused.
+func (s *Server) classifyGitHubCommentPostError(
+	ctx context.Context,
+	projectID, fireID, repoFullName string,
+	number int,
+	err error,
+) source.ActionFireResult {
+	var commentErr *githubapp.CommentAPIError
+	upstream := ""
+	if errors.As(err, &commentErr) {
+		upstream = commentErr.UpstreamDetail()
+	}
+	switch {
+	case errors.Is(err, githubapp.ErrCommentRefused):
+		slog.WarnContext(ctx, "github.comment refused by GitHub",
+			"project_id", projectID,
+			"fire_id", fireID,
+			"repo", repoFullName,
+			"number", number,
+			"error", err,
+			"upstream", upstreamText(upstream))
+		if s.store != nil && projectID != "" {
+			if project, pErr := s.store.GetProject(ctx, projectID); pErr == nil && project != nil {
+				s.updateProjectGitHubAppStatus(ctx, project, store.GitHubAppStateDegraded,
+					githubapp.ErrCodePermissionDenied, githubAppStatusMessage(githubapp.ErrCodePermissionDenied))
+			}
+		}
+		return source.ActionFireResult{
+			Status: "failed",
+			Error:  "github comment refused",
+		}
+	case errors.Is(err, githubapp.ErrRateLimited):
+		slog.WarnContext(ctx, "github.comment rate limited by GitHub",
+			"project_id", projectID,
+			"fire_id", fireID,
+			"repo", repoFullName,
+			"number", number,
+			"error", err)
+		return source.ActionFireResult{
+			Status: "failed",
+			Error:  "github rate limited",
+		}
+	default:
+		slog.WarnContext(ctx, "github.comment post failed",
+			"project_id", projectID,
+			"fire_id", fireID,
+			"repo", repoFullName,
+			"number", number,
+			"error", err,
+			"upstream", upstreamText(upstream))
+		return source.ActionFireResult{
+			Status: "failed",
+			Error:  "github comment failed",
+		}
+	}
+}
+
+// GitHubSourceCommentAction returns GitHub's source.ProviderAction for
+// github.comment, backed by Server's idempotent comment poster and error
+// classification/project-status hooks.
+func (s *Server) GitHubSourceCommentAction() source.ProviderAction {
+	return &triggithub.CommentAction{
+		Poster: githubSourceCommentPoster{srv: s},
+		ClassifyMintError: func(_ context.Context, _ source.ActionFireRequest, err error) (source.ActionFireResult, bool) {
+			return classifyGitHubCommentMintError(err)
+		},
+		ClassifyPostError: func(ctx context.Context, req source.ActionFireRequest, target triggithub.CommentTarget, err error) (source.ActionFireResult, bool) {
+			return s.classifyGitHubCommentPostError(ctx, req.Target.ProjectID, req.FireID, target.RepoFullName, target.Number, err), true
+		},
+	}
 }

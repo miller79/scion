@@ -26,6 +26,8 @@ vi.mock('../../utils/feature-flags.js', () => ({
 
 await import('./quick-message-dialog.js');
 type ScionQuickMessageDialog = import('./quick-message-dialog.js').ScionQuickMessageDialog;
+import { apiFetch } from '../../client/api.js';
+import { browserTimeZone, setPreferredTimeZone } from '../../utils/time.js';
 
 describe('scion-quick-message-dialog', () => {
   beforeEach(() => {
@@ -79,6 +81,36 @@ describe('scion-quick-message-dialog', () => {
     const dialog = el.shadowRoot?.querySelector('sl-dialog');
     // projectName only shows when agentName is also set
     expect(dialog?.getAttribute('label')).toBe('Send Message');
+  });
+
+  it('sends structured_message without plain field', async () => {
+    const { apiFetch } = await import('../../client/api.js');
+    vi.mocked(apiFetch).mockClear();
+
+    const el = document.createElement('scion-quick-message-dialog') as ScionQuickMessageDialog;
+    el.agentId = 'agent-123';
+    el.agentName = 'my-agent';
+    el.open = true;
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    (el as unknown as { messageText: string }).messageText = 'hello agent';
+    await (el as unknown as { handleSend: () => Promise<void> }).handleSend();
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(apiFetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/v1/agents/agent-123/message');
+    const body = JSON.parse(init.body as string) as {
+      structured_message: Record<string, unknown>;
+      interrupt: boolean;
+    };
+    expect(body).toMatchObject({
+      structured_message: { msg: 'hello agent' },
+      interrupt: false,
+    });
+    expect(body.structured_message).toEqual({ msg: 'hello agent' });
+    expect('plain' in body.structured_message).toBe(false);
+    vi.mocked(apiFetch).mockClear();
   });
 });
 
@@ -208,5 +240,45 @@ describe('scion-quick-message-dialog — Open agent DM', () => {
     } finally {
       document.removeEventListener('nav-click', nav);
     }
+  });
+});
+
+describe('scion-quick-message-dialog — client_timezone', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    setPreferredTimeZone('');
+    vi.mocked(apiFetch).mockClear();
+  });
+
+  async function sendText(text: string): Promise<Record<string, unknown>> {
+    const el = document.createElement('scion-quick-message-dialog') as ScionQuickMessageDialog;
+    el.agentId = 'agent-1';
+    el.agentName = 'my-agent';
+    el.open = true;
+    document.body.appendChild(el);
+    await el.updateComplete;
+    const textarea = el.shadowRoot?.querySelector('sl-textarea') as HTMLElement & { value: string };
+    textarea.value = text;
+    textarea.dispatchEvent(new CustomEvent('sl-input', { bubbles: true, composed: true }));
+    await el.updateComplete;
+    const sendBtn = el.shadowRoot?.querySelector('sl-button[variant="primary"]') as HTMLElement;
+    sendBtn.click();
+    await vi.waitFor(() => {
+      expect(vi.mocked(apiFetch)).toHaveBeenCalledTimes(1);
+    });
+    const init = vi.mocked(apiFetch).mock.calls[0][1] as RequestInit;
+    return JSON.parse(init.body as string) as Record<string, unknown>;
+  }
+
+  it('includes browser-detected client_timezone when Display timezone is Auto', async () => {
+    setPreferredTimeZone('');
+    const body = await sendText('hello on auto');
+    expect(body.client_timezone).toBe(browserTimeZone());
+  });
+
+  it('omits client_timezone when Display timezone is pinned', async () => {
+    setPreferredTimeZone('Europe/Berlin');
+    const body = await sendText('hello pinned');
+    expect('client_timezone' in body).toBe(false);
   });
 });

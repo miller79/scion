@@ -54,6 +54,7 @@ import (
 var dbUnwrittenLayer1Paths = [][]string{
 	{"default_max_agent_role"},
 	{"default_agent_role"},
+	{"default_installation_agent_role"},
 	{"server", "federation"},
 }
 
@@ -71,6 +72,7 @@ var dbFileOnlyRequestPaths = [][]string{
 	{"server", "oidc"},
 	{"server", "hub", "agent_endpoint"},
 	{"server", "hub", "missing_agent_grace"},
+	{"server", "hub", "message_ready_hold"},
 	{"server", "hub", "conduit"},
 	{"server", "hub", "port_proxy"},
 	{"server", "hub", "sse"},
@@ -87,6 +89,11 @@ var dbFileOnlyRequestPaths = [][]string{
 	{"server", "hub", "init_firewall"},
 	{"server", "hub", "disable_legacy_storage_fallback"},
 	{"server", "relay"},
+	// MCP listener (ptone/scion#9662): Layer 0, read at startup.
+	// Note: server.mcp.hub_endpoint is never API-writable:
+	// rejectGateProtectedSettingsKeys refuses it before this list is consulted,
+	// so it is never routed to settings.yaml (ptone/scion#9666).
+	{"server", "mcp"},
 	// server.keyring_file is never API-writable: rejectGateProtectedSettingsKeys
 	// refuses it before this list is consulted, so it is never routed to
 	// settings.yaml. It is listed so the request census stays complete.

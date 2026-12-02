@@ -170,6 +170,12 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/auth/validate", RouteID: "auth.validate",
 		Classification: RoutePublic,
 	},
+	// Logout accepts an authenticated session or succeeds idempotently without
+	// one, matching isUnauthenticatedEndpoint in auth.go.
+	"/api/v1/auth/logout": {
+		Pattern: "/api/v1/auth/logout", RouteID: "auth.logout",
+		Classification: RoutePublic,
+	},
 	"/api/v1/auth/providers": {
 		Pattern: "/api/v1/auth/providers", RouteID: "auth.providers",
 		Classification: RoutePublic,
@@ -230,10 +236,6 @@ var routeMetadataTable = map[string]RouteMetadata{
 	// -------------------------------------------------------------------------
 	// Authenticated: User session endpoints
 	// -------------------------------------------------------------------------
-	"/api/v1/auth/logout": {
-		Pattern: "/api/v1/auth/logout", RouteID: "auth.logout",
-		Classification: RouteAuthenticated,
-	},
 	"/api/v1/auth/me": {
 		Pattern: "/api/v1/auth/me", RouteID: "auth.me",
 		Classification: RouteAuthenticated,
@@ -246,6 +248,10 @@ var routeMetadataTable = map[string]RouteMetadata{
 	"/api/v1/experiments": {
 		Pattern: "/api/v1/experiments", RouteID: "experiments.resolved",
 		Classification: RouteAuthenticated,
+		// Visitors are admitted on GET only so standalone MCP servers can probe
+		// ?name=hub.mcp_server with a visitor's credential; handleExperiments
+		// refuses bare GET /api/v1/experiments for visitors with 403.
+		VisitorMethods: []string{http.MethodGet},
 	},
 	"/api/v1/profiling": {
 		Pattern: "/api/v1/profiling", RouteID: "profiling.client",
@@ -336,9 +342,18 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/users/me/secret-requests", RouteID: "users.me.secretRequests",
 		Classification: RouteAuthenticated,
 	},
+	"/api/v1/users/me/command-requests": {
+		Pattern: "/api/v1/users/me/command-requests", RouteID: "users.me.commandRequests",
+		Classification: RouteAuthenticated,
+	},
 	"/api/v1/users/me/inbox/summary": {
 		Pattern: "/api/v1/users/me/inbox/summary", RouteID: "users.me.inbox.summary",
 		Classification: RouteAuthenticated,
+	},
+	"/api/v1/users/me/messages/stream": {
+		Pattern: "/api/v1/users/me/messages/stream", RouteID: "users.me.messages.stream",
+		Classification: RouteAuthenticated,
+		VisitorMethods: []string{http.MethodGet},
 	},
 	"/api/v1/users/me/templates": {
 		Pattern: "/api/v1/users/me/templates", RouteID: "users.me.templates",
@@ -375,9 +390,14 @@ var routeMetadataTable = map[string]RouteMetadata{
 	"/api/v1/conversations/": {
 		Pattern: "/api/v1/conversations/", RouteID: "conversations.byId",
 		Classification: RouteAuthenticated,
+		VisitorMethods: []string{http.MethodGet},
 	},
 	"/api/v1/conversations/resolve": {
 		Pattern: "/api/v1/conversations/resolve", RouteID: "conversations.resolve",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/conversations/bulk": {
+		Pattern: "/api/v1/conversations/bulk", RouteID: "conversations.bulk",
 		Classification: RouteAuthenticated,
 	},
 	"/api/v1/thread-groups": {
@@ -445,6 +465,18 @@ var routeMetadataTable = map[string]RouteMetadata{
 	},
 	"/api/v1/teams/link/status": {
 		Pattern: "/api/v1/teams/link/status", RouteID: "teams.link.status",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/slack/link": {
+		Pattern: "/api/v1/slack/link", RouteID: "slack.link",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/slack/link/verify": {
+		Pattern: "/api/v1/slack/link/verify", RouteID: "slack.link.verify",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/slack/link/status": {
+		Pattern: "/api/v1/slack/link/status", RouteID: "slack.link.status",
 		Classification: RouteAuthenticated,
 	},
 
@@ -949,6 +981,11 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification: RouteHubAdmin,
 		Permission:     "hub.allow_list.read", Resource: "hub", Action: "read",
 	},
+	"/api/v1/admin/federated-workloads": {
+		Pattern: "/api/v1/admin/federated-workloads", RouteID: "admin.federatedWorkloads",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.update", Resource: "hub", Action: "update",
+	},
 	"/api/v1/admin/users/invite/bulk": {
 		Pattern: "/api/v1/admin/users/invite/bulk", RouteID: "admin.users.invite.bulk",
 		Classification: RouteHubAdmin,
@@ -1262,6 +1299,19 @@ var routeMetadataTable = map[string]RouteMetadata{
 		// system-scoped requests.
 		Classification: RouteAuthenticated,
 	},
+	"/api/v1/admin/role-bindings/replace": {
+		Pattern: "/api/v1/admin/role-bindings/replace", RouteID: "admin.roleBindings.replace",
+		// RouteAuthenticated: authorization is scope-aware and handled
+		// inline. Built-in project -> built-in project replacements check
+		// project.manage on the binding's project first (or hub-level
+		// role_binding.delete + role_binding.create) and delegate to
+		// ProjectMembershipService.UpdateMemberRole. System-scoped and
+		// custom project-scoped replacements require hub-level
+		// role_binding.delete + role_binding.create plus CanDelegate on the
+		// new role (and session-only super-admin guards when replacing a
+		// super-admin binding).
+		Classification: RouteAuthenticated,
+	},
 	"/api/v1/admin/role-bindings/": {
 		Pattern: "/api/v1/admin/role-bindings/", RouteID: "admin.roleBindings.byId",
 		// RouteAuthenticated: authorization is method-aware and handled
@@ -1320,7 +1370,7 @@ var routeMetadataTable = map[string]RouteMetadata{
 
 	"/api/v1/admin/effective-access": {
 		Pattern: "/api/v1/admin/effective-access", RouteID: "admin.effectiveAccess",
-		Classification: RouteAuthenticated,
+		Classification: RouteHubAdmin,
 		Permission:     "hub.audit.read", Resource: "hub", Action: "read",
 	},
 	"/api/v1/admin/effective-permissions": {
@@ -1351,6 +1401,10 @@ var routeMetadataTable = map[string]RouteMetadata{
 	},
 	"/api/v1/me/usage": {
 		Pattern: "/api/v1/me/usage", RouteID: "me.usage",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/me/usage/budgets": {
+		Pattern: "/api/v1/me/usage/budgets", RouteID: "me.usage.budgets",
 		Classification: RouteAuthenticated,
 	},
 
@@ -1417,6 +1471,27 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "DELETE /api/v1/github-app/repo-routing/{owner}/{repo}", RouteID: "githubApp.repoRouting.delete",
 		Classification: RouteHubAdmin,
 		Permission:     "hub.github_app.update", Resource: "hub", Action: "update",
+	},
+
+	// -------------------------------------------------------------------------
+	// Hub admin: Jira Cloud integration (ptone/scion#10054, Phase A1)
+	// -------------------------------------------------------------------------
+	"GET /api/v1/jira": {
+		Pattern: "GET /api/v1/jira", RouteID: "jira.config.read",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.read", Resource: "hub", Action: "read",
+	},
+	"PUT /api/v1/jira": {
+		Pattern: "PUT /api/v1/jira", RouteID: "jira.config.update",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"POST /api/v1/jira/webhook-secret/rotate": {
+		Pattern: "POST /api/v1/jira/webhook-secret/rotate", RouteID: "jira.webhookSecret.rotate",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
 	},
 
 	// -------------------------------------------------------------------------

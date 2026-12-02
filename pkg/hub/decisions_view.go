@@ -86,6 +86,7 @@ type AnswerView struct {
 	ChoiceID             string `json:"choiceId"`
 	Label                string `json:"label"`
 	OtherText            string `json:"otherText,omitempty"`
+	Comment              string `json:"comment,omitempty"`
 	AnsweredByUserID     string `json:"answeredByUserId,omitempty"`
 	AnsweredByName       string `json:"answeredByName,omitempty"`
 	AnsweredByEmail      string `json:"answeredByEmail,omitempty"`
@@ -138,6 +139,7 @@ func decisionAnswerMode(n int) string {
 type DecisionResponseSetView struct {
 	PromptMessageID string                      `json:"promptMessageId,omitempty"`
 	BatchID         string                      `json:"batchId"`
+	Comment         string                      `json:"comment,omitempty"`
 	Answers         []DecisionResponseSetAnswer `json:"answers"`
 }
 
@@ -174,6 +176,7 @@ type DecisionResponseView struct {
 	ChoiceID             string `json:"choiceId"`
 	Label                string `json:"label"`
 	OtherText            string `json:"otherText,omitempty"`
+	Comment              string `json:"comment,omitempty"`
 	Provenance           string `json:"provenance"`
 	Outcome              string `json:"outcome,omitempty"`
 	DismissReason        string `json:"dismissReason,omitempty"`
@@ -195,6 +198,7 @@ func answerView(a *store.DecisionAnswer) *AnswerView {
 		ChoiceID:             a.ChoiceID,
 		Label:                a.ChoiceLabel,
 		OtherText:            a.OtherText,
+		Comment:              a.Comment,
 		AnsweredByUserID:     a.AnsweredByUserID,
 		AnsweredByName:       a.AnsweredByName,
 		AnsweredByEmail:      a.AnsweredByEmail,
@@ -517,6 +521,7 @@ func decisionResponseViewOf(a *store.DecisionAnswer, d *store.Decision) Decision
 		ChoiceID:             a.ChoiceID,
 		Label:                a.ChoiceLabel,
 		OtherText:            a.OtherText,
+		Comment:              a.Comment,
 		Provenance:           a.Provenance,
 		Outcome:              a.Outcome,
 		DismissReason:        a.DismissReason,
@@ -589,7 +594,11 @@ func decisionResponseSetViewOf(as []*store.DecisionAnswer, prompts map[string]*s
 		}
 		return pi < pj
 	})
-	v := DecisionResponseSetView{BatchID: sorted[0].BatchID, Answers: make([]DecisionResponseSetAnswer, 0, len(sorted))}
+	v := DecisionResponseSetView{
+		BatchID: sorted[0].BatchID,
+		Comment: firstSetComment(sorted),
+		Answers: make([]DecisionResponseSetAnswer, 0, len(sorted)),
+	}
 	multiPrompt := false
 	for _, a := range sorted {
 		item := decisionResponseSetAnswerOf(a, prompts[a.DecisionRowID])

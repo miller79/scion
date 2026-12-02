@@ -387,6 +387,9 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 		info, err := lc.mgr.Start(ctx, lc.opts)
 		// The async failure path cleans up the launch's journaled handles.
 		err = s.completeOwnedStart(ctx, lc.mgr, lc.opts.RunID, err, false)
+		if err != nil && lc.opts.OnDeferredResumeCancel != nil {
+			lc.opts.OnDeferredResumeCancel()
+		}
 		startCh <- startResult{info, err}
 	}()
 
@@ -968,9 +971,12 @@ var launchFailureText = map[string]string{
 	api.LaunchCodePodDisrupted:                         "the agent pod was preempted, evicted or deleted while starting",
 	api.LaunchCodeLaunchTimeout:                        "launch timed out waiting for the agent pod to be ready",
 	api.LaunchCodeWorkspaceNotPermitted:                "the agent workspace path is not permitted",
-	// Hub-originated refusals (RuntimeTargetRefusal); kept here for CLI/web label parity.
+	// Hub-originated refusals (RuntimeTargetRefusal / token budget admission); kept here for CLI/web label parity.
 	api.LaunchCodeLimitCeilingsUnsupported:        "the runtime broker does not support hub agent limit ceilings",
 	api.LaunchCodeTelemetryEnforcementUnsupported: "the runtime broker does not support enforced telemetry; upgrade the broker",
+	api.LaunchCodeBudgetExhausted:                 "the token budget has been exhausted",
+	api.LaunchCodeBudgetUnmeasured:                "the harness is not measured for token usage under this project's policy",
+	api.LaunchCodeInvalidMaxDuration:              "invalid max_duration: must be a non-negative duration such as 30m or 2h (check the agent, template, project or hub default)",
 }
 
 // maxLaunchReasonLen bounds the runtime reason a failure message carries.
@@ -1076,8 +1082,8 @@ func classifyStartErrorCode(err error, templateSlug, op string) (code, message s
 	if pe, ok := agentPolicyErrorFrom(err); ok {
 		return api.LaunchCodeAgentPolicyRefused, pe.PublicMessage()
 	}
-	if emptyGenericCommandFrom(err) {
-		return ErrCodeHarnessConfigUnusable, emptyGenericCommandMessage()
+	if genericCmdMsg, ok := genericCommandErrorFrom(err); ok {
+		return ErrCodeHarnessConfigUnusable, genericCmdMsg
 	}
 	if se, ok := storageMigrationRequiredFrom(err); ok {
 		return ErrCodeStorageMigrationRequired, se.PublicMessage()
@@ -1138,6 +1144,8 @@ func classifyStartErrorCode(err error, templateSlug, op string) (code, message s
 		// The same code and text the synchronous create gives; err names
 		// the mount point and is logged by runLaunch.
 		return ErrCodeProjectStorageUnavailable, projectShareNotMountedText(err)
+	case errors.Is(err, agent.ErrInvalidMaxDuration):
+		return api.LaunchCodeInvalidMaxDuration, launchFailureText[api.LaunchCodeInvalidMaxDuration]
 	default:
 		return "", ""
 	}

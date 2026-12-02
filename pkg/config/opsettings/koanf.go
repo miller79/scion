@@ -111,6 +111,8 @@ var layer0Prefixes = []string{
 	"server.hub.membership_sweep_report_only",
 	// Missing-container reconcile grace — read into ServerConfig at startup.
 	"server.hub.missing_agent_grace",
+	// Ready-hold TTL for messages awaiting harness readiness — read into ServerConfig at startup.
+	"server.hub.message_ready_hold",
 	// Conduit relay and grant settings — the relay, its internal listener and
 	// peer auth are built at startup.
 	"server.hub.conduit",
@@ -138,6 +140,8 @@ var layer0Prefixes = []string{
 	// Separate relay process settings (scion server --role relay) — read
 	// at startup.
 	"server.relay",
+	// MCP server listener settings (server.mcp) — read at startup.
+	"server.mcp",
 }
 
 // isLayer0Key reports whether the given koanf key belongs to the Layer-0
@@ -163,16 +167,18 @@ var koanfPathToJSONField = map[string]map[string]string{
 		"server.auth.authorized_domains": "authorized_domains",
 	},
 	"lifecycle": {
-		"server.hub.auto_suspend_stalled":          "auto_suspend_stalled",
-		"server.hub.stalled_threshold":             "stalled_threshold",
-		"server.hub.auto_suspend_idle":             "auto_suspend_idle",
-		"server.hub.idle_suspend_after":            "idle_suspend_after",
-		"server.hub.soft_delete_retention":         "soft_delete_retention",
-		"server.hub.soft_delete_retain_files":      "soft_delete_retain_files",
-		"server.hub.start_claim_lease_ttl":         "start_claim_lease_ttl",
-		"server.hub.start_max_duration":            "start_max_duration",
-		"server.hub.start_unconfirmed_hold":        "start_unconfirmed_hold",
-		"server.hub.start_create_unconfirmed_hold": "start_create_unconfirmed_hold",
+		"server.hub.auto_suspend_stalled":             "auto_suspend_stalled",
+		"server.hub.stalled_threshold":                "stalled_threshold",
+		"server.hub.auto_suspend_idle":                "auto_suspend_idle",
+		"server.hub.idle_suspend_after":               "idle_suspend_after",
+		"server.hub.background_liveness_cap_local":    "background_liveness_cap_local",
+		"server.hub.background_liveness_cap_reserved": "background_liveness_cap_reserved",
+		"server.hub.soft_delete_retention":            "soft_delete_retention",
+		"server.hub.soft_delete_retain_files":         "soft_delete_retain_files",
+		"server.hub.start_claim_lease_ttl":            "start_claim_lease_ttl",
+		"server.hub.start_max_duration":               "start_max_duration",
+		"server.hub.start_unconfirmed_hold":           "start_unconfirmed_hold",
+		"server.hub.start_create_unconfirmed_hold":    "start_create_unconfirmed_hold",
 	},
 	"endpoints": {
 		"server.hub.public_url":                  "public_url",
@@ -190,6 +196,16 @@ var koanfPathToJSONField = map[string]map[string]string{
 		"server.github_app.private_key_path":        "private_key_path",
 		"server.github_app.app_slug":                "app_slug",
 		"server.github_app.command_mention_aliases": "command_mention_aliases",
+		"server.github_app.extra_repos_policy":      "extra_repos_policy",
+	},
+	"jira": {
+		"server.jira.site_url":         "site_url",
+		"server.jira.cloud_id":         "cloud_id",
+		"server.jira.webhooks_enabled": "webhooks_enabled",
+		"server.jira.mcp_enabled":      "mcp_enabled",
+		"server.jira.mcp_url":          "mcp_url",
+		"server.jira.api_base_url":     "api_base_url",
+		"server.jira.auth_url":         "auth_url",
 	},
 	"auto_expose_ports": {
 		"auto_expose_ports.enabled": "enabled",
@@ -206,8 +222,14 @@ var koanfPathToJSONField = map[string]map[string]string{
 		config.HubTracingEnabledKey: "tracing_enabled",
 	},
 	UploadsSectionName: {
-		config.HubUploadsMaxAttachmentSizeKey:    "max_attachment_size",
-		config.HubUploadsMaxWorkspaceFileSizeKey: "max_workspace_file_size",
+		config.HubUploadsMaxAttachmentSizeKey:      "max_attachment_size",
+		config.HubUploadsMaxWorkspaceFileSizeKey:   "max_workspace_file_size",
+		config.HubUploadsChunkBytesKey:             "chunk_bytes",
+		config.HubUploadsSessionIdleTTLKey:         "session_idle_ttl",
+		config.HubUploadsSessionMaxLifetimeKey:     "session_max_lifetime",
+		config.HubUploadsMaxSessionsPerUserKey:     "max_sessions_per_user",
+		config.HubUploadsMaxPendingBytesPerUserKey: "max_pending_bytes_per_user",
+		config.HubUploadsMaxPendingBytesHubKey:     "max_pending_bytes_hub",
 	},
 	"agent_secrets": {
 		"agent_secrets.user_scope_only": "user_scope_only",
@@ -240,16 +262,18 @@ var jsonFieldToKoanfPaths = map[string]map[string]string{
 		"authorized_domains": "server.auth.authorized_domains",
 	},
 	"lifecycle": {
-		"auto_suspend_stalled":          "server.hub.auto_suspend_stalled",
-		"stalled_threshold":             "server.hub.stalled_threshold",
-		"auto_suspend_idle":             "server.hub.auto_suspend_idle",
-		"idle_suspend_after":            "server.hub.idle_suspend_after",
-		"soft_delete_retention":         "server.hub.soft_delete_retention",
-		"soft_delete_retain_files":      "server.hub.soft_delete_retain_files",
-		"start_claim_lease_ttl":         "server.hub.start_claim_lease_ttl",
-		"start_max_duration":            "server.hub.start_max_duration",
-		"start_unconfirmed_hold":        "server.hub.start_unconfirmed_hold",
-		"start_create_unconfirmed_hold": "server.hub.start_create_unconfirmed_hold",
+		"auto_suspend_stalled":             "server.hub.auto_suspend_stalled",
+		"stalled_threshold":                "server.hub.stalled_threshold",
+		"auto_suspend_idle":                "server.hub.auto_suspend_idle",
+		"idle_suspend_after":               "server.hub.idle_suspend_after",
+		"background_liveness_cap_local":    "server.hub.background_liveness_cap_local",
+		"background_liveness_cap_reserved": "server.hub.background_liveness_cap_reserved",
+		"soft_delete_retention":            "server.hub.soft_delete_retention",
+		"soft_delete_retain_files":         "server.hub.soft_delete_retain_files",
+		"start_claim_lease_ttl":            "server.hub.start_claim_lease_ttl",
+		"start_max_duration":               "server.hub.start_max_duration",
+		"start_unconfirmed_hold":           "server.hub.start_unconfirmed_hold",
+		"start_create_unconfirmed_hold":    "server.hub.start_create_unconfirmed_hold",
 	},
 	"endpoints": {
 		"public_url":                  "server.hub.public_url",
@@ -267,6 +291,16 @@ var jsonFieldToKoanfPaths = map[string]map[string]string{
 		"private_key_path":        "server.github_app.private_key_path",
 		"app_slug":                "server.github_app.app_slug",
 		"command_mention_aliases": "server.github_app.command_mention_aliases",
+		"extra_repos_policy":      "server.github_app.extra_repos_policy",
+	},
+	"jira": {
+		"site_url":         "server.jira.site_url",
+		"cloud_id":         "server.jira.cloud_id",
+		"webhooks_enabled": "server.jira.webhooks_enabled",
+		"mcp_enabled":      "server.jira.mcp_enabled",
+		"mcp_url":          "server.jira.mcp_url",
+		"api_base_url":     "server.jira.api_base_url",
+		"auth_url":         "server.jira.auth_url",
 	},
 	"auto_expose_ports": {
 		"enabled": "auto_expose_ports.enabled",
@@ -283,8 +317,14 @@ var jsonFieldToKoanfPaths = map[string]map[string]string{
 		"tracing_enabled": config.HubTracingEnabledKey,
 	},
 	UploadsSectionName: {
-		"max_attachment_size":     config.HubUploadsMaxAttachmentSizeKey,
-		"max_workspace_file_size": config.HubUploadsMaxWorkspaceFileSizeKey,
+		"max_attachment_size":        config.HubUploadsMaxAttachmentSizeKey,
+		"max_workspace_file_size":    config.HubUploadsMaxWorkspaceFileSizeKey,
+		"chunk_bytes":                config.HubUploadsChunkBytesKey,
+		"session_idle_ttl":           config.HubUploadsSessionIdleTTLKey,
+		"session_max_lifetime":       config.HubUploadsSessionMaxLifetimeKey,
+		"max_sessions_per_user":      config.HubUploadsMaxSessionsPerUserKey,
+		"max_pending_bytes_per_user": config.HubUploadsMaxPendingBytesPerUserKey,
+		"max_pending_bytes_hub":      config.HubUploadsMaxPendingBytesHubKey,
 	},
 	"agent_secrets": {
 		"user_scope_only": "agent_secrets.user_scope_only",
@@ -378,7 +418,7 @@ func extractAgentDefaults(k *koanf.Koanf) (json.RawMessage, error) {
 	fields := []string{"default_template", "default_harness_config", "default_max_turns",
 		"default_max_model_calls", "default_max_duration", "default_resources",
 		"default_model", "default_thinking_level",
-		"default_max_agent_role", "default_agent_role",
+		"default_max_agent_role", "default_agent_role", "default_installation_agent_role",
 		"default_runtime_broker", "default_timezone",
 		"default_gcp_identity_mode", "default_gcp_identity_service_account_id"}
 	for _, f := range fields {

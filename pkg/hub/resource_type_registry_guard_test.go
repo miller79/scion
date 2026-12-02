@@ -942,6 +942,7 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 			"permissions constant), or confirm the value can only hold "+
 			"registry types and update unresolvedResourceTypeValues")
 
+	sort.Strings(receivers)
 	assert.Equal(t, otherComputeCapabilitiesReceivers, receivers,
 		"the ComputeCapabilities calls on other types changed. Pin a new "+
 			"receiver of another type in otherComputeCapabilitiesReceivers, "+
@@ -989,6 +990,10 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 // present when the pin was added; a new entry needs a review that the
 // value can only hold registry types. Keep it sorted.
 var unresolvedResourceTypeValues = []string{
+	// authorizeProviderFire: resourceType is passed by registered provider
+	// actions (currently github.comment with permissions.ResourceGitHubTrigger)
+	// and authorizeGitHubCommentFire, always a registry resource type.
+	"action_provider_fire.go: resourceType",
 	// delegatedListScope and flushListFilter: resourceType is the item
 	// resource type of an admitted delegated list route, passed by its
 	// handler as a registry type ("agent" from listAgentsDelegated and

@@ -37,6 +37,7 @@ var lifecycleDispatchMethods = map[string]bool{
 	"DispatchAgentProvision":        true,
 	// The start-options entry point (ptone/scion#4669) is a start.
 	"DispatchAgentStartWithOptions": true,
+	"DispatchAgentSuspend":          true,
 }
 
 // How a function that calls a lifecycle dispatch method keeps the agent's
@@ -108,6 +109,7 @@ var lifecycleDispatchCallers = map[string]lifecycleDispatchRule{
 	"Server.stopHeldAgent":        {kind: intentRecorded},
 	"Server.handleStopAllAgents":  {kind: intentRecorded},
 	"Server.autoSuspendAgent":     {kind: intentRecorded},
+	"Server.budgetSuspendAgent":   {kind: intentRecorded},
 	// The headless/scheduled create-and-start runs under a start claim.
 	"Server.createAgentHeadless": {kind: intentRecorded, recordedBy: "Server.withStartClaim",
 		link: linkCallsRecorder, hops: []string{"Server.createUnderClaim"}},
@@ -279,7 +281,7 @@ func TestLifecycleDispatchCallsRecordRunIntent(t *testing.T) {
 		if rule.recordedBy != "" {
 			recorder = rule.recordedBy
 		}
-		if funcs[recorder]["recordRunIntent"]+funcs[recorder]["swapRunIntent"]+funcs[recorder]["swapSystemRunIntent"]+funcs[recorder]["claimIdleSuspend"] == 0 {
+		if funcs[recorder]["recordRunIntent"]+funcs[recorder]["swapRunIntent"]+funcs[recorder]["swapSystemRunIntent"]+funcs[recorder]["swapAutoSuspendRunIntent"]+funcs[recorder]["claimIdleSuspend"] == 0 {
 			t.Errorf("%s dispatches a lifecycle operation but %s does not call recordRunIntent", name, recorder)
 		}
 	}

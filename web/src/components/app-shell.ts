@@ -37,12 +37,13 @@ import type { PageTitleDetail } from '../client/page-title.js';
 import { enterAppFrame, exitAppFrame } from './shared/app-frame.js';
 import {
   agentSecretsEnabled,
+  ARTIFACTS_FLAG,
   commandRequestsEnabled,
   decisionsEnabled,
   isFeatureEnabled,
+  messagePoliciesEnabled,
   triggersEnabled,
 } from '../utils/feature-flags.js';
-import { ARTIFACTS_FLAG } from '../client/artifacts-flag.js';
 import {
   TestHubBannerController,
   renderTestHubBanner,
@@ -431,8 +432,14 @@ export class ScionApp extends LitElement {
     if (path.match(/^\/projects\/[^/]+\/schedules$/)) {
       return 'Schedules';
     }
+    if (path.match(/^\/projects\/[^/]+\/github$/)) {
+      return 'GitHub';
+    }
     if (path.match(/^\/projects\/[^/]+\/triggers$/)) {
       return triggersEnabled() ? 'Triggers' : 'Page Not Found';
+    }
+    if (path.match(/^\/projects\/[^/]+\/message-policies$/)) {
+      return messagePoliciesEnabled() ? 'Message Policies' : 'Page Not Found';
     }
     if (path.match(/^\/projects\/[^/]+\/decisions$/)) {
       return decisionsEnabled() ? 'Decisions' : 'Page Not Found';

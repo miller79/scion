@@ -51,16 +51,18 @@ var layer1RoundTripSamples = map[string]string{
 	"server.auth.default_user_role":  `"viewer"`,
 	"server.auth.authorized_domains": `["example.com"]`,
 	// lifecycle
-	"server.hub.auto_suspend_stalled":          `true`,
-	"server.hub.stalled_threshold":             `"10m"`,
-	"server.hub.auto_suspend_idle":             `true`,
-	"server.hub.idle_suspend_after":            `"20m"`,
-	"server.hub.soft_delete_retention":         `"720h"`,
-	"server.hub.soft_delete_retain_files":      `true`,
-	"server.hub.start_claim_lease_ttl":         `"60s"`,
-	"server.hub.start_max_duration":            `"15m"`,
-	"server.hub.start_unconfirmed_hold":        `"18m"`,
-	"server.hub.start_create_unconfirmed_hold": `"16m30s"`,
+	"server.hub.auto_suspend_stalled":             `true`,
+	"server.hub.stalled_threshold":                `"10m"`,
+	"server.hub.auto_suspend_idle":                `true`,
+	"server.hub.idle_suspend_after":               `"20m"`,
+	"server.hub.background_liveness_cap_local":    `"3h"`,
+	"server.hub.background_liveness_cap_reserved": `"45m"`,
+	"server.hub.soft_delete_retention":            `"720h"`,
+	"server.hub.soft_delete_retain_files":         `true`,
+	"server.hub.start_claim_lease_ttl":            `"60s"`,
+	"server.hub.start_max_duration":               `"15m"`,
+	"server.hub.start_unconfirmed_hold":           `"18m"`,
+	"server.hub.start_create_unconfirmed_hold":    `"16m30s"`,
 	// telemetry (deep-merged)
 	"telemetry.enabled":                        `true`,
 	"telemetry.cloud":                          `{"endpoint":"otel.example.com:4317"}`,
@@ -103,6 +105,8 @@ var layer1RoundTripSamples = map[string]string{
 	"telemetry.retention.hourly_rollups_days":  `7`,
 	"telemetry.retention.daily_rollups_days":   `180`,
 	"telemetry.retention.scope_counters_days":  `75`,
+	"telemetry.retention.group_rollups_days":   `180`,
+	"telemetry.retention.budget_state_days":    `45`,
 	"telemetry.retention.meter_health_days":    `15`,
 	"telemetry.retention.sweep_interval":       `"12h"`,
 	"telemetry.retention.batch_size":           `2500`,
@@ -116,8 +120,14 @@ var layer1RoundTripSamples = map[string]string{
 	"server.hub.observability.metrics_enabled": `true`,
 	"server.hub.observability.tracing_enabled": `false`,
 	// uploads
-	"server.hub.uploads.max_attachment_size":     `20971520`,
-	"server.hub.uploads.max_workspace_file_size": `83886080`,
+	"server.hub.uploads.max_attachment_size":        `20971520`,
+	"server.hub.uploads.max_workspace_file_size":    `83886080`,
+	"server.hub.uploads.chunk_bytes":                `4194304`,
+	"server.hub.uploads.session_idle_ttl":           `"2h"`,
+	"server.hub.uploads.session_max_lifetime":       `"48h"`,
+	"server.hub.uploads.max_sessions_per_user":      `8`,
+	"server.hub.uploads.max_pending_bytes_per_user": `4294967296`,
+	"server.hub.uploads.max_pending_bytes_hub":      `34359738368`,
 	// branding (deep-merged)
 	"server.hub.branding.name":                         `"Acme Cloud"`,
 	"server.hub.branding.short_name":                   `"Acme"`,
@@ -195,6 +205,15 @@ var layer1RoundTripSamples = map[string]string{
 	"server.github_app.private_key_path":        `"/etc/scion/gh.pem"`,
 	"server.github_app.app_slug":                `"scion-enterprise"`,
 	"server.github_app.command_mention_aliases": `["scion","scion-bot"]`,
+	"server.github_app.extra_repos_policy":      `"hub_admin"`,
+	// jira
+	"server.jira.site_url":         `"https://acme.atlassian.net"`,
+	"server.jira.cloud_id":         `"11111111-2222-3333-4444-555555555555"`,
+	"server.jira.webhooks_enabled": `true`,
+	"server.jira.mcp_enabled":      `true`,
+	"server.jira.mcp_url":          `"https://mcp.atlassian.com/v2/mcp"`,
+	"server.jira.api_base_url":     `"https://api.atlassian.com"`,
+	"server.jira.auth_url":         `"https://auth.atlassian.com"`,
 	// notifications
 	"server.notification_channels": `[{"type":"slack","params":{"channel":"#ops"}}]`,
 	// project_defaults (PUT /api/v1/admin/project-defaults)
@@ -214,10 +233,12 @@ var layer1RoundTripSamples = map[string]string{
 // layer1RoundTripExempt lists the Layer-1 koanf keys the round trip does
 // not cover, with the reason.
 var layer1RoundTripExempt = map[string]string{
-	"default_max_agent_role": "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
-	"default_agent_role":     "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
-	"server.github_app":      "the whole github_app object; each of its fields is covered on its own, and a null object is not a clear (as for telemetry)",
-	"server.hub.branding":    "the whole branding object; each of its fields is covered on its own",
+	"default_max_agent_role":          "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_agent_role":              "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_installation_agent_role": "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"server.github_app":               "the whole github_app object; each of its fields is covered on its own, and a null object is not a clear (as for telemetry)",
+	"server.jira":                     "the whole jira object; each of its fields is covered on its own, and a null object is not a clear (as for telemetry)",
+	"server.hub.branding":             "the whole branding object; each of its fields is covered on its own",
 	"server.hub.gcp_iam_check_mode": "gcp_iam is built by buildGCPIAMDoc: a sent key must carry a recognised value (validateGCPIAMRequest), so it has no explicit clear, " +
 		"and changes are audited; covered by gcp_iam_settings_test.go",
 	"server.hub.gcp_iam_deny_unknown_policy": "gcp_iam is built by buildGCPIAMDoc: a sent key must carry a recognised value (validateGCPIAMRequest), so it has no explicit clear, " +
@@ -418,8 +439,8 @@ func TestPutServerConfigDB_Layer1RoundTrip(t *testing.T) {
 				var audit *settingsAuditStore
 				var st store.Store
 				if sec.Name == "endpoints" {
-					audit = &settingsAuditStore{}
-					st = audit
+					audit = newSettingsAuditStore()
+					st = audit.asStore()
 				}
 				auditedURL := koanf == config.PublicURLKey || koanf == config.ContentURLKey
 				srv, fake, ops := newTestDBServerWithStore(t, st)
@@ -783,7 +804,7 @@ func TestPutServerConfigDB_AccessNoRowBaseFromSnapshot(t *testing.T) {
 		"image_registry":                "file.example.com",
 	})
 	ops := NewOperationalSettings(fake, fileK, emptyKoanf())
-	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: &settingsAuditStore{}}
+	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: newSettingsAuditStore().asStore()}
 	srv.SetOperationalSettings(ops)
 
 	rr := putServerConfigDB(t, srv, ops, `{"server":{"auth":{"user_access_mode":"invite"},"hub":{"public_url":"https://hub.example.com"}}}`)
@@ -1372,7 +1393,7 @@ func TestSystemRegistry_UnchangedManagedRowNotRewritten(t *testing.T) {
 // env value into the written row.
 func TestPutServerConfigDB_EndpointsSeededRowEnvPinnedMonitoringURLNotCarried(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	srv, fake, ops := newTestDBServerWithStore(t, &settingsAuditStore{})
+	srv, fake, ops := newTestDBServerWithStore(t, newSettingsAuditStore().asStore())
 	ops.envOverrides = map[string]bool{config.MonitoringDashboardURLKey: true}
 	fake.seedWithOrigin("endpoints", json.RawMessage(`{"public_url":"https://old.example.com","monitoring_dashboard_url":"https://env.example.com/d"}`), "seeded")
 	_, err := ops.Refresh(context.Background())

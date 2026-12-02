@@ -91,9 +91,10 @@ test('@static the rail filter labels and title meet their mobile font-size minim
   expect(railTitle.fontSizePx).toBeGreaterThanOrEqual(MIN_RAIL_TITLE_FONT_PX);
 });
 
-for (const filterIndex of [0, 1] as const) {
-  const filterName = filterIndex === 0 ? 'All' : 'Unread';
-
+for (const { filterName, selector } of [
+  { filterName: 'All', selector: '.rail-toolbar .filter-toggle > button:first-of-type' },
+  { filterName: 'Unread', selector: '.rail-toolbar .filter-toggle [data-unread-filter-main]' },
+] as const) {
   test(`@static the ${filterName} filter button is a real 44px hit area, not clipped`, async ({
     page,
   }, testInfo) => {
@@ -108,30 +109,26 @@ for (const filterIndex of [0, 1] as const) {
     // claimed edge would actually hit. Both segments share the same
     // ancestor and CSS, so both are checked here — a rule scoped to one
     // cannot hide behind the other passing.
-    const box = await computedBoxDeepRetrying(
-      page,
-      `.rail-toolbar .filter-toggle button:nth-of-type(${filterIndex + 1})`
-    );
+    const box = await computedBoxDeepRetrying(page, selector);
     expect(box.heightPx).toBeGreaterThanOrEqual(MIN_ROW_PX);
 
     let hitsNearTop = false;
     let hitsNearBottom = false;
     await expect(async () => {
-      const result = await page.evaluate((index) => {
-        const findIn = (root: ParentNode, sel: string): Element | null => {
-          const hit = root.querySelector(sel);
+      const result = await page.evaluate((sel) => {
+        const findIn = (root: ParentNode, s: string): Element | null => {
+          const hit = root.querySelector(s);
           if (hit) return hit;
           for (const el of root.querySelectorAll('*')) {
             if (el.shadowRoot) {
-              const nested = findIn(el.shadowRoot, sel);
+              const nested = findIn(el.shadowRoot, s);
               if (nested) return nested;
             }
           }
           return null;
         };
         const root = findIn(document, 'scion-chat-space-rail')?.shadowRoot;
-        const buttons = root ? [...root.querySelectorAll('.filter-toggle button')] : [];
-        const button = buttons[index] ?? null;
+        const button = root ? root.querySelector(sel) : null;
         if (!root || !button) return null;
         const rect = button.getBoundingClientRect();
         const x = rect.left + rect.width / 2;
@@ -141,7 +138,7 @@ for (const filterIndex of [0, 1] as const) {
           hitsTop: atTop === button || button.contains(atTop),
           hitsBottom: atBottom === button || button.contains(atBottom),
         };
-      }, filterIndex);
+      }, selector);
       expect(result, 'the filter-toggle button was found').not.toBeNull();
       hitsNearTop = result!.hitsTop;
       hitsNearBottom = result!.hitsBottom;
@@ -324,8 +321,54 @@ test('@static the members back button is at least 44px', async ({ page }, testIn
   await expect(page.locator('.v2-panels')).toHaveAttribute('data-panel', 'right');
   await page.waitForTimeout(400);
 
-  const height = await partHeight(page, '.v2-members-header .mobile-back', '[part="base"]');
+  const height = await partHeight(page, '.v2-members .mobile-back', '[part="base"]');
   expect(height).toBeGreaterThanOrEqual(MIN_ROW_PX);
+});
+
+test('@static the members sort button shares the Members heading row and is at least 44px on mobile', async ({
+  page,
+}, testInfo) => {
+  await openChatRail(page);
+  await openGeneralThread(page);
+  const isDesktop = testInfo.project.name === 'desktop-1440';
+  if (!isDesktop) {
+    await page.locator('.mobile-members').click();
+    await expect(page.locator('.v2-panels')).toHaveAttribute('data-panel', 'right');
+    await page.waitForTimeout(400);
+  }
+
+  await expect(page.locator('scion-chat-members .members-toolbar')).toHaveCount(0);
+  const header = page.locator('scion-chat-members .members-header');
+  const title = header.locator('.members-title');
+  const sortBtn = header.locator('.sort-btn');
+
+  await expect(title).toHaveText('Members');
+  await expect(sortBtn).toBeVisible();
+
+  const headerBox = await header.boundingBox();
+  const titleBox = await title.boundingBox();
+  const sortBox = await sortBtn.boundingBox();
+  expect(headerBox).not.toBeNull();
+  expect(titleBox).not.toBeNull();
+  expect(sortBox).not.toBeNull();
+
+  // Sort button is right-aligned on the same row as the Members heading,
+  // contained within the header bounds without wrapping or clipping.
+  const titleMidY = titleBox!.y + titleBox!.height / 2;
+  const sortMidY = sortBox!.y + sortBox!.height / 2;
+  expect(Math.abs(titleMidY - sortMidY)).toBeLessThanOrEqual(4);
+  expect(sortBox!.x).toBeGreaterThan(titleBox!.x);
+  expect(sortBox!.x + sortBox!.width).toBeLessThanOrEqual(headerBox!.x + headerBox!.width + 1);
+
+  if (!isDesktop) {
+    const sortBase = await computedBoxDeepRetrying(
+      page,
+      'sl-icon-button[label="Sort members"]',
+      '[part="base"]'
+    );
+    expect(sortBase.widthPx).toBeGreaterThanOrEqual(MIN_ROW_PX);
+    expect(sortBase.heightPx).toBeGreaterThanOrEqual(MIN_ROW_PX);
+  }
 });
 
 test('@static the composer Send control has the accessible name "Send"', async ({ page }) => {

@@ -122,6 +122,27 @@ var testAdminPermissionPolicy = map[string]testAdminPolicy{
 	// (testAdminGrantableAtProjectScope) so built-in project-owner and
 	// project-admin bindings remain assignable by test admins.
 	"project.manage_system_one_instances": testAdminPolicyDeny,
+	// system_one.evaluate is a usage permission, not an administrative
+	// authority grant (ptone/scion#10138, arch-policy-chain 11ca3baf), held
+	// inside built-in project roles (including project-member) and mapped to
+	// the agent JWT scope ScopeSystemOneEvaluate. Allow, on four grounds:
+	// (1) usage, not authority — holding system_one.evaluate alone cannot
+	// enable evaluation or authorise egress; (2) egress also requires both
+	// hub-checked experiments (hub.system_one and hub.system_one_evaluate,
+	// both deny-classified for test admins) plus the human-only project
+	// opt-in (projectSettingSystemOneEvaluation) and instance subset
+	// (projectSettingSystemOneEvaluationInstances), whose writes refuse
+	// test-admin kinds via projectSystemOneOwnerOrAdminRule; (3) hub-scoped
+	// credentials only (D3: project-scoped secrets are never read or spent);
+	// (4) hub-class containment — the test admin tier runs only on
+	// test-class hubs. Allow also keeps built-in project roles and
+	// agent-scope invariants intact without exempting a deny permission on
+	// group-member grants.
+	// Re-review if: the project opt-in or evaluation instance subset becomes
+	// writable by agents or test admins; non-hub-scoped credentials are
+	// allowed for standalone evaluation; or standalone evaluation gains a
+	// route that skips the project opt-in check.
+	"system_one.evaluate": testAdminPolicyAllow,
 	// Pre-start hook writes, held by hub admins only: deny, matching
 	// hub.lifecycle_hooks.update. Admin-kind test identities can hold web
 	// sessions and must not be able to plant hooks that execute in every
@@ -132,6 +153,11 @@ var testAdminPermissionPolicy = map[string]testAdminPolicy{
 	// Posting into a project's chat threads, held by the built-in
 	// project roles.
 	"project.chat_post": testAdminPolicyAllow,
+	// Reading unredacted Track 2 raw trajectory segments (ptone/scion#9250):
+	// deny, consistent with tokenomics.trajectory_capture. Still grantable at
+	// project scope (testAdminGrantableAtProjectScope) so built-in
+	// project-owner and project-admin roles remain assignable by test admins.
+	"project.trajectory.read": testAdminPolicyDeny,
 	// Visitor access for federated accounts (ptone/scion#4603): deny. A
 	// test hub is not federated (A0 gate), like federation.project_visitors.
 	// Still grantable at project scope (testAdminGrantableAtProjectScope):
@@ -262,6 +288,8 @@ var testAdminPermissionPolicy = map[string]testAdminPolicy{
 	"hub.validate.execute":           testAdminPolicyAllow,
 	"hub.github_app.read":            testAdminPolicyDeny,
 	"hub.github_app.update":          testAdminPolicyDeny,
+	"hub.jira.read":                  testAdminPolicyDeny,
+	"hub.jira.update":                testAdminPolicyDeny,
 	"hub.metrics.read":               testAdminPolicyAllow,
 	"hub.env_vars.read":              testAdminPolicyDeny,
 	// Explaining other principals' decisions is a read.
@@ -311,15 +339,15 @@ var testAdminPermissionPolicy = map[string]testAdminPolicy{
 	"webhook_endpoint.send":   testAdminPolicyAllow,
 	"webhook_endpoint.delete": testAdminPolicyAllow,
 
-	// GitHub App triggers (ptone/scion#8090): github_trigger.comment is held
-	// by the built-in project-member, project-admin, and project-owner roles;
-	// like project.chat_post, keeping it allow preserves test-admin group
-	// delegation of project-member while exercising it still requires the
-	// hub.github_triggers experiment (deny for test admins) plus an authorized
-	// GitHub App association on a test-class hub. Configuring project GitHub
-	// trigger source settings (github_trigger.configure) stays deny for direct
-	// exercise and grantable at project scope (testAdminGrantableAtProjectScope).
-	"github_trigger.comment":   testAdminPolicyAllow,
+	// GitHub App triggers (ptone/scion#8090, ptone/scion#10041): both
+	// github_trigger.comment and github_trigger.configure are deny for direct
+	// exercise by test admins. Both remain grantable at project scope
+	// (testAdminGrantableAtProjectScope) so built-in project roles stay
+	// assignable by test admins; github_trigger.comment is also scope-aware
+	// grantable through project-scoped group bindings
+	// (testAdminGroupGrantableAtProjectScope) so test-admin group delegation
+	// of project-member stays working.
+	"github_trigger.comment":   testAdminPolicyDeny,
 	"github_trigger.configure": testAdminPolicyDeny,
 
 	// Material delivery and runtime retrieval of secret values.
@@ -355,6 +383,8 @@ var testAdminGrantableAtProjectScope = map[string]bool{
 	"agent.delegation.read":               true,
 	"project.manage_visitors":             true,
 	"project.manage_system_one_instances": true,
+	"project.trajectory.read":             true,
+	"github_trigger.comment":              true,
 	"github_trigger.configure":            true,
 }
 
@@ -367,6 +397,33 @@ func testAdminGrantRefuses(permissionID, scopeType string) bool {
 		return false
 	}
 	return scopeType != store.RoleScopeProject || !testAdminGrantableAtProjectScope[permissionID]
+}
+
+// testAdminGroupGrantableAtProjectScope names the subset of
+// testAdminGrantableAtProjectScope permissions that an admin-kind test
+// identity may also confer through a group-membership grant when the
+// group closure's role binding is validly project-scoped (ptone/scion#10041).
+//
+// Only permissions held by built-in project-member belong here so that
+// test-admin group delegation of project-member keeps working while
+// project-admin / project-owner group delegation stays refused (Review N5,
+// TestTestAdminPolicy_GroupWithProjectRoleRefused). The census pins every
+// member as deny-classified, in testAdminGrantableAtProjectScope, and held
+// by project-member.
+var testAdminGroupGrantableAtProjectScope = map[string]bool{
+	"github_trigger.comment": true,
+}
+
+// testAdminGroupGrantRefuses reports whether an admin-kind test identity is
+// refused a group-membership grant whose closure binding confers permissionID
+// at bindingScopeType: every deny-classified permission is refused unless it
+// is in testAdminGroupGrantableAtProjectScope and bindingScopeType is
+// store.RoleScopeProject.
+func testAdminGroupGrantRefuses(permissionID, bindingScopeType string) bool {
+	if !testAdminPermissionDenied(permissionID) {
+		return false
+	}
+	return bindingScopeType != store.RoleScopeProject || !testAdminGroupGrantableAtProjectScope[permissionID]
 }
 
 // testAdminMustDenyPermissions is the initial deny set of the admin tier
@@ -391,7 +448,7 @@ var testAdminMustDenyPermissions = []string{
 
 // testAdminMustDenyPermissionPrefixes are permission families that are
 // deny as a whole.
-var testAdminMustDenyPermissionPrefixes = []string{"hub.federation.", "hub.github_app."}
+var testAdminMustDenyPermissionPrefixes = []string{"hub.federation.", "hub.github_app.", "hub.jira."}
 
 // testAdminLegacyRoutePolicy classifies every legacy admin route: each
 // RouteHubAdmin route without a declared permission (the route guard falls
@@ -530,6 +587,7 @@ var testAdminSettingsSectionPolicy = map[string]testAdminPolicy{
 	"agent_defaults":    testAdminPolicyDeny,
 	"endpoints":         testAdminPolicyDeny,
 	"github_app":        testAdminPolicyDeny,
+	"jira":              testAdminPolicyDeny,
 	"notifications":     testAdminPolicyDeny,
 	"project_defaults":  testAdminPolicyDeny,
 	"federation":        testAdminPolicyDeny,
@@ -557,6 +615,8 @@ var testAdminSettingsKeyPolicy = map[string]testAdminPolicy{
 	"server.hub.stalled_threshold":                     testAdminPolicyDeny,
 	"server.hub.auto_suspend_idle":                     testAdminPolicyDeny,
 	"server.hub.idle_suspend_after":                    testAdminPolicyDeny,
+	"server.hub.background_liveness_cap_local":         testAdminPolicyDeny,
+	"server.hub.background_liveness_cap_reserved":      testAdminPolicyDeny,
 	"server.hub.soft_delete_retention":                 testAdminPolicyDeny,
 	"server.hub.soft_delete_retain_files":              testAdminPolicyDeny,
 	"server.hub.start_claim_lease_ttl":                 testAdminPolicyDeny,
@@ -581,6 +641,12 @@ var testAdminSettingsKeyPolicy = map[string]testAdminPolicy{
 	"server.hub.observability.tracing_enabled":         testAdminPolicyDeny,
 	"server.hub.uploads.max_attachment_size":           testAdminPolicyDeny,
 	"server.hub.uploads.max_workspace_file_size":       testAdminPolicyDeny,
+	"server.hub.uploads.chunk_bytes":                   testAdminPolicyDeny,
+	"server.hub.uploads.session_idle_ttl":              testAdminPolicyDeny,
+	"server.hub.uploads.session_max_lifetime":          testAdminPolicyDeny,
+	"server.hub.uploads.max_sessions_per_user":         testAdminPolicyDeny,
+	"server.hub.uploads.max_pending_bytes_per_user":    testAdminPolicyDeny,
+	"server.hub.uploads.max_pending_bytes_hub":         testAdminPolicyDeny,
 	"server.hub.branding":                              testAdminPolicyDeny,
 	"server.hub.branding.name":                         testAdminPolicyDeny,
 	"server.hub.branding.short_name":                   testAdminPolicyDeny,
@@ -657,6 +723,8 @@ var testAdminSettingsKeyPolicy = map[string]testAdminPolicy{
 	"telemetry.retention.hourly_rollups_days":          testAdminPolicyDeny,
 	"telemetry.retention.daily_rollups_days":           testAdminPolicyDeny,
 	"telemetry.retention.scope_counters_days":          testAdminPolicyDeny,
+	"telemetry.retention.group_rollups_days":           testAdminPolicyDeny,
+	"telemetry.retention.budget_state_days":            testAdminPolicyDeny,
 	"telemetry.retention.meter_health_days":            testAdminPolicyDeny,
 	"telemetry.retention.sweep_interval":               testAdminPolicyDeny,
 	"telemetry.retention.batch_size":                   testAdminPolicyDeny,
@@ -677,6 +745,7 @@ var testAdminSettingsKeyPolicy = map[string]testAdminPolicy{
 	"default_thinking_level":                           testAdminPolicyDeny,
 	"default_max_agent_role":                           testAdminPolicyDeny,
 	"default_agent_role":                               testAdminPolicyDeny,
+	"default_installation_agent_role":                  testAdminPolicyDeny,
 	"default_runtime_broker":                           testAdminPolicyDeny,
 	"default_timezone":                                 testAdminPolicyDeny,
 	"default_gcp_identity_mode":                        testAdminPolicyDeny,
@@ -695,6 +764,15 @@ var testAdminSettingsKeyPolicy = map[string]testAdminPolicy{
 	"server.github_app.private_key_path":               testAdminPolicyDeny,
 	"server.github_app.app_slug":                       testAdminPolicyDeny,
 	"server.github_app.command_mention_aliases":        testAdminPolicyDeny,
+	"server.github_app.extra_repos_policy":             testAdminPolicyDeny,
+	"server.jira":                                      testAdminPolicyDeny,
+	"server.jira.site_url":                             testAdminPolicyDeny,
+	"server.jira.cloud_id":                             testAdminPolicyDeny,
+	"server.jira.webhooks_enabled":                     testAdminPolicyDeny,
+	"server.jira.mcp_enabled":                          testAdminPolicyDeny,
+	"server.jira.mcp_url":                              testAdminPolicyDeny,
+	"server.jira.api_base_url":                         testAdminPolicyDeny,
+	"server.jira.auth_url":                             testAdminPolicyDeny,
 	"server.notification_channels":                     testAdminPolicyDeny,
 	"project_defaults.default_scratchpad":              testAdminPolicyDeny,
 	"server.federation.enabled":                        testAdminPolicyDeny,
@@ -746,6 +824,7 @@ var testAdminExperimentPolicy = map[string]testAdminPolicy{
 	experiments.AgentBadges:                     testAdminPolicyDeny,
 	experiments.SSEHiddenTabClose:               testAdminPolicyDeny,
 	experiments.TerminalKeyBar:                  testAdminPolicyDeny,
+	experiments.AgentsColumnPicker:              testAdminPolicyDeny,
 	experiments.SecretRotation:                  testAdminPolicyDeny,
 	experiments.ContentHashV2:                   testAdminPolicyDeny,
 	experiments.LifecycleEvents:                 testAdminPolicyDeny,
@@ -758,6 +837,7 @@ var testAdminExperimentPolicy = map[string]testAdminPolicy{
 	experiments.ImageTagSetting:                 testAdminPolicyDeny,
 	experiments.ImageTagVersionDefault:          testAdminPolicyDeny,
 	experiments.IdleSuspend:                     testAdminPolicyDeny,
+	experiments.NativeSuspend:                   testAdminPolicyDeny,
 	experiments.ReincarnateHarnessSwitch:        testAdminPolicyDeny,
 	experiments.RuntimeOrphanReconcile:          testAdminPolicyDeny,
 	experiments.ArtifactsOpenReviewCheck:        testAdminPolicyDeny,
@@ -767,7 +847,9 @@ var testAdminExperimentPolicy = map[string]testAdminPolicy{
 	experiments.ProjectSelfLeave:                testAdminPolicyDeny,
 	experiments.WelcomeProject:                  testAdminPolicyDeny,
 	experiments.SystemOne:                       testAdminPolicyDeny,
+	experiments.SystemOneEvaluate:               testAdminPolicyDeny,
 	experiments.GitHubTriggers:                  testAdminPolicyDeny,
+	experiments.JiraIntegration:                 testAdminPolicyDeny,
 	experiments.Triggers:                        testAdminPolicyDeny,
 	experiments.MessagePolicies:                 testAdminPolicyDeny,
 	experiments.EffectivePermissions:            testAdminPolicyDeny,
@@ -790,7 +872,15 @@ var testAdminExperimentPolicy = map[string]testAdminPolicy{
 	experiments.AgentPolicyLimitCeilings:        testAdminPolicyDeny,
 	experiments.AgentPolicyTelemetryEnforcement: testAdminPolicyDeny,
 	experiments.AgentPolicyDurationBackstop:     testAdminPolicyDeny,
-	experiments.AgentSandboxRuntime:             testAdminPolicyDeny,
+	experiments.LargeUploads:                    testAdminPolicyDeny,
+	// All experiments are deny for test identities (admin tier design §3.6.1);
+	// a human admin enables hub.mcp_server for live E2E.
+	experiments.MCPServer:             testAdminPolicyDeny,
+	experiments.ConversationLifecycle: testAdminPolicyDeny,
+	experiments.GitHubExtraRepos:      testAdminPolicyDeny,
+	experiments.SCMMultiProvider:      testAdminPolicyDeny,
+	experiments.ProjectSSHKey:         testAdminPolicyDeny,
+	experiments.AgentSandboxRuntime:   testAdminPolicyDeny,
 }
 
 // testAdminPolicyInputs are the vocabularies the classification must cover.

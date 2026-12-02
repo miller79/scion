@@ -48,16 +48,22 @@ const (
 	FieldGithubPermissions = "github_permissions"
 	// FieldGithubAppStatus holds the string denoting the github_app_status field in the database.
 	FieldGithubAppStatus = "github_app_status"
+	// FieldGithubExtraRepos holds the string denoting the github_extra_repos field in the database.
+	FieldGithubExtraRepos = "github_extra_repos"
 	// FieldGitIdentity holds the string denoting the git_identity field in the database.
 	FieldGitIdentity = "git_identity"
 	// FieldCrossProjectInbound holds the string denoting the cross_project_inbound field in the database.
 	FieldCrossProjectInbound = "cross_project_inbound"
 	// FieldCrossProjectInboundRevision holds the string denoting the cross_project_inbound_revision field in the database.
 	FieldCrossProjectInboundRevision = "cross_project_inbound_revision"
+	// FieldSettingsRevision holds the string denoting the settings_revision field in the database.
+	FieldSettingsRevision = "settings_revision"
 	// FieldSystemOneAllowedInstances holds the string denoting the system_one_allowed_instances field in the database.
 	FieldSystemOneAllowedInstances = "system_one_allowed_instances"
 	// EdgeAgents holds the string denoting the agents edge name in mutations.
 	EdgeAgents = "agents"
+	// EdgeGitSSHKey holds the string denoting the git_ssh_key edge name in mutations.
+	EdgeGitSSHKey = "git_ssh_key"
 	// Table holds the table name of the project in the database.
 	Table = "projects"
 	// AgentsTable is the table that holds the agents relation/edge.
@@ -67,6 +73,13 @@ const (
 	AgentsInverseTable = "agents"
 	// AgentsColumn is the table column denoting the agents relation/edge.
 	AgentsColumn = "project_id"
+	// GitSSHKeyTable is the table that holds the git_ssh_key relation/edge.
+	GitSSHKeyTable = "project_git_ssh_keys"
+	// GitSSHKeyInverseTable is the table name for the ProjectGitSSHKey entity.
+	// It exists in this package in order to avoid circular dependency with the "projectgitsshkey" package.
+	GitSSHKeyInverseTable = "project_git_ssh_keys"
+	// GitSSHKeyColumn is the table column denoting the git_ssh_key relation/edge.
+	GitSSHKeyColumn = "project_id"
 )
 
 // Columns holds all SQL columns for project fields.
@@ -88,9 +101,11 @@ var Columns = []string{
 	FieldGithubInstallationID,
 	FieldGithubPermissions,
 	FieldGithubAppStatus,
+	FieldGithubExtraRepos,
 	FieldGitIdentity,
 	FieldCrossProjectInbound,
 	FieldCrossProjectInboundRevision,
+	FieldSettingsRevision,
 	FieldSystemOneAllowedInstances,
 }
 
@@ -117,6 +132,8 @@ var (
 	UpdateDefaultUpdated func() time.Time
 	// DefaultCrossProjectInboundRevision holds the default value on creation for the "cross_project_inbound_revision" field.
 	DefaultCrossProjectInboundRevision int64
+	// DefaultSettingsRevision holds the default value on creation for the "settings_revision" field.
+	DefaultSettingsRevision int64
 	// DefaultID holds the default value on creation for the "id" field.
 	DefaultID func() uuid.UUID
 )
@@ -226,6 +243,11 @@ func ByGithubAppStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldGithubAppStatus, opts...).ToFunc()
 }
 
+// ByGithubExtraRepos orders the results by the github_extra_repos field.
+func ByGithubExtraRepos(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldGithubExtraRepos, opts...).ToFunc()
+}
+
 // ByGitIdentity orders the results by the git_identity field.
 func ByGitIdentity(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldGitIdentity, opts...).ToFunc()
@@ -241,6 +263,11 @@ func ByCrossProjectInboundRevision(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCrossProjectInboundRevision, opts...).ToFunc()
 }
 
+// BySettingsRevision orders the results by the settings_revision field.
+func BySettingsRevision(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSettingsRevision, opts...).ToFunc()
+}
+
 // ByAgentsCount orders the results by agents count.
 func ByAgentsCount(opts ...sql.OrderTermOption) OrderOption {
 	return func(s *sql.Selector) {
@@ -254,10 +281,24 @@ func ByAgents(term sql.OrderTerm, terms ...sql.OrderTerm) OrderOption {
 		sqlgraph.OrderByNeighborTerms(s, newAgentsStep(), append([]sql.OrderTerm{term}, terms...)...)
 	}
 }
+
+// ByGitSSHKeyField orders the results by git_ssh_key field.
+func ByGitSSHKeyField(field string, opts ...sql.OrderTermOption) OrderOption {
+	return func(s *sql.Selector) {
+		sqlgraph.OrderByNeighborTerms(s, newGitSSHKeyStep(), sql.OrderByField(field, opts...))
+	}
+}
 func newAgentsStep() *sqlgraph.Step {
 	return sqlgraph.NewStep(
 		sqlgraph.From(Table, FieldID),
 		sqlgraph.To(AgentsInverseTable, FieldID),
 		sqlgraph.Edge(sqlgraph.O2M, false, AgentsTable, AgentsColumn),
+	)
+}
+func newGitSSHKeyStep() *sqlgraph.Step {
+	return sqlgraph.NewStep(
+		sqlgraph.From(Table, FieldID),
+		sqlgraph.To(GitSSHKeyInverseTable, FieldID),
+		sqlgraph.Edge(sqlgraph.O2O, false, GitSSHKeyTable, GitSSHKeyColumn),
 	)
 }

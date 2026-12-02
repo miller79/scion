@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,7 @@ var hubKeys = map[string]bool{
 	"hub_url": true, "public_url": true, "broker_id": true, "hmac_key": true,
 	"plugin_name": true, "project_slug_map": true,
 	"transport_mode": true, "transport_audience": true,
-	"database_driver": true, "database_url": true,
+	"database_driver": true, "database_url": true, "database_max_open_conns": true,
 	plugin.ConfigKeyHubInboundConversation: true,
 }
 
@@ -72,6 +73,7 @@ var reconfigureRuntimeKeys = map[string]bool{
 	"project_slug_map":                     true,
 	"database_url":                         true,
 	"database_driver":                      true,
+	"database_max_open_conns":              true,
 	plugin.ConfigKeyHubInboundConversation: true,
 	"bot_id":                               true,
 	"mode":                                 true,
@@ -91,6 +93,7 @@ type IntegrationManager interface {
 	HasPlugin(pluginType, name string) bool
 	GetPluginConfig(pluginType, name string) map[string]string
 	GetPluginConfigFile(pluginType, name string) string
+	GetPluginSurface(pluginType, name string) string
 	IsSelfManaged(pluginType, name string) bool
 	GetDeploymentMode(pluginType, name string) plugin.DeploymentMode
 	ConfigureBroker(name string, extra map[string]string) error
@@ -726,7 +729,11 @@ func (s *Server) handleRestartIntegration(w http.ResponseWriter, r *http.Request
 	}
 
 	// Resolve the latest config from file + secrets + hub wiring creds.
-	merged := s.resolveIntegrationMergedConfig(r.Context(), mgr, name)
+	merged, configErr := s.resolveIntegrationMergedConfigChecked(r.Context(), mgr, name)
+	if configErr != nil {
+		slog.WarnContext(r.Context(), "Restarting integration with incomplete resolved config",
+			"plugin", name, "error", configErr)
+	}
 
 	// Full process restart: kill the old plugin process and start a new one
 	// with the resolved config. This ensures a fresh go-plugin handshake and
@@ -747,6 +754,9 @@ func (s *Server) handleRestartIntegration(w http.ResponseWriter, r *http.Request
 
 	// Post-restart validation: check that the plugin is wired into the FanOut.
 	warnings := s.validateIntegrationWiring(name)
+	if configErr != nil {
+		warnings = append(warnings, formatIntegrationConfigWarning(name, configErr))
+	}
 	if refreshErr != nil {
 		warnings = append(warnings, fmt.Sprintf("plugin %q restarted, but its message routing was not fully restored: %v", name, refreshErr))
 	}
@@ -1456,6 +1466,7 @@ func (s *Server) activateInstalledIntegration(ctx context.Context, mgr Integrati
 		TLSSkipVerify: entry.TLSSkipVerify,
 		AuthType:      entry.AuthType,
 		AuthAudience:  entry.AuthAudience,
+		Surface:       entry.Surface,
 	}, pluginsDir)
 }
 
@@ -1654,6 +1665,41 @@ func releasePluginBuildLock(name string) {
 // returned error nor the log echoes store internals.
 var errPluginBrokerRow = errors.New("plugin broker row")
 
+// Sentinel errors marking which step of resolveIntegrationMergedConfigChecked
+// failed, so HTTP callers can report the failed step without leaking raw store
+// or filesystem error details.
+var (
+	errIntegrationConfigFile     = errors.New("resolve config file")
+	errIntegrationSecret         = errors.New("load secret")
+	errIntegrationHMACKey        = errors.New("hmac key")
+	errIntegrationProjectSlugMap = errors.New("project slug map")
+)
+
+// formatIntegrationConfigWarning maps a resolveIntegrationMergedConfigChecked
+// error to an operator-facing warning naming only the failed step(s), without
+// echoing wrapped store or filesystem internals.
+func formatIntegrationConfigWarning(name string, err error) string {
+	var steps []string
+	if errors.Is(err, errIntegrationConfigFile) {
+		steps = append(steps, "config file")
+	}
+	if errors.Is(err, errIntegrationSecret) {
+		steps = append(steps, "secrets")
+	}
+	if errors.Is(err, errPluginBrokerRow) {
+		steps = append(steps, "plugin broker row")
+	} else if errors.Is(err, errIntegrationHMACKey) {
+		steps = append(steps, "HMAC key")
+	}
+	if errors.Is(err, errIntegrationProjectSlugMap) {
+		steps = append(steps, "project slug map")
+	}
+	if len(steps) == 0 {
+		steps = append(steps, "configuration")
+	}
+	return fmt.Sprintf("plugin %q restarted with incomplete configuration (failed: %s)", name, strings.Join(steps, ", "))
+}
+
 // ensurePluginBroker creates the runtime broker row for the named broker
 // plugin when it does not exist, with the same fields server startup
 // (cmd/server_foreground.go) uses, and verifies that an existing row at the
@@ -1756,10 +1802,10 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 	//      CreateRuntimeBrokerClearingCredentials.
 	if authSvc := s.GetBrokerAuthService(); authSvc != nil {
 		if err := s.ensurePluginBroker(ctx, name, brokerID); err != nil {
-			credsErr = fmt.Errorf("hmac key: %w", err)
+			credsErr = fmt.Errorf("%w: %w", errIntegrationHMACKey, err)
 		} else if secretKey, err := authSvc.GenerateAndStoreSecret(ctx, brokerID); err != nil {
-			slog.Error("Failed to generate or retrieve HMAC key", "plugin", name, "error", err)
-			credsErr = fmt.Errorf("hmac key: %w", err)
+			slog.ErrorContext(ctx, "Failed to generate or retrieve HMAC key", "plugin", name, "error", err)
+			credsErr = fmt.Errorf("%w: %w", errIntegrationHMACKey, err)
 		} else {
 			creds["hmac_key"] = secretKey
 		}
@@ -1776,7 +1822,7 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 	if s.store != nil {
 		if projects, err := s.store.ListProjects(ctx, store.ProjectFilter{}, store.ListOptions{Limit: 500}); err != nil {
 			slog.Warn("Failed to list projects for plugin slug map", "plugin", name, "error", err)
-			credsErr = errors.Join(credsErr, fmt.Errorf("project slug map: %w", err))
+			credsErr = errors.Join(credsErr, fmt.Errorf("%w: %w", errIntegrationProjectSlugMap, err))
 		} else {
 			slugMap := make(map[string]string, len(projects.Items))
 			for _, p := range projects.Items {
@@ -1801,10 +1847,13 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 		}
 	}
 
-	// database_driver + database_url: only for Postgres backends.
+	// database_driver + database_url + database_max_open_conns: only for Postgres backends.
 	if s.dbDriver != "" && s.dbDriver != "sqlite" {
 		creds["database_driver"] = s.dbDriver
 		creds["database_url"] = s.databaseDSN
+		if s.pluginDBMaxOpenConns > 0 {
+			creds["database_max_open_conns"] = strconv.Itoa(s.pluginDBMaxOpenConns)
+		}
 	}
 
 	return creds, credsErr
@@ -1857,7 +1906,7 @@ func (s *Server) resolveIntegrationMergedConfigChecked(ctx context.Context, mgr 
 	merged, err := config.ResolvePluginConfig(configFile, inlineToPass)
 	if err != nil {
 		slog.Error("Failed to resolve config for integration", "plugin", name, "error", err)
-		errs = append(errs, fmt.Errorf("resolve config file: %w", err))
+		errs = append(errs, fmt.Errorf("%w: %w", errIntegrationConfigFile, err))
 		merged = make(map[string]string)
 	}
 
@@ -1869,7 +1918,7 @@ func (s *Server) resolveIntegrationMergedConfigChecked(ctx context.Context, mgr 
 		}
 		val, err := s.LoadChatIntegrationSecret(ctx, m.SecretKey)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			errs = append(errs, fmt.Errorf("load secret for %s: %w", m.ConfigKey, err))
+			errs = append(errs, fmt.Errorf("%w for %s: %w", errIntegrationSecret, m.ConfigKey, err))
 		}
 		if err != nil || val == "" {
 			continue
@@ -1977,6 +2026,7 @@ func (s *Server) ensureBrokerSpoke(mgr IntegrationManager, name string) {
 		Bus:       newBus,
 		Observer:  observer,
 		ChannelID: channelID,
+		Surface:   mgr.GetPluginSurface(plugin.PluginTypeBroker, name),
 	}
 	if err := fanout.AddSpoke(spoke); err != nil {
 		// Either the spoke already exists, or it was added and replaying
@@ -2027,6 +2077,7 @@ func (s *Server) refreshBrokerSpoke(mgr IntegrationManager, name string) error {
 		Bus:       newBus,
 		Observer:  observer,
 		ChannelID: channelID,
+		Surface:   mgr.GetPluginSurface(plugin.PluginTypeBroker, name),
 	}
 	err = fanout.ReplaceSpoke(name, spoke)
 	if errors.Is(err, eventbus.ErrSpokeNotFound) {

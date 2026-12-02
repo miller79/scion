@@ -123,15 +123,16 @@ func TestRenderDeliveryText_ArtifactHints(t *testing.T) {
 // them, so only the hub sets them, after the strip (ptone/scion#4603).
 func TestStripReservedMetadata_StripsVisitorSenderKeys(t *testing.T) {
 	md := map[string]string{
-		"foo":                          "bar",
-		messages.MetadataSenderVisitor: "true",
-		messages.MetadataSenderEmail:   "alice@corp.example",
-		messages.MetadataSenderIssuer:  "issuer.example",
-		messages.MetadataSenderDisplay: "alice@corp.example (visitor via issuer.example)",
+		"foo":                           "bar",
+		messages.MetadataSenderVisitor:  "true",
+		messages.MetadataSenderEmail:    "alice@corp.example",
+		messages.MetadataSenderIssuer:   "issuer.example",
+		messages.MetadataSenderDisplay:  "alice@corp.example (visitor via issuer.example)",
+		messages.MetadataSenderWorkload: "service",
 	}
 	out := StripReservedMetadata(md)
 	for _, k := range []string{messages.MetadataSenderVisitor, messages.MetadataSenderEmail,
-		messages.MetadataSenderIssuer, messages.MetadataSenderDisplay} {
+		messages.MetadataSenderIssuer, messages.MetadataSenderDisplay, messages.MetadataSenderWorkload} {
 		if _, ok := out[k]; ok {
 			t.Errorf("%s survived the strip: %v", k, out)
 		}
@@ -174,12 +175,19 @@ func TestRenderDeliveryText_KeepsVisitorSenderKeys(t *testing.T) {
 	}
 }
 
-// The sender time zone key is hub-reserved: StripReservedMetadata removes a
-// client-supplied value, so only the hub sets it, after the strip.
+// The sender time zone keys are hub-reserved: StripReservedMetadata removes
+// client-supplied values, so only the hub sets them, after the strip.
 func TestStripReservedMetadata_StripsSenderTimezone(t *testing.T) {
-	out := StripReservedMetadata(map[string]string{"foo": "bar", messages.MetadataSenderTimezone: "Europe/Berlin"})
+	out := StripReservedMetadata(map[string]string{
+		"foo":                                 "bar",
+		messages.MetadataSenderTimezone:       "Europe/Berlin",
+		messages.MetadataSenderTimezoneSource: messages.SenderTimezoneSourceAuto,
+	})
 	if _, ok := out[messages.MetadataSenderTimezone]; ok {
 		t.Errorf("%s survived the strip: %v", messages.MetadataSenderTimezone, out)
+	}
+	if _, ok := out[messages.MetadataSenderTimezoneSource]; ok {
+		t.Errorf("%s survived the strip: %v", messages.MetadataSenderTimezoneSource, out)
 	}
 	if out["foo"] != "bar" {
 		t.Errorf("unrelated key lost: %v", out)

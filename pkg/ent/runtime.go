@@ -84,6 +84,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/policybinding"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectcontributor"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectprestarthook"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectsyncstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectvisitorexclusion"
@@ -113,12 +114,17 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/testinframarker"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/threadgroup"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/threadgroupmember"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/trajectoryharvest"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/trajectorysegment"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggerevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggerfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggersubjectclaim"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/uploadsession"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagebudgetstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usageevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagegroupbudgetseed"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagegrouprollupdaily"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagereservation"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagerollupdaily"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagerolluphourly"
@@ -1347,11 +1353,11 @@ func init() {
 	conduitprincipalepochFields := schema.ConduitPrincipalEpoch{}.Fields()
 	_ = conduitprincipalepochFields
 	// conduitprincipalepochDescPrincipalKind is the schema descriptor for principal_kind field.
-	conduitprincipalepochDescPrincipalKind := conduitprincipalepochFields[0].Descriptor()
+	conduitprincipalepochDescPrincipalKind := conduitprincipalepochFields[1].Descriptor()
 	// conduitprincipalepoch.PrincipalKindValidator is a validator for the "principal_kind" field. It is called by the builders before save.
 	conduitprincipalepoch.PrincipalKindValidator = conduitprincipalepochDescPrincipalKind.Validators[0].(func(string) error)
 	// conduitprincipalepochDescPrincipalID is the schema descriptor for principal_id field.
-	conduitprincipalepochDescPrincipalID := conduitprincipalepochFields[1].Descriptor()
+	conduitprincipalepochDescPrincipalID := conduitprincipalepochFields[2].Descriptor()
 	// conduitprincipalepoch.PrincipalIDValidator is a validator for the "principal_id" field. It is called by the builders before save.
 	conduitprincipalepoch.PrincipalIDValidator = conduitprincipalepochDescPrincipalID.Validators[0].(func(string) error)
 	conduitsessionFields := schema.ConduitSession{}.Fields()
@@ -1559,15 +1565,15 @@ func init() {
 		}
 	}()
 	// decisionanswerDescAnsweredByName is the schema descriptor for answered_by_name field.
-	decisionanswerDescAnsweredByName := decisionanswerFields[11].Descriptor()
+	decisionanswerDescAnsweredByName := decisionanswerFields[12].Descriptor()
 	// decisionanswer.DefaultAnsweredByName holds the default value on creation for the answered_by_name field.
 	decisionanswer.DefaultAnsweredByName = decisionanswerDescAnsweredByName.Default.(string)
 	// decisionanswerDescAnsweredByEmail is the schema descriptor for answered_by_email field.
-	decisionanswerDescAnsweredByEmail := decisionanswerFields[12].Descriptor()
+	decisionanswerDescAnsweredByEmail := decisionanswerFields[13].Descriptor()
 	// decisionanswer.DefaultAnsweredByEmail holds the default value on creation for the answered_by_email field.
 	decisionanswer.DefaultAnsweredByEmail = decisionanswerDescAnsweredByEmail.Default.(string)
 	// decisionanswerDescIdempotencyKey is the schema descriptor for idempotency_key field.
-	decisionanswerDescIdempotencyKey := decisionanswerFields[22].Descriptor()
+	decisionanswerDescIdempotencyKey := decisionanswerFields[23].Descriptor()
 	// decisionanswer.IdempotencyKeyValidator is a validator for the "idempotency_key" field. It is called by the builders before save.
 	decisionanswer.IdempotencyKeyValidator = func() func(string) error {
 		validators := decisionanswerDescIdempotencyKey.Validators
@@ -1585,15 +1591,15 @@ func init() {
 		}
 	}()
 	// decisionanswerDescMatchedDefault is the schema descriptor for matched_default field.
-	decisionanswerDescMatchedDefault := decisionanswerFields[24].Descriptor()
+	decisionanswerDescMatchedDefault := decisionanswerFields[25].Descriptor()
 	// decisionanswer.DefaultMatchedDefault holds the default value on creation for the matched_default field.
 	decisionanswer.DefaultMatchedDefault = decisionanswerDescMatchedDefault.Default.(bool)
 	// decisionanswerDescFacetIndexed is the schema descriptor for facet_indexed field.
-	decisionanswerDescFacetIndexed := decisionanswerFields[25].Descriptor()
+	decisionanswerDescFacetIndexed := decisionanswerFields[26].Descriptor()
 	// decisionanswer.DefaultFacetIndexed holds the default value on creation for the facet_indexed field.
 	decisionanswer.DefaultFacetIndexed = decisionanswerDescFacetIndexed.Default.(bool)
 	// decisionanswerDescCreatedAt is the schema descriptor for created_at field.
-	decisionanswerDescCreatedAt := decisionanswerFields[26].Descriptor()
+	decisionanswerDescCreatedAt := decisionanswerFields[27].Descriptor()
 	// decisionanswer.DefaultCreatedAt holds the default value on creation for the created_at field.
 	decisionanswer.DefaultCreatedAt = decisionanswerDescCreatedAt.Default.(func() time.Time)
 	// decisionanswerDescID is the schema descriptor for id field.
@@ -1932,15 +1938,15 @@ func init() {
 	// entitlementbinding.DefaultScopeID holds the default value on creation for the scope_id field.
 	entitlementbinding.DefaultScopeID = entitlementbindingDescScopeID.Default.(string)
 	// entitlementbindingDescCreatedBy is the schema descriptor for created_by field.
-	entitlementbindingDescCreatedBy := entitlementbindingFields[7].Descriptor()
+	entitlementbindingDescCreatedBy := entitlementbindingFields[8].Descriptor()
 	// entitlementbinding.DefaultCreatedBy holds the default value on creation for the created_by field.
 	entitlementbinding.DefaultCreatedBy = entitlementbindingDescCreatedBy.Default.(string)
 	// entitlementbindingDescCreatedAt is the schema descriptor for created_at field.
-	entitlementbindingDescCreatedAt := entitlementbindingFields[8].Descriptor()
+	entitlementbindingDescCreatedAt := entitlementbindingFields[9].Descriptor()
 	// entitlementbinding.DefaultCreatedAt holds the default value on creation for the created_at field.
 	entitlementbinding.DefaultCreatedAt = entitlementbindingDescCreatedAt.Default.(func() time.Time)
 	// entitlementbindingDescUpdatedAt is the schema descriptor for updated_at field.
-	entitlementbindingDescUpdatedAt := entitlementbindingFields[9].Descriptor()
+	entitlementbindingDescUpdatedAt := entitlementbindingFields[10].Descriptor()
 	// entitlementbinding.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	entitlementbinding.DefaultUpdatedAt = entitlementbindingDescUpdatedAt.Default.(func() time.Time)
 	// entitlementbinding.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -2103,8 +2109,12 @@ func init() {
 	githubresolutioncacheDescTokenScope := githubresolutioncacheFields[6].Descriptor()
 	// githubresolutioncache.DefaultTokenScope holds the default value on creation for the token_scope field.
 	githubresolutioncache.DefaultTokenScope = githubresolutioncacheDescTokenScope.Default.(string)
+	// githubresolutioncacheDescEtag is the schema descriptor for etag field.
+	githubresolutioncacheDescEtag := githubresolutioncacheFields[7].Descriptor()
+	// githubresolutioncache.DefaultEtag holds the default value on creation for the etag field.
+	githubresolutioncache.DefaultEtag = githubresolutioncacheDescEtag.Default.(string)
 	// githubresolutioncacheDescCreateTime is the schema descriptor for create_time field.
-	githubresolutioncacheDescCreateTime := githubresolutioncacheFields[8].Descriptor()
+	githubresolutioncacheDescCreateTime := githubresolutioncacheFields[9].Descriptor()
 	// githubresolutioncache.DefaultCreateTime holds the default value on creation for the create_time field.
 	githubresolutioncache.DefaultCreateTime = githubresolutioncacheDescCreateTime.Default.(func() time.Time)
 	// githubresolutioncacheDescID is the schema descriptor for id field.
@@ -2412,15 +2422,15 @@ func init() {
 	lifecyclehookagentphaseFields := schema.LifecycleHookAgentPhase{}.Fields()
 	_ = lifecyclehookagentphaseFields
 	// lifecyclehookagentphaseDescAgentID is the schema descriptor for agent_id field.
-	lifecyclehookagentphaseDescAgentID := lifecyclehookagentphaseFields[0].Descriptor()
+	lifecyclehookagentphaseDescAgentID := lifecyclehookagentphaseFields[1].Descriptor()
 	// lifecyclehookagentphase.AgentIDValidator is a validator for the "agent_id" field. It is called by the builders before save.
 	lifecyclehookagentphase.AgentIDValidator = lifecyclehookagentphaseDescAgentID.Validators[0].(func(string) error)
 	// lifecyclehookagentphaseDescLastPhase is the schema descriptor for last_phase field.
-	lifecyclehookagentphaseDescLastPhase := lifecyclehookagentphaseFields[1].Descriptor()
+	lifecyclehookagentphaseDescLastPhase := lifecyclehookagentphaseFields[2].Descriptor()
 	// lifecyclehookagentphase.LastPhaseValidator is a validator for the "last_phase" field. It is called by the builders before save.
 	lifecyclehookagentphase.LastPhaseValidator = lifecyclehookagentphaseDescLastPhase.Validators[0].(func(string) error)
 	// lifecyclehookagentphaseDescUpdatedAt is the schema descriptor for updated_at field.
-	lifecyclehookagentphaseDescUpdatedAt := lifecyclehookagentphaseFields[2].Descriptor()
+	lifecyclehookagentphaseDescUpdatedAt := lifecyclehookagentphaseFields[3].Descriptor()
 	// lifecyclehookagentphase.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	lifecyclehookagentphase.DefaultUpdatedAt = lifecyclehookagentphaseDescUpdatedAt.Default.(func() time.Time)
 	// lifecyclehookagentphase.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -2597,24 +2607,32 @@ func init() {
 	messageDescHoldLaunchID := messageFields[20].Descriptor()
 	// message.HoldLaunchIDValidator is a validator for the "hold_launch_id" field. It is called by the builders before save.
 	message.HoldLaunchIDValidator = messageDescHoldLaunchID.Validators[0].(func(string) error)
+	// messageDescHoldKind is the schema descriptor for hold_kind field.
+	messageDescHoldKind := messageFields[21].Descriptor()
+	// message.HoldKindValidator is a validator for the "hold_kind" field. It is called by the builders before save.
+	message.HoldKindValidator = messageDescHoldKind.Validators[0].(func(string) error)
 	// messageDescNotReached is the schema descriptor for not_reached field.
-	messageDescNotReached := messageFields[21].Descriptor()
+	messageDescNotReached := messageFields[22].Descriptor()
 	// message.NotReachedValidator is a validator for the "not_reached" field. It is called by the builders before save.
 	message.NotReachedValidator = messageDescNotReached.Validators[0].(func(string) error)
+	// messageDescChatV2Origin is the schema descriptor for chat_v2_origin field.
+	messageDescChatV2Origin := messageFields[24].Descriptor()
+	// message.DefaultChatV2Origin holds the default value on creation for the chat_v2_origin field.
+	message.DefaultChatV2Origin = messageDescChatV2Origin.Default.(bool)
 	// messageDescChannel is the schema descriptor for channel field.
-	messageDescChannel := messageFields[23].Descriptor()
+	messageDescChannel := messageFields[25].Descriptor()
 	// message.ChannelValidator is a validator for the "channel" field. It is called by the builders before save.
 	message.ChannelValidator = messageDescChannel.Validators[0].(func(string) error)
 	// messageDescThreadID is the schema descriptor for thread_id field.
-	messageDescThreadID := messageFields[24].Descriptor()
+	messageDescThreadID := messageFields[26].Descriptor()
 	// message.ThreadIDValidator is a validator for the "thread_id" field. It is called by the builders before save.
 	message.ThreadIDValidator = messageDescThreadID.Validators[0].(func(string) error)
 	// messageDescScheduledEventID is the schema descriptor for scheduled_event_id field.
-	messageDescScheduledEventID := messageFields[31].Descriptor()
+	messageDescScheduledEventID := messageFields[33].Descriptor()
 	// message.ScheduledEventIDValidator is a validator for the "scheduled_event_id" field. It is called by the builders before save.
 	message.ScheduledEventIDValidator = messageDescScheduledEventID.Validators[0].(func(string) error)
 	// messageDescCreated is the schema descriptor for created field.
-	messageDescCreated := messageFields[32].Descriptor()
+	messageDescCreated := messageFields[34].Descriptor()
 	// message.DefaultCreated holds the default value on creation for the created field.
 	message.DefaultCreated = messageDescCreated.Default.(func() time.Time)
 	// messageDescID is the schema descriptor for id field.
@@ -2668,39 +2686,39 @@ func init() {
 	// messagepolicy.DefaultSystemOneRule holds the default value on creation for the system_one_rule field.
 	messagepolicy.DefaultSystemOneRule = messagepolicyDescSystemOneRule.Default.(string)
 	// messagepolicyDescOnUncertain is the schema descriptor for on_uncertain field.
-	messagepolicyDescOnUncertain := messagepolicyFields[10].Descriptor()
+	messagepolicyDescOnUncertain := messagepolicyFields[11].Descriptor()
 	// messagepolicy.DefaultOnUncertain holds the default value on creation for the on_uncertain field.
 	messagepolicy.DefaultOnUncertain = messagepolicyDescOnUncertain.Default.(string)
 	// messagepolicy.OnUncertainValidator is a validator for the "on_uncertain" field. It is called by the builders before save.
 	messagepolicy.OnUncertainValidator = messagepolicyDescOnUncertain.Validators[0].(func(string) error)
 	// messagepolicyDescRejectReason is the schema descriptor for reject_reason field.
-	messagepolicyDescRejectReason := messagepolicyFields[13].Descriptor()
+	messagepolicyDescRejectReason := messagepolicyFields[14].Descriptor()
 	// messagepolicy.DefaultRejectReason holds the default value on creation for the reject_reason field.
 	messagepolicy.DefaultRejectReason = messagepolicyDescRejectReason.Default.(string)
 	// messagepolicyDescRejectRemediation is the schema descriptor for reject_remediation field.
-	messagepolicyDescRejectRemediation := messagepolicyFields[14].Descriptor()
+	messagepolicyDescRejectRemediation := messagepolicyFields[15].Descriptor()
 	// messagepolicy.DefaultRejectRemediation holds the default value on creation for the reject_remediation field.
 	messagepolicy.DefaultRejectRemediation = messagepolicyDescRejectRemediation.Default.(string)
 	// messagepolicyDescRevision is the schema descriptor for revision field.
-	messagepolicyDescRevision := messagepolicyFields[15].Descriptor()
+	messagepolicyDescRevision := messagepolicyFields[16].Descriptor()
 	// messagepolicy.DefaultRevision holds the default value on creation for the revision field.
 	messagepolicy.DefaultRevision = messagepolicyDescRevision.Default.(int64)
 	// messagepolicy.RevisionValidator is a validator for the "revision" field. It is called by the builders before save.
 	messagepolicy.RevisionValidator = messagepolicyDescRevision.Validators[0].(func(int64) error)
 	// messagepolicyDescCreatedBy is the schema descriptor for created_by field.
-	messagepolicyDescCreatedBy := messagepolicyFields[16].Descriptor()
+	messagepolicyDescCreatedBy := messagepolicyFields[17].Descriptor()
 	// messagepolicy.DefaultCreatedBy holds the default value on creation for the created_by field.
 	messagepolicy.DefaultCreatedBy = messagepolicyDescCreatedBy.Default.(string)
 	// messagepolicyDescUpdatedBy is the schema descriptor for updated_by field.
-	messagepolicyDescUpdatedBy := messagepolicyFields[17].Descriptor()
+	messagepolicyDescUpdatedBy := messagepolicyFields[18].Descriptor()
 	// messagepolicy.DefaultUpdatedBy holds the default value on creation for the updated_by field.
 	messagepolicy.DefaultUpdatedBy = messagepolicyDescUpdatedBy.Default.(string)
 	// messagepolicyDescCreatedAt is the schema descriptor for created_at field.
-	messagepolicyDescCreatedAt := messagepolicyFields[18].Descriptor()
+	messagepolicyDescCreatedAt := messagepolicyFields[19].Descriptor()
 	// messagepolicy.DefaultCreatedAt holds the default value on creation for the created_at field.
 	messagepolicy.DefaultCreatedAt = messagepolicyDescCreatedAt.Default.(func() time.Time)
 	// messagepolicyDescUpdatedAt is the schema descriptor for updated_at field.
-	messagepolicyDescUpdatedAt := messagepolicyFields[19].Descriptor()
+	messagepolicyDescUpdatedAt := messagepolicyFields[20].Descriptor()
 	// messagepolicy.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	messagepolicy.DefaultUpdatedAt = messagepolicyDescUpdatedAt.Default.(func() time.Time)
 	// messagepolicy.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -2777,14 +2795,18 @@ func init() {
 	messagepolicydecisionDescEvaluation := messagepolicydecisionFields[16].Descriptor()
 	// messagepolicydecision.DefaultEvaluation holds the default value on creation for the evaluation field.
 	messagepolicydecision.DefaultEvaluation = messagepolicydecisionDescEvaluation.Default.(string)
+	// messagepolicydecisionDescChain is the schema descriptor for chain field.
+	messagepolicydecisionDescChain := messagepolicydecisionFields[17].Descriptor()
+	// messagepolicydecision.DefaultChain holds the default value on creation for the chain field.
+	messagepolicydecision.DefaultChain = messagepolicydecisionDescChain.Default.(string)
 	// messagepolicydecisionDescElapsedMs is the schema descriptor for elapsed_ms field.
-	messagepolicydecisionDescElapsedMs := messagepolicydecisionFields[17].Descriptor()
+	messagepolicydecisionDescElapsedMs := messagepolicydecisionFields[18].Descriptor()
 	// messagepolicydecision.DefaultElapsedMs holds the default value on creation for the elapsed_ms field.
 	messagepolicydecision.DefaultElapsedMs = messagepolicydecisionDescElapsedMs.Default.(int64)
 	// messagepolicydecision.ElapsedMsValidator is a validator for the "elapsed_ms" field. It is called by the builders before save.
 	messagepolicydecision.ElapsedMsValidator = messagepolicydecisionDescElapsedMs.Validators[0].(func(int64) error)
 	// messagepolicydecisionDescCreatedAt is the schema descriptor for created_at field.
-	messagepolicydecisionDescCreatedAt := messagepolicydecisionFields[18].Descriptor()
+	messagepolicydecisionDescCreatedAt := messagepolicydecisionFields[19].Descriptor()
 	// messagepolicydecision.DefaultCreatedAt holds the default value on creation for the created_at field.
 	messagepolicydecision.DefaultCreatedAt = messagepolicydecisionDescCreatedAt.Default.(func() time.Time)
 	// messagepolicydecisionDescID is the schema descriptor for id field.
@@ -2825,12 +2847,20 @@ func init() {
 	meterhealthDescSchemaDriftDetected := meterhealthFields[13].Descriptor()
 	// meterhealth.DefaultSchemaDriftDetected holds the default value on creation for the schema_drift_detected field.
 	meterhealth.DefaultSchemaDriftDetected = meterhealthDescSchemaDriftDetected.Default.(bool)
+	// meterhealthDescRelocatedUndelivered is the schema descriptor for relocated_undelivered field.
+	meterhealthDescRelocatedUndelivered := meterhealthFields[14].Descriptor()
+	// meterhealth.DefaultRelocatedUndelivered holds the default value on creation for the relocated_undelivered field.
+	meterhealth.DefaultRelocatedUndelivered = meterhealthDescRelocatedUndelivered.Default.(int64)
+	// meterhealthDescRelocatedHubCount is the schema descriptor for relocated_hub_count field.
+	meterhealthDescRelocatedHubCount := meterhealthFields[15].Descriptor()
+	// meterhealth.DefaultRelocatedHubCount holds the default value on creation for the relocated_hub_count field.
+	meterhealth.DefaultRelocatedHubCount = meterhealthDescRelocatedHubCount.Default.(int64)
 	// meterhealthDescFinalState is the schema descriptor for final_state field.
-	meterhealthDescFinalState := meterhealthFields[14].Descriptor()
+	meterhealthDescFinalState := meterhealthFields[16].Descriptor()
 	// meterhealth.DefaultFinalState holds the default value on creation for the final_state field.
 	meterhealth.DefaultFinalState = meterhealthDescFinalState.Default.(string)
 	// meterhealthDescUpdatedAt is the schema descriptor for updated_at field.
-	meterhealthDescUpdatedAt := meterhealthFields[15].Descriptor()
+	meterhealthDescUpdatedAt := meterhealthFields[17].Descriptor()
 	// meterhealth.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	meterhealth.DefaultUpdatedAt = meterhealthDescUpdatedAt.Default.(func() time.Time)
 	// meterhealth.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -3054,9 +3084,13 @@ func init() {
 	// project.UpdateDefaultUpdated holds the default value on update for the updated field.
 	project.UpdateDefaultUpdated = projectDescUpdated.UpdateDefault.(func() time.Time)
 	// projectDescCrossProjectInboundRevision is the schema descriptor for cross_project_inbound_revision field.
-	projectDescCrossProjectInboundRevision := projectFields[17].Descriptor()
+	projectDescCrossProjectInboundRevision := projectFields[18].Descriptor()
 	// project.DefaultCrossProjectInboundRevision holds the default value on creation for the cross_project_inbound_revision field.
 	project.DefaultCrossProjectInboundRevision = projectDescCrossProjectInboundRevision.Default.(int64)
+	// projectDescSettingsRevision is the schema descriptor for settings_revision field.
+	projectDescSettingsRevision := projectFields[19].Descriptor()
+	// project.DefaultSettingsRevision holds the default value on creation for the settings_revision field.
+	project.DefaultSettingsRevision = projectDescSettingsRevision.Default.(int64)
 	// projectDescID is the schema descriptor for id field.
 	projectDescID := projectFields[0].Descriptor()
 	// project.DefaultID holds the default value on creation for the id field.
@@ -3079,6 +3113,48 @@ func init() {
 	projectcontributorDescID := projectcontributorFields[0].Descriptor()
 	// projectcontributor.DefaultID holds the default value on creation for the id field.
 	projectcontributor.DefaultID = projectcontributorDescID.Default.(func() uuid.UUID)
+	projectgitsshkeyFields := schema.ProjectGitSSHKey{}.Fields()
+	_ = projectgitsshkeyFields
+	// projectgitsshkeyDescPublicKey is the schema descriptor for public_key field.
+	projectgitsshkeyDescPublicKey := projectgitsshkeyFields[2].Descriptor()
+	// projectgitsshkey.PublicKeyValidator is a validator for the "public_key" field. It is called by the builders before save.
+	projectgitsshkey.PublicKeyValidator = projectgitsshkeyDescPublicKey.Validators[0].(func(string) error)
+	// projectgitsshkeyDescFingerprint is the schema descriptor for fingerprint field.
+	projectgitsshkeyDescFingerprint := projectgitsshkeyFields[3].Descriptor()
+	// projectgitsshkey.FingerprintValidator is a validator for the "fingerprint" field. It is called by the builders before save.
+	projectgitsshkey.FingerprintValidator = projectgitsshkeyDescFingerprint.Validators[0].(func(string) error)
+	// projectgitsshkeyDescKeyType is the schema descriptor for key_type field.
+	projectgitsshkeyDescKeyType := projectgitsshkeyFields[4].Descriptor()
+	// projectgitsshkey.KeyTypeValidator is a validator for the "key_type" field. It is called by the builders before save.
+	projectgitsshkey.KeyTypeValidator = projectgitsshkeyDescKeyType.Validators[0].(func(string) error)
+	// projectgitsshkeyDescVersion is the schema descriptor for version field.
+	projectgitsshkeyDescVersion := projectgitsshkeyFields[5].Descriptor()
+	// projectgitsshkey.DefaultVersion holds the default value on creation for the version field.
+	projectgitsshkey.DefaultVersion = projectgitsshkeyDescVersion.Default.(int)
+	// projectgitsshkeyDescKeyVersion is the schema descriptor for key_version field.
+	projectgitsshkeyDescKeyVersion := projectgitsshkeyFields[6].Descriptor()
+	// projectgitsshkey.DefaultKeyVersion holds the default value on creation for the key_version field.
+	projectgitsshkey.DefaultKeyVersion = projectgitsshkeyDescKeyVersion.Default.(int)
+	// projectgitsshkeyDescCreatedBy is the schema descriptor for created_by field.
+	projectgitsshkeyDescCreatedBy := projectgitsshkeyFields[7].Descriptor()
+	// projectgitsshkey.DefaultCreatedBy holds the default value on creation for the created_by field.
+	projectgitsshkey.DefaultCreatedBy = projectgitsshkeyDescCreatedBy.Default.(string)
+	// projectgitsshkeyDescCreatedAt is the schema descriptor for created_at field.
+	projectgitsshkeyDescCreatedAt := projectgitsshkeyFields[8].Descriptor()
+	// projectgitsshkey.DefaultCreatedAt holds the default value on creation for the created_at field.
+	projectgitsshkey.DefaultCreatedAt = projectgitsshkeyDescCreatedAt.Default.(func() time.Time)
+	// projectgitsshkeyDescKnownHosts is the schema descriptor for known_hosts field.
+	projectgitsshkeyDescKnownHosts := projectgitsshkeyFields[10].Descriptor()
+	// projectgitsshkey.DefaultKnownHosts holds the default value on creation for the known_hosts field.
+	projectgitsshkey.DefaultKnownHosts = projectgitsshkeyDescKnownHosts.Default.(string)
+	// projectgitsshkeyDescKnownHostsSource is the schema descriptor for known_hosts_source field.
+	projectgitsshkeyDescKnownHostsSource := projectgitsshkeyFields[11].Descriptor()
+	// projectgitsshkey.DefaultKnownHostsSource holds the default value on creation for the known_hosts_source field.
+	projectgitsshkey.DefaultKnownHostsSource = projectgitsshkeyDescKnownHostsSource.Default.(string)
+	// projectgitsshkeyDescID is the schema descriptor for id field.
+	projectgitsshkeyDescID := projectgitsshkeyFields[0].Descriptor()
+	// projectgitsshkey.DefaultID holds the default value on creation for the id field.
+	projectgitsshkey.DefaultID = projectgitsshkeyDescID.Default.(func() uuid.UUID)
 	projectprestarthookFields := schema.ProjectPreStartHook{}.Fields()
 	_ = projectprestarthookFields
 	// projectprestarthookDescProjectID is the schema descriptor for project_id field.
@@ -4091,6 +4167,94 @@ func init() {
 	threadgroupmemberDescID := threadgroupmemberFields[0].Descriptor()
 	// threadgroupmember.DefaultID holds the default value on creation for the id field.
 	threadgroupmember.DefaultID = threadgroupmemberDescID.Default.(func() uuid.UUID)
+	trajectoryharvestFields := schema.TrajectoryHarvest{}.Fields()
+	_ = trajectoryharvestFields
+	// trajectoryharvestDescHarvestID is the schema descriptor for harvest_id field.
+	trajectoryharvestDescHarvestID := trajectoryharvestFields[1].Descriptor()
+	// trajectoryharvest.HarvestIDValidator is a validator for the "harvest_id" field. It is called by the builders before save.
+	trajectoryharvest.HarvestIDValidator = trajectoryharvestDescHarvestID.Validators[0].(func(string) error)
+	// trajectoryharvestDescHubID is the schema descriptor for hub_id field.
+	trajectoryharvestDescHubID := trajectoryharvestFields[2].Descriptor()
+	// trajectoryharvest.HubIDValidator is a validator for the "hub_id" field. It is called by the builders before save.
+	trajectoryharvest.HubIDValidator = trajectoryharvestDescHubID.Validators[0].(func(string) error)
+	// trajectoryharvestDescProjectID is the schema descriptor for project_id field.
+	trajectoryharvestDescProjectID := trajectoryharvestFields[3].Descriptor()
+	// trajectoryharvest.ProjectIDValidator is a validator for the "project_id" field. It is called by the builders before save.
+	trajectoryharvest.ProjectIDValidator = trajectoryharvestDescProjectID.Validators[0].(func(string) error)
+	// trajectoryharvestDescAgentID is the schema descriptor for agent_id field.
+	trajectoryharvestDescAgentID := trajectoryharvestFields[4].Descriptor()
+	// trajectoryharvest.AgentIDValidator is a validator for the "agent_id" field. It is called by the builders before save.
+	trajectoryharvest.AgentIDValidator = trajectoryharvestDescAgentID.Validators[0].(func(string) error)
+	// trajectoryharvestDescBrokerID is the schema descriptor for broker_id field.
+	trajectoryharvestDescBrokerID := trajectoryharvestFields[5].Descriptor()
+	// trajectoryharvest.BrokerIDValidator is a validator for the "broker_id" field. It is called by the builders before save.
+	trajectoryharvest.BrokerIDValidator = trajectoryharvestDescBrokerID.Validators[0].(func(string) error)
+	// trajectoryharvestDescRunID is the schema descriptor for run_id field.
+	trajectoryharvestDescRunID := trajectoryharvestFields[6].Descriptor()
+	// trajectoryharvest.DefaultRunID holds the default value on creation for the run_id field.
+	trajectoryharvest.DefaultRunID = trajectoryharvestDescRunID.Default.(string)
+	// trajectoryharvestDescTrigger is the schema descriptor for trigger field.
+	trajectoryharvestDescTrigger := trajectoryharvestFields[7].Descriptor()
+	// trajectoryharvest.TriggerValidator is a validator for the "trigger" field. It is called by the builders before save.
+	trajectoryharvest.TriggerValidator = trajectoryharvestDescTrigger.Validators[0].(func(string) error)
+	// trajectoryharvestDescOutcome is the schema descriptor for outcome field.
+	trajectoryharvestDescOutcome := trajectoryharvestFields[8].Descriptor()
+	// trajectoryharvest.OutcomeValidator is a validator for the "outcome" field. It is called by the builders before save.
+	trajectoryharvest.OutcomeValidator = trajectoryharvestDescOutcome.Validators[0].(func(string) error)
+	// trajectoryharvestDescTrajectory is the schema descriptor for trajectory field.
+	trajectoryharvestDescTrajectory := trajectoryharvestFields[9].Descriptor()
+	// trajectoryharvest.TrajectoryValidator is a validator for the "trajectory" field. It is called by the builders before save.
+	trajectoryharvest.TrajectoryValidator = trajectoryharvestDescTrajectory.Validators[0].(func(string) error)
+	// trajectoryharvestDescUsage is the schema descriptor for usage field.
+	trajectoryharvestDescUsage := trajectoryharvestFields[10].Descriptor()
+	// trajectoryharvest.UsageValidator is a validator for the "usage" field. It is called by the builders before save.
+	trajectoryharvest.UsageValidator = trajectoryharvestDescUsage.Validators[0].(func(string) error)
+	// trajectoryharvestDescSegmentsCommitted is the schema descriptor for segments_committed field.
+	trajectoryharvestDescSegmentsCommitted := trajectoryharvestFields[11].Descriptor()
+	// trajectoryharvest.DefaultSegmentsCommitted holds the default value on creation for the segments_committed field.
+	trajectoryharvest.DefaultSegmentsCommitted = trajectoryharvestDescSegmentsCommitted.Default.(int)
+	// trajectoryharvest.SegmentsCommittedValidator is a validator for the "segments_committed" field. It is called by the builders before save.
+	trajectoryharvest.SegmentsCommittedValidator = trajectoryharvestDescSegmentsCommitted.Validators[0].(func(int) error)
+	// trajectoryharvestDescBytesCommitted is the schema descriptor for bytes_committed field.
+	trajectoryharvestDescBytesCommitted := trajectoryharvestFields[12].Descriptor()
+	// trajectoryharvest.DefaultBytesCommitted holds the default value on creation for the bytes_committed field.
+	trajectoryharvest.DefaultBytesCommitted = trajectoryharvestDescBytesCommitted.Default.(int64)
+	// trajectoryharvest.BytesCommittedValidator is a validator for the "bytes_committed" field. It is called by the builders before save.
+	trajectoryharvest.BytesCommittedValidator = trajectoryharvestDescBytesCommitted.Validators[0].(func(int64) error)
+	// trajectoryharvestDescPendingBytes is the schema descriptor for pending_bytes field.
+	trajectoryharvestDescPendingBytes := trajectoryharvestFields[13].Descriptor()
+	// trajectoryharvest.DefaultPendingBytes holds the default value on creation for the pending_bytes field.
+	trajectoryharvest.DefaultPendingBytes = trajectoryharvestDescPendingBytes.Default.(int64)
+	// trajectoryharvest.PendingBytesValidator is a validator for the "pending_bytes" field. It is called by the builders before save.
+	trajectoryharvest.PendingBytesValidator = trajectoryharvestDescPendingBytes.Validators[0].(func(int64) error)
+	// trajectoryharvestDescUsageEventsDrained is the schema descriptor for usage_events_drained field.
+	trajectoryharvestDescUsageEventsDrained := trajectoryharvestFields[15].Descriptor()
+	// trajectoryharvest.DefaultUsageEventsDrained holds the default value on creation for the usage_events_drained field.
+	trajectoryharvest.DefaultUsageEventsDrained = trajectoryharvestDescUsageEventsDrained.Default.(int)
+	// trajectoryharvest.UsageEventsDrainedValidator is a validator for the "usage_events_drained" field. It is called by the builders before save.
+	trajectoryharvest.UsageEventsDrainedValidator = trajectoryharvestDescUsageEventsDrained.Validators[0].(func(int) error)
+	// trajectoryharvestDescUsageEventsPending is the schema descriptor for usage_events_pending field.
+	trajectoryharvestDescUsageEventsPending := trajectoryharvestFields[16].Descriptor()
+	// trajectoryharvest.DefaultUsageEventsPending holds the default value on creation for the usage_events_pending field.
+	trajectoryharvest.DefaultUsageEventsPending = trajectoryharvestDescUsageEventsPending.Default.(int)
+	// trajectoryharvest.UsageEventsPendingValidator is a validator for the "usage_events_pending" field. It is called by the builders before save.
+	trajectoryharvest.UsageEventsPendingValidator = trajectoryharvestDescUsageEventsPending.Validators[0].(func(int) error)
+	// trajectoryharvestDescErrorCode is the schema descriptor for error_code field.
+	trajectoryharvestDescErrorCode := trajectoryharvestFields[17].Descriptor()
+	// trajectoryharvest.DefaultErrorCode holds the default value on creation for the error_code field.
+	trajectoryharvest.DefaultErrorCode = trajectoryharvestDescErrorCode.Default.(string)
+	// trajectoryharvestDescError is the schema descriptor for error field.
+	trajectoryharvestDescError := trajectoryharvestFields[18].Descriptor()
+	// trajectoryharvest.DefaultError holds the default value on creation for the error field.
+	trajectoryharvest.DefaultError = trajectoryharvestDescError.Default.(string)
+	// trajectoryharvestDescCreatedAt is the schema descriptor for created_at field.
+	trajectoryharvestDescCreatedAt := trajectoryharvestFields[21].Descriptor()
+	// trajectoryharvest.DefaultCreatedAt holds the default value on creation for the created_at field.
+	trajectoryharvest.DefaultCreatedAt = trajectoryharvestDescCreatedAt.Default.(func() time.Time)
+	// trajectoryharvestDescID is the schema descriptor for id field.
+	trajectoryharvestDescID := trajectoryharvestFields[0].Descriptor()
+	// trajectoryharvest.IDValidator is a validator for the "id" field. It is called by the builders before save.
+	trajectoryharvest.IDValidator = trajectoryharvestDescID.Validators[0].(func(string) error)
 	trajectorysegmentFields := schema.TrajectorySegment{}.Fields()
 	_ = trajectorysegmentFields
 	// trajectorysegmentDescHubID is the schema descriptor for hub_id field.
@@ -4145,40 +4309,52 @@ func init() {
 	trajectorysegmentDescCompressedSize := trajectorysegmentFields[13].Descriptor()
 	// trajectorysegment.CompressedSizeValidator is a validator for the "compressed_size" field. It is called by the builders before save.
 	trajectorysegment.CompressedSizeValidator = trajectorysegmentDescCompressedSize.Validators[0].(func(int64) error)
+	// trajectorysegmentDescChargedBytes is the schema descriptor for charged_bytes field.
+	trajectorysegmentDescChargedBytes := trajectorysegmentFields[14].Descriptor()
+	// trajectorysegment.DefaultChargedBytes holds the default value on creation for the charged_bytes field.
+	trajectorysegment.DefaultChargedBytes = trajectorysegmentDescChargedBytes.Default.(int64)
+	// trajectorysegment.ChargedBytesValidator is a validator for the "charged_bytes" field. It is called by the builders before save.
+	trajectorysegment.ChargedBytesValidator = trajectorysegmentDescChargedBytes.Validators[0].(func(int64) error)
 	// trajectorysegmentDescCompressedSha256 is the schema descriptor for compressed_sha256 field.
-	trajectorysegmentDescCompressedSha256 := trajectorysegmentFields[14].Descriptor()
+	trajectorysegmentDescCompressedSha256 := trajectorysegmentFields[15].Descriptor()
 	// trajectorysegment.CompressedSha256Validator is a validator for the "compressed_sha256" field. It is called by the builders before save.
 	trajectorysegment.CompressedSha256Validator = trajectorysegmentDescCompressedSha256.Validators[0].(func(string) error)
 	// trajectorysegmentDescIncompleteTail is the schema descriptor for incomplete_tail field.
-	trajectorysegmentDescIncompleteTail := trajectorysegmentFields[15].Descriptor()
+	trajectorysegmentDescIncompleteTail := trajectorysegmentFields[16].Descriptor()
 	// trajectorysegment.DefaultIncompleteTail holds the default value on creation for the incomplete_tail field.
 	trajectorysegment.DefaultIncompleteTail = trajectorysegmentDescIncompleteTail.Default.(bool)
 	// trajectorysegmentDescSessionID is the schema descriptor for session_id field.
-	trajectorysegmentDescSessionID := trajectorysegmentFields[16].Descriptor()
+	trajectorysegmentDescSessionID := trajectorysegmentFields[17].Descriptor()
 	// trajectorysegment.DefaultSessionID holds the default value on creation for the session_id field.
 	trajectorysegment.DefaultSessionID = trajectorysegmentDescSessionID.Default.(string)
+	// trajectorysegmentDescUploadSource is the schema descriptor for upload_source field.
+	trajectorysegmentDescUploadSource := trajectorysegmentFields[21].Descriptor()
+	// trajectorysegment.DefaultUploadSource holds the default value on creation for the upload_source field.
+	trajectorysegment.DefaultUploadSource = trajectorysegmentDescUploadSource.Default.(string)
+	// trajectorysegment.UploadSourceValidator is a validator for the "upload_source" field. It is called by the builders before save.
+	trajectorysegment.UploadSourceValidator = trajectorysegmentDescUploadSource.Validators[0].(func(string) error)
 	// trajectorysegmentDescObjectPath is the schema descriptor for object_path field.
-	trajectorysegmentDescObjectPath := trajectorysegmentFields[17].Descriptor()
+	trajectorysegmentDescObjectPath := trajectorysegmentFields[22].Descriptor()
 	// trajectorysegment.ObjectPathValidator is a validator for the "object_path" field. It is called by the builders before save.
 	trajectorysegment.ObjectPathValidator = trajectorysegmentDescObjectPath.Validators[0].(func(string) error)
 	// trajectorysegmentDescManifestPath is the schema descriptor for manifest_path field.
-	trajectorysegmentDescManifestPath := trajectorysegmentFields[18].Descriptor()
+	trajectorysegmentDescManifestPath := trajectorysegmentFields[23].Descriptor()
 	// trajectorysegment.DefaultManifestPath holds the default value on creation for the manifest_path field.
 	trajectorysegment.DefaultManifestPath = trajectorysegmentDescManifestPath.Default.(string)
 	// trajectorysegmentDescStatus is the schema descriptor for status field.
-	trajectorysegmentDescStatus := trajectorysegmentFields[19].Descriptor()
+	trajectorysegmentDescStatus := trajectorysegmentFields[24].Descriptor()
 	// trajectorysegment.DefaultStatus holds the default value on creation for the status field.
 	trajectorysegment.DefaultStatus = trajectorysegmentDescStatus.Default.(string)
 	// trajectorysegment.StatusValidator is a validator for the "status" field. It is called by the builders before save.
 	trajectorysegment.StatusValidator = trajectorysegmentDescStatus.Validators[0].(func(string) error)
 	// trajectorysegmentDescNormalizeStatus is the schema descriptor for normalize_status field.
-	trajectorysegmentDescNormalizeStatus := trajectorysegmentFields[20].Descriptor()
+	trajectorysegmentDescNormalizeStatus := trajectorysegmentFields[25].Descriptor()
 	// trajectorysegment.DefaultNormalizeStatus holds the default value on creation for the normalize_status field.
 	trajectorysegment.DefaultNormalizeStatus = trajectorysegmentDescNormalizeStatus.Default.(string)
 	// trajectorysegment.NormalizeStatusValidator is a validator for the "normalize_status" field. It is called by the builders before save.
 	trajectorysegment.NormalizeStatusValidator = trajectorysegmentDescNormalizeStatus.Validators[0].(func(string) error)
 	// trajectorysegmentDescCreatedAt is the schema descriptor for created_at field.
-	trajectorysegmentDescCreatedAt := trajectorysegmentFields[21].Descriptor()
+	trajectorysegmentDescCreatedAt := trajectorysegmentFields[26].Descriptor()
 	// trajectorysegment.DefaultCreatedAt holds the default value on creation for the created_at field.
 	trajectorysegment.DefaultCreatedAt = trajectorysegmentDescCreatedAt.Default.(func() time.Time)
 	// trajectorysegmentDescID is the schema descriptor for id field.
@@ -4271,23 +4447,23 @@ func init() {
 	// trigger.DefaultMaxConcurrentDispatches holds the default value on creation for the max_concurrent_dispatches field.
 	trigger.DefaultMaxConcurrentDispatches = triggerDescMaxConcurrentDispatches.Default.(int)
 	// triggerDescStatus is the schema descriptor for status field.
-	triggerDescStatus := triggerFields[20].Descriptor()
+	triggerDescStatus := triggerFields[21].Descriptor()
 	// trigger.DefaultStatus holds the default value on creation for the status field.
 	trigger.DefaultStatus = triggerDescStatus.Default.(string)
 	// triggerDescFireCount is the schema descriptor for fire_count field.
-	triggerDescFireCount := triggerFields[25].Descriptor()
+	triggerDescFireCount := triggerFields[26].Descriptor()
 	// trigger.DefaultFireCount holds the default value on creation for the fire_count field.
 	trigger.DefaultFireCount = triggerDescFireCount.Default.(int)
 	// triggerDescErrorCount is the schema descriptor for error_count field.
-	triggerDescErrorCount := triggerFields[26].Descriptor()
+	triggerDescErrorCount := triggerFields[27].Descriptor()
 	// trigger.DefaultErrorCount holds the default value on creation for the error_count field.
 	trigger.DefaultErrorCount = triggerDescErrorCount.Default.(int)
 	// triggerDescCreated is the schema descriptor for created field.
-	triggerDescCreated := triggerFields[28].Descriptor()
+	triggerDescCreated := triggerFields[29].Descriptor()
 	// trigger.DefaultCreated holds the default value on creation for the created field.
 	trigger.DefaultCreated = triggerDescCreated.Default.(func() time.Time)
 	// triggerDescUpdated is the schema descriptor for updated field.
-	triggerDescUpdated := triggerFields[29].Descriptor()
+	triggerDescUpdated := triggerFields[30].Descriptor()
 	// trigger.DefaultUpdated holds the default value on creation for the updated field.
 	trigger.DefaultUpdated = triggerDescUpdated.Default.(func() time.Time)
 	// trigger.UpdateDefaultUpdated holds the default value on update for the updated field.
@@ -4448,6 +4624,104 @@ func init() {
 	triggersubjectclaimDescID := triggersubjectclaimFields[0].Descriptor()
 	// triggersubjectclaim.DefaultID holds the default value on creation for the id field.
 	triggersubjectclaim.DefaultID = triggersubjectclaimDescID.Default.(func() uuid.UUID)
+	uploadsessionFields := schema.UploadSession{}.Fields()
+	_ = uploadsessionFields
+	// uploadsessionDescHubID is the schema descriptor for hub_id field.
+	uploadsessionDescHubID := uploadsessionFields[1].Descriptor()
+	// uploadsession.HubIDValidator is a validator for the "hub_id" field. It is called by the builders before save.
+	uploadsession.HubIDValidator = uploadsessionDescHubID.Validators[0].(func(string) error)
+	// uploadsessionDescOwnerKind is the schema descriptor for owner_kind field.
+	uploadsessionDescOwnerKind := uploadsessionFields[2].Descriptor()
+	// uploadsession.OwnerKindValidator is a validator for the "owner_kind" field. It is called by the builders before save.
+	uploadsession.OwnerKindValidator = uploadsessionDescOwnerKind.Validators[0].(func(string) error)
+	// uploadsessionDescOwnerID is the schema descriptor for owner_id field.
+	uploadsessionDescOwnerID := uploadsessionFields[3].Descriptor()
+	// uploadsession.OwnerIDValidator is a validator for the "owner_id" field. It is called by the builders before save.
+	uploadsession.OwnerIDValidator = uploadsessionDescOwnerID.Validators[0].(func(string) error)
+	// uploadsessionDescOverwrite is the schema descriptor for overwrite field.
+	uploadsessionDescOverwrite := uploadsessionFields[8].Descriptor()
+	// uploadsession.DefaultOverwrite holds the default value on creation for the overwrite field.
+	uploadsession.DefaultOverwrite = uploadsessionDescOverwrite.Default.(bool)
+	// uploadsessionDescFileName is the schema descriptor for file_name field.
+	uploadsessionDescFileName := uploadsessionFields[9].Descriptor()
+	// uploadsession.FileNameValidator is a validator for the "file_name" field. It is called by the builders before save.
+	uploadsession.FileNameValidator = uploadsessionDescFileName.Validators[0].(func(string) error)
+	// uploadsessionDescMediaType is the schema descriptor for media_type field.
+	uploadsessionDescMediaType := uploadsessionFields[10].Descriptor()
+	// uploadsession.DefaultMediaType holds the default value on creation for the media_type field.
+	uploadsession.DefaultMediaType = uploadsessionDescMediaType.Default.(string)
+	// uploadsessionDescDeclaredSize is the schema descriptor for declared_size field.
+	uploadsessionDescDeclaredSize := uploadsessionFields[11].Descriptor()
+	// uploadsession.DeclaredSizeValidator is a validator for the "declared_size" field. It is called by the builders before save.
+	uploadsession.DeclaredSizeValidator = uploadsessionDescDeclaredSize.Validators[0].(func(int64) error)
+	// uploadsessionDescReceived is the schema descriptor for received field.
+	uploadsessionDescReceived := uploadsessionFields[12].Descriptor()
+	// uploadsession.DefaultReceived holds the default value on creation for the received field.
+	uploadsession.DefaultReceived = uploadsessionDescReceived.Default.(int64)
+	// uploadsession.ReceivedValidator is a validator for the "received" field. It is called by the builders before save.
+	uploadsession.ReceivedValidator = uploadsessionDescReceived.Validators[0].(func(int64) error)
+	// uploadsessionDescStagingRef is the schema descriptor for staging_ref field.
+	uploadsessionDescStagingRef := uploadsessionFields[16].Descriptor()
+	// uploadsession.StagingRefValidator is a validator for the "staging_ref" field. It is called by the builders before save.
+	uploadsession.StagingRefValidator = uploadsessionDescStagingRef.Validators[0].(func(string) error)
+	// uploadsessionDescTakeovers is the schema descriptor for takeovers field.
+	uploadsessionDescTakeovers := uploadsessionFields[20].Descriptor()
+	// uploadsession.DefaultTakeovers holds the default value on creation for the takeovers field.
+	uploadsession.DefaultTakeovers = uploadsessionDescTakeovers.Default.(int)
+	// uploadsession.TakeoversValidator is a validator for the "takeovers" field. It is called by the builders before save.
+	uploadsession.TakeoversValidator = uploadsessionDescTakeovers.Validators[0].(func(int) error)
+	// uploadsessionDescID is the schema descriptor for id field.
+	uploadsessionDescID := uploadsessionFields[0].Descriptor()
+	// uploadsession.IDValidator is a validator for the "id" field. It is called by the builders before save.
+	uploadsession.IDValidator = uploadsessionDescID.Validators[0].(func(string) error)
+	usagebudgetstateFields := schema.UsageBudgetState{}.Fields()
+	_ = usagebudgetstateFields
+	// usagebudgetstateDescScopeKind is the schema descriptor for scope_kind field.
+	usagebudgetstateDescScopeKind := usagebudgetstateFields[2].Descriptor()
+	// usagebudgetstate.ScopeKindValidator is a validator for the "scope_kind" field. It is called by the builders before save.
+	usagebudgetstate.ScopeKindValidator = usagebudgetstateDescScopeKind.Validators[0].(func(string) error)
+	// usagebudgetstateDescScopeID is the schema descriptor for scope_id field.
+	usagebudgetstateDescScopeID := usagebudgetstateFields[3].Descriptor()
+	// usagebudgetstate.ScopeIDValidator is a validator for the "scope_id" field. It is called by the builders before save.
+	usagebudgetstate.ScopeIDValidator = usagebudgetstateDescScopeID.Validators[0].(func(string) error)
+	// usagebudgetstateDescProjectScopeID is the schema descriptor for project_scope_id field.
+	usagebudgetstateDescProjectScopeID := usagebudgetstateFields[4].Descriptor()
+	// usagebudgetstate.DefaultProjectScopeID holds the default value on creation for the project_scope_id field.
+	usagebudgetstate.DefaultProjectScopeID = usagebudgetstateDescProjectScopeID.Default.(string)
+	// usagebudgetstateDescState is the schema descriptor for state field.
+	usagebudgetstateDescState := usagebudgetstateFields[7].Descriptor()
+	// usagebudgetstate.DefaultState holds the default value on creation for the state field.
+	usagebudgetstate.DefaultState = usagebudgetstateDescState.Default.(string)
+	// usagebudgetstateDescConsumedAtEval is the schema descriptor for consumed_at_eval field.
+	usagebudgetstateDescConsumedAtEval := usagebudgetstateFields[8].Descriptor()
+	// usagebudgetstate.DefaultConsumedAtEval holds the default value on creation for the consumed_at_eval field.
+	usagebudgetstate.DefaultConsumedAtEval = usagebudgetstateDescConsumedAtEval.Default.(int64)
+	// usagebudgetstateDescCapAtEval is the schema descriptor for cap_at_eval field.
+	usagebudgetstateDescCapAtEval := usagebudgetstateFields[9].Descriptor()
+	// usagebudgetstate.DefaultCapAtEval holds the default value on creation for the cap_at_eval field.
+	usagebudgetstate.DefaultCapAtEval = usagebudgetstateDescCapAtEval.Default.(int64)
+	// usagebudgetstateDescThresholdsNotified is the schema descriptor for thresholds_notified field.
+	usagebudgetstateDescThresholdsNotified := usagebudgetstateFields[10].Descriptor()
+	// usagebudgetstate.DefaultThresholdsNotified holds the default value on creation for the thresholds_notified field.
+	usagebudgetstate.DefaultThresholdsNotified = usagebudgetstateDescThresholdsNotified.Default.(int64)
+	// usagebudgetstateDescStateVersion is the schema descriptor for state_version field.
+	usagebudgetstateDescStateVersion := usagebudgetstateFields[13].Descriptor()
+	// usagebudgetstate.DefaultStateVersion holds the default value on creation for the state_version field.
+	usagebudgetstate.DefaultStateVersion = usagebudgetstateDescStateVersion.Default.(int64)
+	// usagebudgetstateDescCreatedAt is the schema descriptor for created_at field.
+	usagebudgetstateDescCreatedAt := usagebudgetstateFields[14].Descriptor()
+	// usagebudgetstate.DefaultCreatedAt holds the default value on creation for the created_at field.
+	usagebudgetstate.DefaultCreatedAt = usagebudgetstateDescCreatedAt.Default.(func() time.Time)
+	// usagebudgetstateDescUpdatedAt is the schema descriptor for updated_at field.
+	usagebudgetstateDescUpdatedAt := usagebudgetstateFields[15].Descriptor()
+	// usagebudgetstate.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	usagebudgetstate.DefaultUpdatedAt = usagebudgetstateDescUpdatedAt.Default.(func() time.Time)
+	// usagebudgetstate.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	usagebudgetstate.UpdateDefaultUpdatedAt = usagebudgetstateDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// usagebudgetstateDescID is the schema descriptor for id field.
+	usagebudgetstateDescID := usagebudgetstateFields[0].Descriptor()
+	// usagebudgetstate.DefaultID holds the default value on creation for the id field.
+	usagebudgetstate.DefaultID = usagebudgetstateDescID.Default.(func() uuid.UUID)
 	usageeventFields := schema.UsageEvent{}.Fields()
 	_ = usageeventFields
 	// usageeventDescHubID is the schema descriptor for hub_id field.
@@ -4530,6 +4804,84 @@ func init() {
 	usageeventDescID := usageeventFields[0].Descriptor()
 	// usageevent.DefaultID holds the default value on creation for the id field.
 	usageevent.DefaultID = usageeventDescID.Default.(func() uuid.UUID)
+	usagegroupbudgetseedFields := schema.UsageGroupBudgetSeed{}.Fields()
+	_ = usagegroupbudgetseedFields
+	// usagegroupbudgetseedDescGroupID is the schema descriptor for group_id field.
+	usagegroupbudgetseedDescGroupID := usagegroupbudgetseedFields[1].Descriptor()
+	// usagegroupbudgetseed.GroupIDValidator is a validator for the "group_id" field. It is called by the builders before save.
+	usagegroupbudgetseed.GroupIDValidator = usagegroupbudgetseedDescGroupID.Validators[0].(func(string) error)
+	// usagegroupbudgetseedDescMemberSnapshotSet is the schema descriptor for member_snapshot_set field.
+	usagegroupbudgetseedDescMemberSnapshotSet := usagegroupbudgetseedFields[7].Descriptor()
+	// usagegroupbudgetseed.DefaultMemberSnapshotSet holds the default value on creation for the member_snapshot_set field.
+	usagegroupbudgetseed.DefaultMemberSnapshotSet = usagegroupbudgetseedDescMemberSnapshotSet.Default.(bool)
+	// usagegroupbudgetseedDescFinalized is the schema descriptor for finalized field.
+	usagegroupbudgetseedDescFinalized := usagegroupbudgetseedFields[8].Descriptor()
+	// usagegroupbudgetseed.DefaultFinalized holds the default value on creation for the finalized field.
+	usagegroupbudgetseed.DefaultFinalized = usagegroupbudgetseedDescFinalized.Default.(bool)
+	// usagegroupbudgetseedDescStateVersion is the schema descriptor for state_version field.
+	usagegroupbudgetseedDescStateVersion := usagegroupbudgetseedFields[9].Descriptor()
+	// usagegroupbudgetseed.DefaultStateVersion holds the default value on creation for the state_version field.
+	usagegroupbudgetseed.DefaultStateVersion = usagegroupbudgetseedDescStateVersion.Default.(int64)
+	// usagegroupbudgetseedDescCreatedAt is the schema descriptor for created_at field.
+	usagegroupbudgetseedDescCreatedAt := usagegroupbudgetseedFields[10].Descriptor()
+	// usagegroupbudgetseed.DefaultCreatedAt holds the default value on creation for the created_at field.
+	usagegroupbudgetseed.DefaultCreatedAt = usagegroupbudgetseedDescCreatedAt.Default.(func() time.Time)
+	// usagegroupbudgetseedDescUpdatedAt is the schema descriptor for updated_at field.
+	usagegroupbudgetseedDescUpdatedAt := usagegroupbudgetseedFields[11].Descriptor()
+	// usagegroupbudgetseed.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	usagegroupbudgetseed.DefaultUpdatedAt = usagegroupbudgetseedDescUpdatedAt.Default.(func() time.Time)
+	// usagegroupbudgetseed.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	usagegroupbudgetseed.UpdateDefaultUpdatedAt = usagegroupbudgetseedDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// usagegroupbudgetseedDescID is the schema descriptor for id field.
+	usagegroupbudgetseedDescID := usagegroupbudgetseedFields[0].Descriptor()
+	// usagegroupbudgetseed.DefaultID holds the default value on creation for the id field.
+	usagegroupbudgetseed.DefaultID = usagegroupbudgetseedDescID.Default.(func() uuid.UUID)
+	usagegrouprollupdailyFields := schema.UsageGroupRollupDaily{}.Fields()
+	_ = usagegrouprollupdailyFields
+	// usagegrouprollupdailyDescGroupID is the schema descriptor for group_id field.
+	usagegrouprollupdailyDescGroupID := usagegrouprollupdailyFields[2].Descriptor()
+	// usagegrouprollupdaily.GroupIDValidator is a validator for the "group_id" field. It is called by the builders before save.
+	usagegrouprollupdaily.GroupIDValidator = usagegrouprollupdailyDescGroupID.Validators[0].(func(string) error)
+	// usagegrouprollupdailyDescProjectScopeID is the schema descriptor for project_scope_id field.
+	usagegrouprollupdailyDescProjectScopeID := usagegrouprollupdailyFields[3].Descriptor()
+	// usagegrouprollupdaily.DefaultProjectScopeID holds the default value on creation for the project_scope_id field.
+	usagegrouprollupdaily.DefaultProjectScopeID = usagegrouprollupdailyDescProjectScopeID.Default.(string)
+	// usagegrouprollupdailyDescOrigin is the schema descriptor for origin field.
+	usagegrouprollupdailyDescOrigin := usagegrouprollupdailyFields[4].Descriptor()
+	// usagegrouprollupdaily.OriginValidator is a validator for the "origin" field. It is called by the builders before save.
+	usagegrouprollupdaily.OriginValidator = usagegrouprollupdailyDescOrigin.Validators[0].(func(string) error)
+	// usagegrouprollupdailyDescTokensSummable is the schema descriptor for tokens_summable field.
+	usagegrouprollupdailyDescTokensSummable := usagegrouprollupdailyFields[5].Descriptor()
+	// usagegrouprollupdaily.DefaultTokensSummable holds the default value on creation for the tokens_summable field.
+	usagegrouprollupdaily.DefaultTokensSummable = usagegrouprollupdailyDescTokensSummable.Default.(int64)
+	// usagegrouprollupdailyDescInput is the schema descriptor for input field.
+	usagegrouprollupdailyDescInput := usagegrouprollupdailyFields[6].Descriptor()
+	// usagegrouprollupdaily.DefaultInput holds the default value on creation for the input field.
+	usagegrouprollupdaily.DefaultInput = usagegrouprollupdailyDescInput.Default.(int64)
+	// usagegrouprollupdailyDescOutput is the schema descriptor for output field.
+	usagegrouprollupdailyDescOutput := usagegrouprollupdailyFields[7].Descriptor()
+	// usagegrouprollupdaily.DefaultOutput holds the default value on creation for the output field.
+	usagegrouprollupdaily.DefaultOutput = usagegrouprollupdailyDescOutput.Default.(int64)
+	// usagegrouprollupdailyDescCacheRead is the schema descriptor for cache_read field.
+	usagegrouprollupdailyDescCacheRead := usagegrouprollupdailyFields[8].Descriptor()
+	// usagegrouprollupdaily.DefaultCacheRead holds the default value on creation for the cache_read field.
+	usagegrouprollupdaily.DefaultCacheRead = usagegrouprollupdailyDescCacheRead.Default.(int64)
+	// usagegrouprollupdailyDescCacheWrite is the schema descriptor for cache_write field.
+	usagegrouprollupdailyDescCacheWrite := usagegrouprollupdailyFields[9].Descriptor()
+	// usagegrouprollupdaily.DefaultCacheWrite holds the default value on creation for the cache_write field.
+	usagegrouprollupdaily.DefaultCacheWrite = usagegrouprollupdailyDescCacheWrite.Default.(int64)
+	// usagegrouprollupdailyDescCalls is the schema descriptor for calls field.
+	usagegrouprollupdailyDescCalls := usagegrouprollupdailyFields[10].Descriptor()
+	// usagegrouprollupdaily.DefaultCalls holds the default value on creation for the calls field.
+	usagegrouprollupdaily.DefaultCalls = usagegrouprollupdailyDescCalls.Default.(int64)
+	// usagegrouprollupdailyDescEvents is the schema descriptor for events field.
+	usagegrouprollupdailyDescEvents := usagegrouprollupdailyFields[11].Descriptor()
+	// usagegrouprollupdaily.DefaultEvents holds the default value on creation for the events field.
+	usagegrouprollupdaily.DefaultEvents = usagegrouprollupdailyDescEvents.Default.(int64)
+	// usagegrouprollupdailyDescID is the schema descriptor for id field.
+	usagegrouprollupdailyDescID := usagegrouprollupdailyFields[0].Descriptor()
+	// usagegrouprollupdaily.DefaultID holds the default value on creation for the id field.
+	usagegrouprollupdaily.DefaultID = usagegrouprollupdailyDescID.Default.(func() uuid.UUID)
 	usagereservationFields := schema.UsageReservation{}.Fields()
 	_ = usagereservationFields
 	// usagereservationDescSubjectID is the schema descriptor for subject_id field.

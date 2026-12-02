@@ -42,6 +42,7 @@ func mergeTestStoredSettings() map[string]string {
 		DefaultModel:           "model-a",
 		DefaultThinkingLevel:   &thinking,
 		TelemetryEnabled:       &yes,
+		TrajectoryCapture:      "metadata_only",
 		AutoExposePortsEnabled: &yes,
 		DefaultMaxTurns:        api.IntPtr(10),
 		DefaultMaxModelCalls:   api.IntPtr(20),
@@ -55,8 +56,13 @@ func mergeTestStoredSettings() map[string]string {
 		DefaultGCPIdentityServiceAccountID:          "sa-a",
 		DefaultGCPIdentityServiceAccountIDByProfile: map[string]string{"p1": "sa-p1"},
 		DefaultGCPIdentityServiceAccountIDByBroker:  map[string]string{"b1": "sa-b1"},
-		MaxAgentRole:     "full",
-		DefaultAgentRole: "baseline",
+		MaxAgentRole:                       "full",
+		DefaultAgentRole:                   "baseline",
+		DefaultInstallationAgentRole:       "readonly",
+		UsageUnmeasuredPolicy:              UsageUnmeasuredPolicyAllow,
+		SystemOneEvaluation:                SystemOneEvaluationModeUsers,
+		SystemOneEvaluationInstances:       []string{"inst-a"},
+		SystemOneEvaluationDefaultInstance: "inst-a",
 	})
 	return project.Annotations
 }
@@ -109,6 +115,10 @@ var putMergeFields = []putMergeField{
 		zeroJSON: `false`, zeroWant: map[string]string{projectSettingTelemetryEnabled: "false"},
 	},
 	{
+		name: projectSettingsFieldTrajectoryCapture, setJSON: `"off"`, setWant: map[string]string{projectSettingTrajectoryCapture: "off"},
+		clearJSON: `""`, keys: []string{projectSettingTrajectoryCapture},
+	},
+	{
 		name: projectSettingsFieldAutoExposePortsEnabled, setJSON: `false`, setWant: map[string]string{projectSettingAutoExposePortsEnabled: "false"},
 		clearJSON: `null`, keys: []string{projectSettingAutoExposePortsEnabled}, nullClears: true,
 		zeroJSON: `false`, zeroWant: map[string]string{projectSettingAutoExposePortsEnabled: "false"},
@@ -144,6 +154,11 @@ var putMergeFields = []putMergeField{
 	{name: projectSettingsFieldGCPIdentitySAIDByBroker, setJSON: `{"b2":"sa-b2"}`, setWant: map[string]string{projectSettingDefaultGCPIdentitySAIDByBroker: `{"b2":"sa-b2"}`}, clearJSON: `{}`, keys: []string{projectSettingDefaultGCPIdentitySAIDByBroker}},
 	{name: projectSettingsFieldMaxAgentRole, setJSON: `"readonly"`, setWant: map[string]string{projectSettingMaxAgentRole: "readonly"}, clearJSON: `""`, keys: []string{projectSettingMaxAgentRole}},
 	{name: projectSettingsFieldDefaultAgentRole, setJSON: `"readonly"`, setWant: map[string]string{projectSettingDefaultAgentRole: "readonly"}, clearJSON: `""`, keys: []string{projectSettingDefaultAgentRole}},
+	{name: projectSettingsFieldDefaultInstallationAgentRole, setJSON: `"baseline"`, setWant: map[string]string{projectSettingDefaultInstallationAgentRole: "baseline"}, clearJSON: `""`, keys: []string{projectSettingDefaultInstallationAgentRole}},
+	{name: projectSettingsFieldUsageUnmeasuredPolicy, setJSON: `"deny"`, setWant: map[string]string{projectSettingUsageUnmeasuredPolicy: "deny"}, clearJSON: `""`, keys: []string{projectSettingUsageUnmeasuredPolicy}},
+	{name: projectSettingsFieldSystemOneEvaluation, setJSON: `"users_and_agents"`, setWant: map[string]string{projectSettingSystemOneEvaluation: "users_and_agents"}, clearJSON: `""`, keys: []string{projectSettingSystemOneEvaluation}},
+	{name: projectSettingsFieldSystemOneEvalInstances, setJSON: `["inst-b"]`, setWant: map[string]string{projectSettingSystemOneEvaluationInstances: `["inst-b"]`}, clearJSON: `[]`, keys: []string{projectSettingSystemOneEvaluationInstances}},
+	{name: projectSettingsFieldSystemOneEvalDefaultInst, setJSON: `"inst-b"`, setWant: map[string]string{projectSettingSystemOneEvaluationDefaultInstance: "inst-b"}, clearJSON: `""`, keys: []string{projectSettingSystemOneEvaluationDefaultInstance}},
 }
 
 // runPutMerge applies body to a fully populated project the way the PUT

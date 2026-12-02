@@ -137,6 +137,9 @@ type CompositeStore struct {
 	*AgentSuspendScreenStore
 	*UsageLedgerStore
 	*TrajectorySegmentStore
+	*TrajectoryHarvestStore
+	*UploadSessionStore
+	*ProjectGitSSHKeyStore
 
 	client *ent.Client
 	inTx   bool // true when this CompositeStore wraps a transaction
@@ -321,6 +324,8 @@ func newTxCompositeStore(tx *ent.Tx) *CompositeStore {
 	txStore.MessagePolicyStore.inTx = true
 	txStore.UsageLedgerStore.inTx = true
 	txStore.TrajectorySegmentStore.inTx = true
+	txStore.TrajectoryHarvestStore.inTx = true
+	txStore.UploadSessionStore.inTx = true
 	return txStore
 }
 
@@ -329,8 +334,11 @@ func newTxCompositeStore(tx *ent.Tx) *CompositeStore {
 // underlying database, so cross-domain foreign keys (e.g. group -> project,
 // agent -> project) resolve natively without any shadow synchronization.
 func NewCompositeStore(client *ent.Client) *CompositeStore {
+	agentStore := NewAgentStore(client)
+	usageLedgerStore := NewUsageLedgerStore(client)
+	usageLedgerStore.trajectoryCapture = agentStore.trajectoryCapture
 	return &CompositeStore{
-		AgentStore:                  NewAgentStore(client),
+		AgentStore:                  agentStore,
 		ProjectStore:                NewProjectStore(client),
 		UserStore:                   NewUserStore(client),
 		SecretStore:                 NewSecretStore(client),
@@ -379,8 +387,11 @@ func NewCompositeStore(client *ent.Client) *CompositeStore {
 		TriggerStore:                NewTriggerStore(client),
 		MessagePolicyStore:          NewMessagePolicyStore(client),
 		AgentSuspendScreenStore:     NewAgentSuspendScreenStore(client),
-		UsageLedgerStore:            NewUsageLedgerStore(client),
+		UsageLedgerStore:            usageLedgerStore,
 		TrajectorySegmentStore:      NewTrajectorySegmentStore(client),
+		TrajectoryHarvestStore:      NewTrajectoryHarvestStore(client),
+		UploadSessionStore:          NewUploadSessionStore(client),
+		ProjectGitSSHKeyStore:       NewProjectGitSSHKeyStore(client),
 		client:                      client,
 	}
 }

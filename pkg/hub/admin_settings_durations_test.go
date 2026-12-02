@@ -79,6 +79,18 @@ func TestPutServerConfigDB_DurationSettingsValidated(t *testing.T) {
 			clears: []string{`""`, `null`},
 		},
 		{
+			name: "background_liveness_cap_local", section: "lifecycle", key: "background_liveness_cap_local",
+			field:  "server.hub.background_liveness_cap_local",
+			body:   func(v string) string { return `{"server": {"hub": {"background_liveness_cap_local": ` + v + `}}}` },
+			clears: []string{`""`, `null`},
+		},
+		{
+			name: "background_liveness_cap_reserved", section: "lifecycle", key: "background_liveness_cap_reserved",
+			field:  "server.hub.background_liveness_cap_reserved",
+			body:   func(v string) string { return `{"server": {"hub": {"background_liveness_cap_reserved": ` + v + `}}}` },
+			clears: []string{`""`, `null`},
+		},
+		{
 			name: "soft_delete_retention", section: "lifecycle", key: "soft_delete_retention",
 			field:  "server.hub.soft_delete_retention",
 			body:   func(v string) string { return `{"server": {"hub": {"soft_delete_retention": ` + v + `}}}` },
@@ -117,7 +129,7 @@ func TestPutServerConfigDB_DurationSettingsValidated(t *testing.T) {
 				t.Fatalf("stored %s = %q, want 45m", tc.key, got)
 			}
 
-			for _, bad := range []string{`"abc"`, `"30"`, `"1hour"`} {
+			for _, bad := range []string{`"abc"`, `"30"`, `"1hour"`, `"-5m"`, `" 5m"`, `"   "`} {
 				rr := putStartClaimConfigDB(t, srv, ops, tc.body(bad))
 				if rr.Code != http.StatusUnprocessableEntity {
 					t.Fatalf("%s: status %d, want 422: %s", bad, rr.Code, rr.Body.String())
@@ -232,7 +244,7 @@ func TestPutServerConfigDB_NestedDurationSettingsValidated(t *testing.T) {
 				t.Fatalf("stored %s = %q, want 45m", tc.field, got)
 			}
 
-			for _, bad := range []string{`"abc"`, `"30"`, `"1hour"`} {
+			for _, bad := range []string{`"abc"`, `"30"`, `"1hour"`, `"-5m"`, `" 5m"`, `"   "`} {
 				rr := putStartClaimConfigDB(t, srv, ops, tc.body(bad))
 				if rr.Code != http.StatusUnprocessableEntity {
 					t.Fatalf("%s: status %d, want 422: %s", bad, rr.Code, rr.Body.String())

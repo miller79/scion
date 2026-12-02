@@ -443,30 +443,6 @@ func (d *HTTPAgentDispatcher) recordDroppedScopeWarnings(ctx context.Context, ag
 	}
 }
 
-// agentRoleAndScopes extracts the effective role and config-based additional
-// scopes (e.g. GCP token) from the agent record. Used by all dispatch call
-// sites to keep role/scope computation in a single place.
-func agentRoleAndScopes(agent *store.Agent) (AgentRole, []AgentTokenScope) {
-	if agent == nil {
-		return AgentRoleNone, nil
-	}
-	// Missing role data is treated as least-privileged. Existing pre-role
-	// agents are backfilled to an explicit full role during store migration.
-	role := AgentRoleNone
-	if agent.AppliedConfig != nil && agent.AppliedConfig.AgentRole != "" {
-		role = AgentRole(agent.AppliedConfig.AgentRole)
-	}
-
-	var additionalScopes []AgentTokenScope
-	if agent.AppliedConfig != nil {
-		// GCP token scope is config-based, not role-based.
-		if gcpID := agent.AppliedConfig.GCPIdentity; gcpID != nil && gcpID.MetadataMode == store.GCPMetadataModeAssign && gcpID.ServiceAccountID != "" {
-			additionalScopes = append(additionalScopes, GCPTokenScopeForSA(gcpID.ServiceAccountID))
-		}
-	}
-	return role, additionalScopes
-}
-
 // SetHubEndpoint sets the Hub endpoint URL that agents will use to call back.
 func (d *HTTPAgentDispatcher) SetHubEndpoint(endpoint string) {
 	d.hubEndpoint = endpoint
@@ -894,8 +870,10 @@ func (d *HTTPAgentDispatcher) repairTemplate(ctx context.Context, agent *store.A
 // The HybridBrokerClient will route through the control channel when
 // available; only the HTTP fallback path requires a non-empty endpoint.
 func (d *HTTPAgentDispatcher) getBrokerEndpoint(ctx context.Context, brokerID string) (string, error) {
-	if err := d.checkShutdownGate(); err != nil {
-		return "", err
+	if !isShutdownDrainDispatch(ctx) {
+		if err := d.checkShutdownGate(); err != nil {
+			return "", err
+		}
 	}
 	broker, err := d.store.GetRuntimeBroker(ctx, brokerID)
 	if err != nil {
@@ -914,11 +892,23 @@ func (d *HTTPAgentDispatcher) getBrokerEndpoint(ctx context.Context, brokerID st
 // missing project skips the check. Stop, delete and other non-provisioning
 // dispatches keep using getBrokerEndpoint.
 func (d *HTTPAgentDispatcher) getProvisioningBrokerEndpoint(ctx context.Context, agent *store.Agent) (string, error) {
+	return d.getProvisioningBrokerEndpointFor(ctx, agent, "")
+}
+
+// getProvisioningBrokerEndpointFor is getProvisioningBrokerEndpoint, mapping a
+// broker-record read failure to *brokerRecordReadError(verb) when verb is
+// non-empty (keeping the underlying store error in the server log only).
+func (d *HTTPAgentDispatcher) getProvisioningBrokerEndpointFor(ctx context.Context, agent *store.Agent, verb string) (string, error) {
 	if err := d.checkShutdownGate(); err != nil {
 		return "", err
 	}
 	broker, err := d.store.GetRuntimeBroker(ctx, agent.RuntimeBrokerID)
 	if err != nil {
+		if verb != "" {
+			d.log.WarnContext(ctx, "failed to read the agent's runtime broker; nothing sent",
+				"agent_id", agent.ID, "broker_id", agent.RuntimeBrokerID, "action", verb, "error", err)
+			return "", &brokerRecordReadError{verb: verb, err: err}
+		}
 		return "", fmt.Errorf("failed to get runtime broker: %w", err)
 	}
 	if agent.ProjectID != "" {
@@ -1263,18 +1253,18 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 	// finalize-env here, before secrets, the GitHub App token mint, the
 	// caller's beginRun and any broker request, exactly like a secret
 	// resolution error below; provision and reprovision continue without
-	// the stored settings. The error names only the scope and the backend
-	// error, never a key or value, and stays in the hub log.
+	// the stored settings. The hub log names only the fixed reason and scope
+	// kind, never the backend error, a key or a value.
 	envFromStorage, envFromStoragePlain, envFromStorageSource, err := d.resolveEnvFromStorageWithSource(ctx, agent)
 	if err != nil && secrets == failOnSecretResolutionError {
 		d.log.WarnContext(ctx, callerName+": failed to read stored env settings; agent not created",
-			"agent_id", agent.ID, "error", err)
+			"agent_id", agent.ID, "scope", envReadScope(err))
 		return nil, &secretResolutionError{Verb: "created", Source: resolutionSourceEnvSettings, Err: err}
 	}
 	if err != nil {
 		// continueOnSecretResolutionError (provision, reprovision).
 		d.log.WarnContext(ctx, callerName+": failed to read stored env settings; provisioning without them",
-			"agent_id", agent.ID, "error", err)
+			"agent_id", agent.ID, "scope", envReadScope(err))
 	} else if len(envFromStorage) > 0 {
 		if req.ResolvedEnv == nil {
 			req.ResolvedEnv = make(map[string]string)
@@ -2320,7 +2310,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreate(ctx context.Context, agent *st
 		return nil, err
 	}
 
-	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
+	endpoint, err := d.getProvisioningBrokerEndpointFor(ctx, agent, "created")
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
@@ -2606,7 +2596,16 @@ func (d *HTTPAgentDispatcher) dispatchProvisionWithWorkspaceSource(ctx context.C
 			var asErr error
 			asNeededEnv, asErr = d.resolveAsNeededForKeys(ctx, agent, envReqs.Needs, envReqs.Alternatives)
 			if asErr != nil {
-				return asErr
+				if isEnvStorageReadError(asErr) {
+					// Provision and reprovision continue without stored env
+					// settings (matching continueOnSecretResolutionError in
+					// buildCreateRequestFor); the follow-up start re-reads
+					// stored settings and fails closed.
+					d.log.WarnContext(ctx, callerName+": failed to read stored env settings; provisioning without them",
+						"agent_id", agent.ID, "scope", envReadScope(asErr))
+				} else {
+					return asErr
+				}
 			}
 		}
 		if len(asNeededEnv) > 0 || tzNeeded {
@@ -2756,7 +2755,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreateWithGather(ctx context.Context,
 		return nil, err
 	}
 
-	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
+	endpoint, err := d.getProvisioningBrokerEndpointFor(ctx, agent, "created")
 	if err != nil {
 		return nil, err
 	}
@@ -2872,7 +2871,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreateWithGather(ctx context.Context,
 			var asErr error
 			asNeededEnv, asErr = d.resolveAsNeededForKeys(ctx, agent, envReqs.Needs, envReqs.Alternatives)
 			if asErr != nil {
-				return nil, asErr
+				return nil, d.wrapAsNeededEnvReadError(ctx, "DispatchAgentCreateWithGather", agent, asErr)
 			}
 		}
 		if len(asNeededEnv) > 0 || tzNeeded {
@@ -2946,8 +2945,16 @@ func (d *HTTPAgentDispatcher) DispatchFinalizeEnv(ctx context.Context, agent *st
 	// One owner material chain verdict per dispatch (start_owner_material_chain.go).
 	ctx = withOwnerChainMemo(ctx)
 	// Flat placement backstop: the first pass pinned the agent, so this
-	// refuses only a pin corrupted between the two passes.
+	// refuses only a pin corrupted between the two passes. A failed
+	// broker-record read that is not a refusal is mapped to the fixed 503
+	// (errBrokerRecordUnreadable) for "created" (ptone/scion#6131).
 	if err := d.placementBackstop(ctx, agent); err != nil {
+		err = mapPlacementBackstopBrokerReadError(err, "created")
+		var readErr *brokerRecordReadError
+		if errors.As(err, &readErr) {
+			d.log.WarnContext(ctx, "DispatchFinalizeEnv: failed to read the agent's runtime broker; nothing sent",
+				"agent_id", agent.ID, "broker_id", agent.RuntimeBrokerID, "error", readErr.err)
+		}
 		return nil, err
 	}
 	return d.finalizeEnv(ctx, agent, env, false)
@@ -2984,7 +2991,7 @@ func (d *HTTPAgentDispatcher) finalizeEnv(ctx context.Context, agent *store.Agen
 		return nil, err
 	}
 
-	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
+	endpoint, err := d.getProvisioningBrokerEndpointFor(ctx, agent, "created")
 	if err != nil {
 		return nil, err
 	}
@@ -3096,7 +3103,7 @@ func (d *HTTPAgentDispatcher) finalizeEnv(ctx context.Context, agent *store.Agen
 			var asErr error
 			asNeededEnv, asErr = d.resolveAsNeededForKeys(ctx, agent, envReqs.Needs, envReqs.Alternatives)
 			if asErr != nil {
-				return nil, asErr
+				return nil, d.wrapAsNeededEnvReadError(ctx, "DispatchFinalizeEnv", agent, asErr)
 			}
 		}
 		if len(asNeededEnv) > 0 || tzNeeded {
@@ -3467,8 +3474,9 @@ func (d *HTTPAgentDispatcher) WarnOutrankedBrokerEnvKeys(ctx context.Context) er
 // agent config outranks every storage scope (see buildCreateRequest).
 //
 // A store read error, for a scope or for the progeny list, is returned (with
-// nil maps) and names only the scope, never a key or value; the caller
-// decides whether it fails the dispatch (see secretResolutionPolicy).
+// nil maps) as an *envStorageReadError whose text is a fixed reason plus the
+// scope kind, never the backend error, a key or a value; the caller decides
+// whether it fails the dispatch (see secretResolutionPolicy).
 // Absence is not an error: zero rows, a scope that does not apply or has an
 // empty scope ID (envScopesInPrecedenceOrder leaves it out), or an agent
 // without ancestry resolves to empty maps.
@@ -3485,6 +3493,54 @@ func (d *HTTPAgentDispatcher) resolveEnvFromStorage(ctx context.Context, agent *
 // envSourceProgeny is the source resolveEnvFromStorageWithSource records for
 // a key filled from an ancestor's progeny-shared user-scope setting.
 const envSourceProgeny = "progeny"
+
+// envStorageReadError is a failed env settings storage read in
+// resolveEnvFromStorageWithSource, selectDeliveryEnvWith, or
+// resolveAsNeededForKeys. Error() is a fixed reason plus the scope kind
+// ("user", "project", "hub", "runtime_broker" or "progeny"), so it is safe
+// in a log line or a wrapped error message: the backend error, which could
+// carry scope IDs or values, is reachable only through Unwrap (errors.Is/As),
+// never printed.
+type envStorageReadError struct {
+	Scope string
+	Err   error
+}
+
+func (e *envStorageReadError) Error() string {
+	return "stored env settings could not be read (" + e.Scope + " scope)"
+}
+
+func (e *envStorageReadError) Unwrap() error { return e.Err }
+
+// envReadScope returns the scope kind of the *envStorageReadError in err's
+// chain, for a log attribute that carries no backend detail.
+func envReadScope(err error) string {
+	var e *envStorageReadError
+	if errors.As(err, &e) {
+		return e.Scope
+	}
+	return "unknown"
+}
+
+// isEnvStorageReadError reports whether err is or wraps an *envStorageReadError.
+func isEnvStorageReadError(err error) bool {
+	var e *envStorageReadError
+	return errors.As(err, &e)
+}
+
+// wrapAsNeededEnvReadError wraps an *envStorageReadError from
+// resolveAsNeededForKeys in a *secretResolutionError so create and
+// finalize-env handlers answer 503 unavailable with the fixed env-settings
+// message, and logs the failed scope kind without backend detail. Other
+// errors (such as secret.ErrResolveDecrypt) are returned unchanged.
+func (d *HTTPAgentDispatcher) wrapAsNeededEnvReadError(ctx context.Context, callerName string, agent *store.Agent, err error) error {
+	if !isEnvStorageReadError(err) {
+		return err
+	}
+	d.log.WarnContext(ctx, callerName+": failed to read stored env settings; agent not created",
+		"agent_id", agent.ID, "scope", envReadScope(err))
+	return &secretResolutionError{Verb: "created", Source: resolutionSourceEnvSettings, Err: err}
+}
 
 // resolveEnvFromStorageWithSource is resolveEnvFromStorage that also returns,
 // for each key, the scope of the setting that supplied its value
@@ -3504,7 +3560,7 @@ func (d *HTTPAgentDispatcher) resolveEnvFromStorageWithSource(ctx context.Contex
 	for _, filter := range d.envScopesForDispatch(ctx, agent) {
 		vars, err := d.store.ListEnvVars(ctx, filter)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("list %s env vars: %w", filter.Scope, err)
+			return nil, nil, nil, &envStorageReadError{Scope: filter.Scope, Err: err}
 		}
 		if d.debug {
 			keys := make([]string, 0, len(vars))
@@ -3541,7 +3597,7 @@ func (d *HTTPAgentDispatcher) resolveEnvFromStorageWithSource(ctx context.Contex
 	if agent != nil && len(agent.Ancestry) > 1 && !isShellAgent(agent) {
 		progenyVars, err := d.store.ListProgenyEnvVars(ctx, agent.Ancestry)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("list progeny env vars: %w", err)
+			return nil, nil, nil, &envStorageReadError{Scope: envSourceProgeny, Err: err}
 		}
 		for _, v := range progenyVars {
 			if secret.IsReservedEnvTarget(v.Key) {
@@ -3623,11 +3679,7 @@ func (d *HTTPAgentDispatcher) resolveAsNeededForKeys(
 	for _, filter := range d.envScopesForDispatch(ctx, agent) {
 		vars, err := d.store.ListEnvVars(ctx, filter)
 		if err != nil {
-			if d.debug {
-				d.log.Warn("resolveAsNeededForKeys: failed to list env vars",
-					"scope", filter.Scope, "scope_id", filter.ScopeID, "error", err)
-			}
-			continue
+			return nil, &envStorageReadError{Scope: filter.Scope, Err: err}
 		}
 		for _, v := range vars {
 			if v.InjectionMode != store.InjectionModeAsNeeded {
@@ -3909,7 +3961,7 @@ func (d *HTTPAgentDispatcher) buildStartEnv(ctx context.Context, agent *store.Ag
 	envFromStorage, envFromStoragePlain, err := d.selectDeliveryEnvWith(ctx, sel, agent, credNames, gathered)
 	if err != nil {
 		d.log.WarnContext(ctx, caller+": failed to read stored env settings; agent not "+startedVerb,
-			"agent_id", agent.ID, "error", err)
+			"agent_id", agent.ID, "scope", envReadScope(err))
 		return startEnvResult{}, &secretResolutionError{Verb: startedVerb, Source: resolutionSourceEnvSettings, Err: err}
 	}
 	if len(envFromStorage) > 0 {
@@ -4637,8 +4689,14 @@ func dispatchTemplateIdentity(agent *store.Agent) (id, hash string) {
 	return agent.AppliedConfig.TemplateID, agent.AppliedConfig.TemplateHash
 }
 
-// DispatchAgentStop stops an agent on the runtime broker.
+// DispatchAgentStop stops an agent on the runtime broker. It delegates to
+// dispatchAgentStop so DispatchAgentSuspend's non-suspend-client fallback can
+// share the stop flow without one guarded lifecycle method calling another.
 func (d *HTTPAgentDispatcher) DispatchAgentStop(ctx context.Context, agent *store.Agent) error {
+	return d.dispatchAgentStop(ctx, agent)
+}
+
+func (d *HTTPAgentDispatcher) dispatchAgentStop(ctx context.Context, agent *store.Agent) error {
 	if err := requireRuntimeBrokerAssigned(agent); err != nil {
 		return err
 	}
@@ -4812,6 +4870,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 		return err
 	}
 	extras.RunID = runID
+	extras.PreviousRunID = previousRunID
 	setStartEnvToken(resolvedEnv, &envClassifications, token)
 	// As on start: the classifications carry the issued credential's
 	// secret-bootstrap kind, without which the broker drops it.
@@ -4991,6 +5050,8 @@ func (d *HTTPAgentDispatcher) DispatchAgentDelete(ctx context.Context, agent *st
 		NotAfter:     notAfter,
 		// The purge job's removal of retained files (ptone/scion#4744).
 		PurgeRetained: purgeRetainedFrom(ctx),
+		// Forced delete (ptone/scion#5597).
+		Force: api.IsForceDeleteFromContext(ctx),
 	}
 	err = d.client.DeleteAgent(ctx, agent.RuntimeBrokerID, endpoint, agent.Slug, agent.ProjectID, opts)
 	if errors.Is(err, ErrLifecycleDeferred) {
@@ -5111,6 +5172,11 @@ func (d *HTTPAgentDispatcher) DispatchAgentMessage(ctx context.Context, agent *s
 	}
 	ctx = withRecordedRuntime(ctx, agent.Runtime)
 
+	// Keep the unmodified caller StructuredMessage for cross-node forwarding:
+	// legacyAttachmentCopy is not idempotent, so forwarding the original lets
+	// the owning hub apply legacyAttachmentCopy and issue capabilities once.
+	origStructuredMsg := structuredMsg
+
 	// Fresh capabilities on every attempt, retries included, from the plan
 	// the render site stored on the message (ptone/scion#4596).
 	// Under the legacy envelope (no rendered text) the plan is applied to
@@ -5128,7 +5194,171 @@ func (d *HTTPAgentDispatcher) DispatchAgentMessage(ctx context.Context, agent *s
 		return err
 	}
 
-	return d.client.MessageAgent(ctx, agent.RuntimeBrokerID, endpoint, agent.Slug, agent.ProjectID, message, interrupt, structuredMsg)
+	err = d.client.MessageAgent(ctx, agent.RuntimeBrokerID, endpoint, agent.Slug, agent.ProjectID, message, interrupt, structuredMsg)
+	if errors.Is(err, errMessageForward) {
+		if crossNodeForwardDisabled(ctx) {
+			// Already executing a forwarded broker_dispatch row on the owning
+			// hub; never insert a nested forward row if the local socket
+			// dropped between claim and send.
+			return ErrMessageDeferred
+		}
+		if d.events != nil && d.commandBus != nil {
+			return d.deferredMessage(ctx, agent, message, interrupt, origStructuredMsg)
+		}
+	}
+	return err
+}
+
+type noCrossNodeForwardKey struct{}
+
+// withNoCrossNodeForward marks ctx as executing a forwarded broker_dispatch
+// row on the owning hub so DispatchAgentMessage never inserts a nested forward.
+func withNoCrossNodeForward(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noCrossNodeForwardKey{}, true)
+}
+
+func crossNodeForwardDisabled(ctx context.Context) bool {
+	v, _ := ctx.Value(noCrossNodeForwardKey{}).(bool)
+	return v
+}
+
+// messageDispatchWaitTimeout is the rolling wait window for deferredMessage;
+// defaults to dispatchRollingTimeout (90s) and is a var so tests can exercise
+// the ErrDispatchFailed rolling-timeout path with a live caller ctx.
+var messageDispatchWaitTimeout = dispatchRollingTimeout
+
+// messageDispatchMaxClockSkewMargin caps the safety margin subtracted from
+// broker_dispatch.deadline_at so small hub clock skew does not cause the owning
+// hub to deliver after the originating waiter already timed out.
+const messageDispatchMaxClockSkewMargin = time.Second
+
+func messageDispatchDeadline(dl time.Time, now time.Time) time.Time {
+	rem := dl.Sub(now)
+	if rem <= 0 {
+		return dl
+	}
+	margin := rem / 5
+	if margin > messageDispatchMaxClockSkewMargin {
+		margin = messageDispatchMaxClockSkewMargin
+	}
+	return dl.Add(-margin)
+}
+
+// deferredMessage forwards a message to the hub replica that owns the target
+// broker's control channel via a durable broker_dispatch row (op "message")
+// and a tiny scion_broker_cmd NOTIFY wakeup, then waits synchronously for the
+// owning hub to finish (ptone/scion#9944).
+//
+// Caller-timeout safety: on context.DeadlineExceeded or ErrDispatchFailed,
+// deferredMessage re-reads the dispatch row once (in case the completion event
+// raced the timeout) and otherwise returns ErrBrokerTimeout — never
+// ErrMessageDeferred — so dispatchWithBrokerRetry does not retry and insert a
+// second broker_dispatch row while the owning hub may still be executing.
+func (d *HTTPAgentDispatcher) deferredMessage(
+	ctx context.Context,
+	agent *store.Agent,
+	message string,
+	interrupt bool,
+	structuredMsg *messages.StructuredMessage,
+) error {
+	if d.events == nil || d.commandBus == nil {
+		return fmt.Errorf("cross-node message dispatch not available: events or command bus not configured")
+	}
+
+	// Derive MessageID strictly from ctx (matching the local broker wire path).
+	msgID := dispatchMessageIDFromContext(ctx)
+	args := &MessageDispatchArgs{
+		MessageID:     msgID,
+		Message:       message,
+		Interrupt:     interrupt,
+		StructuredMsg: structuredMsg,
+	}
+	if structuredMsg != nil {
+		args.StoredMessageID = structuredMsg.StoredMessageID
+		if len(structuredMsg.AttachmentPlan) > 0 {
+			args.AttachmentPlan = append([]messages.AttachmentPlanEntry(nil), structuredMsg.AttachmentPlan...)
+		}
+	}
+
+	argsJSON, err := MarshalDispatchArgs(args)
+	if err != nil {
+		return fmt.Errorf("marshal message dispatch args: %w", err)
+	}
+
+	dispatchID := uuid.NewString()
+
+	// 1. Subscribe BEFORE writing intent so we don't miss the completion event.
+	eventCh, unsub := d.events.Subscribe("broker.dispatch." + dispatchID + ".done")
+
+	// 2. Insert the durable intent row, always bounded by a deadline: the
+	//    caller's deadline minus a bounded clock-skew margin, or
+	//    now + messageDispatchWaitTimeout when the caller ctx has no deadline.
+	dispatch := &store.BrokerDispatch{
+		ID:        dispatchID,
+		BrokerID:  agent.RuntimeBrokerID,
+		AgentID:   agent.ID,
+		AgentSlug: agent.Slug,
+		ProjectID: agent.ProjectID,
+		Op:        brokerDispatchOpMessage,
+		Args:      argsJSON,
+	}
+	now := time.Now()
+	var adjusted time.Time
+	if dl, ok := ctx.Deadline(); ok {
+		adjusted = messageDispatchDeadline(dl, now)
+	} else {
+		adjusted = now.Add(messageDispatchWaitTimeout)
+	}
+	dispatch.DeadlineAt = &adjusted
+	setBrokerDispatchInitiator(ctx, dispatch)
+	if err := d.store.InsertBrokerDispatch(ctx, dispatch); err != nil {
+		unsub()
+		return fmt.Errorf("insert message dispatch intent: %w", err)
+	}
+	if rec := d.dispatchMetrics; rec != nil {
+		rec.IncPublished(ctx, 1, attribute.String("op", brokerDispatchOpMessage))
+	}
+
+	// 3. Best-effort NOTIFY wakeup (carries only {broker_id, kind}, never args).
+	if err := d.commandBus.SignalBrokerCmd(ctx, agent.RuntimeBrokerID); err != nil {
+		d.log.Warn("deferredMessage: signal failed (durable intent is backstop)",
+			"brokerID", agent.RuntimeBrokerID, "dispatchID", dispatchID, "error", err)
+	}
+
+	// 4. Wait synchronously for the owning hub to complete, bounded by ctx and
+	//    messageDispatchWaitTimeout.
+	result, err := waitForDispatchDone(ctx, eventCh, unsub, d.store, dispatchID, messageDispatchWaitTimeout)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDispatchFailed) {
+			// Bounded re-read: if the owning hub finished right as the deadline
+			// expired, report the authoritative DB outcome instead of a 504.
+			finCtx, finCancel := finalizationContext(ctx)
+			row, rerr := d.store.GetBrokerDispatch(finCtx, dispatchID)
+			finCancel()
+			if rerr == nil && row != nil {
+				if row.State == store.DispatchStateDone {
+					return nil
+				}
+				if row.State == store.DispatchStateFailed {
+					derr := dispatchFailureError(row)
+					if errors.Is(derr, context.DeadlineExceeded) {
+						return ErrBrokerTimeout
+					}
+					return derr
+				}
+			}
+			return ErrBrokerTimeout
+		}
+		return err
+	}
+	if result.State == store.DispatchStateFailed {
+		derr := dispatchFailureError(result)
+		if errors.Is(derr, context.DeadlineExceeded) {
+			return ErrBrokerTimeout
+		}
+		return derr
+	}
+	return nil
 }
 
 // DispatchAgentKeys implements agentkeys.Dispatcher: it looks up the target
@@ -5390,6 +5620,7 @@ func (d *HTTPAgentDispatcher) deferredDelete(ctx context.Context, agent *store.A
 		RunID:          agent.RunID,
 		PreviousRunIDs: agent.PreviousRunIDs,
 		PurgeRetained:  purgeRetainedFrom(ctx),
+		Force:          api.IsForceDeleteFromContext(ctx),
 		// The target lets the executing node send the delete even after
 		// the agent row is gone, as after a project delete
 		// (ptone/scion#3665).

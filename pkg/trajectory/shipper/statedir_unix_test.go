@@ -29,6 +29,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// unchownedSentinelUID is returned by simulatedUIDFS for any path that was
+// neither explicitly assigned an owner, created via a tracked seam, nor
+// chowned. Using a distinct sentinel that cannot equal root (0), homeUID, or
+// the test process's euid ensures cross-UID tests fail if production code
+// omits an fchown on a newly created file.
+const unchownedSentinelUID uint32 = 0x7FFFFFFE
+
+type simInodeKey struct {
+	dev uint64
+	ino uint64
+}
+
 // simulatedUIDFS tracks simulated per-path ownership across root (0) and
 // non-root (homeUID) callers so cross-UID sharing and chown behavior can be
 // verified deterministically without requiring real root privileges.
@@ -36,22 +48,29 @@ type simulatedUIDFS struct {
 	mu           sync.Mutex
 	euid         int
 	owners       map[string]uint32
+	inodeOwners  map[simInodeKey]uint32
 	chownedPaths map[string]uint32
 }
 
 func installSimulatedUIDFS(t *testing.T, homeDir string, homeUID uint32, initialEUID int) *simulatedUIDFS {
 	t.Helper()
+	if unchownedSentinelUID == homeUID || int(unchownedSentinelUID) == initialEUID || int(unchownedSentinelUID) == os.Geteuid() {
+		t.Fatalf("unchownedSentinelUID (%d) collided with test UIDs (homeUID=%d initialEUID=%d processEUID=%d)",
+			unchownedSentinelUID, homeUID, initialEUID, os.Geteuid())
+	}
 	sim := &simulatedUIDFS{
 		euid: initialEUID,
 		owners: map[string]uint32{
 			homeDir: homeUID,
 		},
+		inodeOwners:  make(map[simInodeKey]uint32),
 		chownedPaths: make(map[string]uint32),
 	}
 
 	origEUID := geteuidFn
 	origStat := statOwnerFn
 	origFchown := fchownFD
+	origMkdirat := mkdiratFD
 	origRenameat := renameatFD
 
 	geteuidFn = func() int {
@@ -59,23 +78,43 @@ func installSimulatedUIDFS(t *testing.T, homeDir string, homeUID uint32, initial
 		defer sim.mu.Unlock()
 		return sim.euid
 	}
-	statOwnerFn = func(path string, _ *unix.Stat_t) (uint32, uint32) {
+	statOwnerFn = func(path string, st *unix.Stat_t) (uint32, uint32) {
 		sim.mu.Lock()
 		defer sim.mu.Unlock()
 		if uid, ok := sim.owners[path]; ok {
 			return uid, uid
 		}
-		// Record the creating euid on first observation so later euid switches
-		// cannot rewrite ownership of an un-chowned path.
-		uid := uint32(sim.euid)
-		sim.owners[path] = uid
-		return uid, uid
+		if st != nil {
+			if uid, ok := sim.inodeOwners[simInodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}]; ok {
+				return uid, uid
+			}
+		}
+		// Never attribute an unknown/un-chowned path to the current observer's
+		// euid; return a distinct sentinel UID so missing chowns fail ownership
+		// checks instead of appearing owned by the caller.
+		return unchownedSentinelUID, unchownedSentinelUID
 	}
-	fchownFD = func(_ int, uid, _ int, displayPath string) error {
+	fchownFD = func(fd int, uid, _ int, displayPath string) error {
 		sim.mu.Lock()
 		defer sim.mu.Unlock()
 		sim.owners[displayPath] = uint32(uid)
 		sim.chownedPaths[displayPath] = uint32(uid)
+		var st unix.Stat_t
+		if fd >= 0 && unix.Fstat(fd, &st) == nil {
+			sim.inodeOwners[simInodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}] = uint32(uid)
+		}
+		return nil
+	}
+	mkdiratFD = func(dirfd int, path string, mode uint32) error {
+		if err := unix.Mkdirat(dirfd, path, mode); err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(dirfd, path, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+			sim.mu.Lock()
+			sim.inodeOwners[simInodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}] = uint32(sim.euid)
+			sim.mu.Unlock()
+		}
 		return nil
 	}
 	renameatFD = func(olddirfd int, oldpath string, newdirfd int, newpath string, oldDisplay, newDisplay string) error {
@@ -97,6 +136,7 @@ func installSimulatedUIDFS(t *testing.T, homeDir string, homeUID uint32, initial
 		geteuidFn = origEUID
 		statOwnerFn = origStat
 		fchownFD = origFchown
+		mkdiratFD = origMkdirat
 		renameatFD = origRenameat
 	})
 	return sim
@@ -112,6 +152,55 @@ func (s *simulatedUIDFS) setOwner(path string, uid uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.owners[path] = uid
+}
+
+func TestSimulatedUIDFS_UnchownedFileReturnsSentinel(t *testing.T) {
+	const homeUID uint32 = 1000
+	home := t.TempDir()
+	sim := installSimulatedUIDFS(t, home, homeUID, 0)
+
+	untracked := filepath.Join(home, "never-chowned.lock")
+	if uid, gid := statOwnerFn(untracked, nil); uid != unchownedSentinelUID || gid != unchownedSentinelUID {
+		t.Fatalf("untracked path as euid=0: got (%d,%d), want sentinel %d", uid, gid, unchownedSentinelUID)
+	}
+
+	// Switching to homeUID must still report the sentinel, never homeUID.
+	sim.setEUID(int(homeUID))
+	if uid, gid := statOwnerFn(untracked, nil); uid != unchownedSentinelUID || gid != unchownedSentinelUID {
+		t.Fatalf("untracked path as euid=%d: got (%d,%d), want sentinel %d", homeUID, uid, gid, unchownedSentinelUID)
+	}
+	if unchownedSentinelUID == 0 || unchownedSentinelUID == homeUID || int(unchownedSentinelUID) == os.Geteuid() {
+		t.Fatalf("sentinel %d must not equal 0, homeUID=%d, or process euid=%d", unchownedSentinelUID, homeUID, os.Geteuid())
+	}
+
+	// Once chowned, statOwnerFn reflects the target UID.
+	if err := fchownFD(-1, int(homeUID), int(homeUID), untracked); err != nil {
+		t.Fatalf("fchownFD: %v", err)
+	}
+	if uid, _ := statOwnerFn(untracked, nil); uid != homeUID {
+		t.Fatalf("after fchownFD: got uid=%d, want %d", uid, homeUID)
+	}
+
+	// A directory created via mkdiratFD as root retains owner 0 after euid switch
+	// until explicitly chowned.
+	sim.setEUID(0)
+	homeFD, err := unix.Open(home, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open home: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Close(homeFD) })
+	if err := mkdiratFD(homeFD, "root-dir", 0o700); err != nil {
+		t.Fatalf("mkdiratFD: %v", err)
+	}
+	dirPath := filepath.Join(home, "root-dir")
+	var st unix.Stat_t
+	if err := unix.Stat(dirPath, &st); err != nil {
+		t.Fatalf("stat root-dir: %v", err)
+	}
+	sim.setEUID(int(homeUID))
+	if uid, _ := statOwnerFn(dirPath, &st); uid != 0 {
+		t.Fatalf("mkdiratFD dir after euid switch: got uid=%d, want 0", uid)
+	}
 }
 
 func TestCrossUIDStateSharingRootAndHomeOwner(t *testing.T) {
@@ -241,6 +330,10 @@ func TestCrossUIDStateSharingRootAndHomeOwner(t *testing.T) {
 		if _, err := sAgent.Baseline(context.Background()); err != nil {
 			t.Fatalf("Baseline as home owner: %v", err)
 		}
+		// Non-root Baseline creates state.lock via unix.Openat (not a seam) and
+		// legitimately does not call fchownFD; record its creating UID in the
+		// simulated FS so subsequent opens do not see unchownedSentinelUID.
+		sim.setOwner(LockPath(home), homeUID)
 		line2 := "{\"seq\":2}\n"
 		f, err := os.OpenFile(artPath, os.O_WRONLY|os.O_APPEND, 0)
 		if err != nil {
@@ -606,5 +699,120 @@ func TestAuditRegression_StateFileSizeCap(t *testing.T) {
 	_, _, err = LoadState(home)
 	if !errors.Is(err, ErrStateTooLarge) {
 		t.Fatalf("expected ErrStateTooLarge for oversized state.json, got %v", err)
+	}
+}
+
+// TestOpenTmpFileNoFollow_RefusesSymlinkHardLinkAndWrongOwner verifies every
+// root temp-file safety guard in openTmpFileNoFollow:
+//  1. symlink swap (O_NOFOLLOW -> privatefs.ErrReparsePoint),
+//  2. hard link with nlink > 1 (ErrHardLinkRefused),
+//  3. wrong owner UID (privatefs.ErrNotPrivate),
+//  4. non-regular file (FIFO).
+//
+// Runs with real UID 65534 vs 0 under sudo, and via geteuidFn/statOwnerFn
+// seams when non-root, so removing any single guard fails in both modes.
+func TestOpenTmpFileNoFollow_RefusesSymlinkHardLinkAndWrongOwner(t *testing.T) {
+	home := t.TempDir()
+	realRoot := os.Geteuid() == 0
+
+	const homeUID, homeGID = 65534, 65534
+	if realRoot {
+		if err := os.Chmod(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(home, homeUID, homeGID); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		origEUID, origStat, origFchown := geteuidFn, statOwnerFn, fchownFD
+		t.Cleanup(func() { geteuidFn, statOwnerFn, fchownFD = origEUID, origStat, origFchown })
+		geteuidFn = func() int { return 0 }
+		fchownFD = func(_ int, _, _ int, _ string) error { return nil }
+		statOwnerFn = func(p string, _ *unix.Stat_t) (uint32, uint32) {
+			if filepath.Base(p) == "wrong-owner.db" {
+				return 0, 0
+			}
+			return homeUID, homeGID
+		}
+	}
+
+	tmpDir, err := ensureTmpDir(home)
+	if err != nil {
+		t.Fatalf("ensureTmpDir: %v", err)
+	}
+
+	// Target file outside tmp/ (simulating a root-owned sensitive file).
+	secretPath := filepath.Join(t.TempDir(), "root-secret")
+	if err := os.WriteFile(secretPath, []byte("TOP_SECRET_DATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Symlink swap -> must be refused by O_NOFOLLOW.
+	symName := "symlink-swap.db"
+	if err := os.Symlink(secretPath, filepath.Join(tmpDir, symName)); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, oerr := openTmpFileNoFollow(home, symName); oerr == nil {
+		_ = f.Close()
+		t.Fatalf("expected symlink temp file to be refused")
+	} else if !errors.Is(oerr, privatefs.ErrReparsePoint) {
+		t.Fatalf("expected ErrReparsePoint for symlink temp file, got %v", oerr)
+	}
+
+	// 2. Hard link (nlink == 2) -> must be refused by Nlink == 1 check.
+	hlTarget := filepath.Join(home, "hl-outside.db")
+	if err := os.WriteFile(hlTarget, []byte("hardlink-target"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if realRoot {
+		if err := os.Chown(hlTarget, homeUID, homeGID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hlName := "hardlink-swap.db"
+	if err := os.Link(hlTarget, filepath.Join(tmpDir, hlName)); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, oerr := openTmpFileNoFollow(home, hlName); oerr == nil {
+		_ = f.Close()
+		t.Fatalf("expected hard-linked temp file (nlink=2) to be refused")
+	} else if !errors.Is(oerr, ErrHardLinkRefused) {
+		t.Fatalf("expected ErrHardLinkRefused for hard-linked temp file, got %v", oerr)
+	}
+
+	// 3. Wrong owner (UID 0 while home is owned by homeUID) -> must be refused by checkOwnerUID.
+	wrongOwnerName := "wrong-owner.db"
+	wrongOwnerPath := filepath.Join(tmpDir, wrongOwnerName)
+	if err := os.WriteFile(wrongOwnerPath, []byte("wrong-owner-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if realRoot {
+		if err := os.Chown(wrongOwnerPath, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f, _, oerr := openTmpFileNoFollow(home, wrongOwnerName); oerr == nil {
+		_ = f.Close()
+		t.Fatalf("expected wrong-owner temp file to be refused")
+	} else if !errors.Is(oerr, privatefs.ErrNotPrivate) {
+		t.Fatalf("expected ErrNotPrivate for wrong-owner temp file, got %v", oerr)
+	}
+
+	// 4. Non-regular file (FIFO) -> must be refused by S_IFREG check.
+	fifoName := "fifo-swap.db"
+	fifoPath := filepath.Join(tmpDir, fifoName)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if realRoot {
+		if err := os.Chown(fifoPath, homeUID, homeGID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f, _, oerr := openTmpFileNoFollow(home, fifoName); oerr == nil {
+		_ = f.Close()
+		t.Fatalf("expected FIFO temp file to be refused")
+	} else if !strings.Contains(oerr.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error for FIFO, got %v", oerr)
 	}
 }

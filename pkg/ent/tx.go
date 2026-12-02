@@ -170,6 +170,8 @@ type Tx struct {
 	Project *ProjectClient
 	// ProjectContributor is the client for interacting with the ProjectContributor builders.
 	ProjectContributor *ProjectContributorClient
+	// ProjectGitSSHKey is the client for interacting with the ProjectGitSSHKey builders.
+	ProjectGitSSHKey *ProjectGitSSHKeyClient
 	// ProjectPreStartHook is the client for interacting with the ProjectPreStartHook builders.
 	ProjectPreStartHook *ProjectPreStartHookClient
 	// ProjectSyncState is the client for interacting with the ProjectSyncState builders.
@@ -226,6 +228,8 @@ type Tx struct {
 	ThreadGroup *ThreadGroupClient
 	// ThreadGroupMember is the client for interacting with the ThreadGroupMember builders.
 	ThreadGroupMember *ThreadGroupMemberClient
+	// TrajectoryHarvest is the client for interacting with the TrajectoryHarvest builders.
+	TrajectoryHarvest *TrajectoryHarvestClient
 	// TrajectorySegment is the client for interacting with the TrajectorySegment builders.
 	TrajectorySegment *TrajectorySegmentClient
 	// Trigger is the client for interacting with the Trigger builders.
@@ -236,8 +240,16 @@ type Tx struct {
 	TriggerFire *TriggerFireClient
 	// TriggerSubjectClaim is the client for interacting with the TriggerSubjectClaim builders.
 	TriggerSubjectClaim *TriggerSubjectClaimClient
+	// UploadSession is the client for interacting with the UploadSession builders.
+	UploadSession *UploadSessionClient
+	// UsageBudgetState is the client for interacting with the UsageBudgetState builders.
+	UsageBudgetState *UsageBudgetStateClient
 	// UsageEvent is the client for interacting with the UsageEvent builders.
 	UsageEvent *UsageEventClient
+	// UsageGroupBudgetSeed is the client for interacting with the UsageGroupBudgetSeed builders.
+	UsageGroupBudgetSeed *UsageGroupBudgetSeedClient
+	// UsageGroupRollupDaily is the client for interacting with the UsageGroupRollupDaily builders.
+	UsageGroupRollupDaily *UsageGroupRollupDailyClient
 	// UsageReservation is the client for interacting with the UsageReservation builders.
 	UsageReservation *UsageReservationClient
 	// UsageRollupDaily is the client for interacting with the UsageRollupDaily builders.
@@ -470,6 +482,7 @@ func (tx *Tx) init() {
 	tx.PolicyBinding = NewPolicyBindingClient(tx.config)
 	tx.Project = NewProjectClient(tx.config)
 	tx.ProjectContributor = NewProjectContributorClient(tx.config)
+	tx.ProjectGitSSHKey = NewProjectGitSSHKeyClient(tx.config)
 	tx.ProjectPreStartHook = NewProjectPreStartHookClient(tx.config)
 	tx.ProjectSyncState = NewProjectSyncStateClient(tx.config)
 	tx.ProjectVisitorExclusion = NewProjectVisitorExclusionClient(tx.config)
@@ -498,12 +511,17 @@ func (tx *Tx) init() {
 	tx.TestInfraMarker = NewTestInfraMarkerClient(tx.config)
 	tx.ThreadGroup = NewThreadGroupClient(tx.config)
 	tx.ThreadGroupMember = NewThreadGroupMemberClient(tx.config)
+	tx.TrajectoryHarvest = NewTrajectoryHarvestClient(tx.config)
 	tx.TrajectorySegment = NewTrajectorySegmentClient(tx.config)
 	tx.Trigger = NewTriggerClient(tx.config)
 	tx.TriggerEvent = NewTriggerEventClient(tx.config)
 	tx.TriggerFire = NewTriggerFireClient(tx.config)
 	tx.TriggerSubjectClaim = NewTriggerSubjectClaimClient(tx.config)
+	tx.UploadSession = NewUploadSessionClient(tx.config)
+	tx.UsageBudgetState = NewUsageBudgetStateClient(tx.config)
 	tx.UsageEvent = NewUsageEventClient(tx.config)
+	tx.UsageGroupBudgetSeed = NewUsageGroupBudgetSeedClient(tx.config)
+	tx.UsageGroupRollupDaily = NewUsageGroupRollupDailyClient(tx.config)
 	tx.UsageReservation = NewUsageReservationClient(tx.config)
 	tx.UsageRollupDaily = NewUsageRollupDailyClient(tx.config)
 	tx.UsageRollupHourly = NewUsageRollupHourlyClient(tx.config)

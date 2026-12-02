@@ -29,12 +29,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	cloudbuild "cloud.google.com/go/cloudbuild/apiv1/v2"
 	cloudbuildpb "cloud.google.com/go/cloudbuild/apiv1/v2/cloudbuildpb"
 	gcstorage "cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/rebuildpreflight"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/unitdrift"
 	"github.com/GoogleCloudPlatform/scion/pkg/preflight"
@@ -716,6 +718,19 @@ type rebuildPlan struct {
 	ldflags       string                // -ldflags value (rebuildBuild)
 }
 
+// syncWriter serializes Write calls to an underlying io.Writer so it can be
+// shared safely between os/exec's concurrent stdout and stderr copy goroutines.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 // runRebuildSteps builds the step table of phase and runs it in order,
 // logging each step, and stops at the first failure. The table (its git
 // commands included) and the process start are kept in this one function so
@@ -747,8 +762,9 @@ func runRebuildSteps(ctx context.Context, logger io.Writer, phase rebuildPhase, 
 		return fmt.Errorf("unknown rebuild phase %d", phase)
 	}
 	log := logging.Subsystem("hub.maintenance.rebuild-server")
+	syncLogger := &syncWriter{w: logger}
 	for i, step := range steps {
-		_, _ = fmt.Fprintf(logger, "==> %s\n", step.name)
+		_, _ = fmt.Fprintf(syncLogger, "==> %s\n", step.name)
 		log.Debug("Executing step",
 			"step", i+1, "name", step.name,
 			"cmd", step.cmd, "args", fmt.Sprint(step.args), "dir", step.dir)
@@ -757,8 +773,8 @@ func runRebuildSteps(ctx context.Context, logger io.Writer, phase rebuildPhase, 
 			cmd.Dir = step.dir
 		}
 		var stderr bytes.Buffer
-		cmd.Stdout = logger
-		cmd.Stderr = io.MultiWriter(logger, &stderr)
+		cmd.Stdout = syncLogger
+		cmd.Stderr = io.MultiWriter(syncLogger, &stderr)
 		if err := cmd.Run(); err != nil {
 			errDetail := strings.TrimSpace(stderr.String())
 			log.Error("Step failed",
@@ -774,7 +790,7 @@ func runRebuildSteps(ctx context.Context, logger io.Writer, phase rebuildPhase, 
 			return fmt.Errorf("%s failed: %w", step.name, err)
 		}
 		log.Debug("Step completed", "step", i+1, "name", step.name)
-		_, _ = fmt.Fprintln(logger)
+		_, _ = fmt.Fprintln(syncLogger)
 	}
 	return nil
 }
@@ -957,16 +973,17 @@ func (e *RebuildWebExecutor) Run(ctx context.Context, logger io.Writer, params m
 	}
 	steps = append(steps, step{"Building web assets", "make", []string{"web"}})
 
+	syncLogger := &syncWriter{w: logger}
 	for i, step := range steps {
-		_, _ = fmt.Fprintf(logger, "==> %s\n", step.name)
+		_, _ = fmt.Fprintf(syncLogger, "==> %s\n", step.name)
 		log.Debug("Executing step",
 			"step", i+1, "name", step.name,
 			"cmd", step.cmd, "args", fmt.Sprint(step.args))
 		cmd := exec.CommandContext(ctx, step.cmd, step.args...)
 		cmd.Dir = repoPath
 		var stderr bytes.Buffer
-		cmd.Stdout = logger
-		cmd.Stderr = io.MultiWriter(logger, &stderr)
+		cmd.Stdout = syncLogger
+		cmd.Stderr = io.MultiWriter(syncLogger, &stderr)
 		if err := cmd.Run(); err != nil {
 			errDetail := strings.TrimSpace(stderr.String())
 			log.Error("Step failed",
@@ -978,7 +995,7 @@ func (e *RebuildWebExecutor) Run(ctx context.Context, logger io.Writer, params m
 			return fmt.Errorf("%s failed: %w", step.name, err)
 		}
 		log.Debug("Step completed", "step", i+1, "name", step.name)
-		_, _ = fmt.Fprintln(logger)
+		_, _ = fmt.Fprintln(syncLogger)
 	}
 
 	log.Info("Web frontend rebuild complete")
@@ -1769,27 +1786,6 @@ func ExtractScionBinary(tarballPath, destDir string, logger io.Writer) (string, 
 // errExtractTooLarge reports a tarball that decompresses past the cap.
 var errExtractTooLarge = errors.New("release archive exceeds the extraction size limit")
 
-// cappedReader returns errExtractTooLarge once more than n bytes were read.
-type cappedReader struct {
-	r io.Reader
-	n int64 // bytes still allowed
-}
-
-func (c *cappedReader) Read(p []byte) (int, error) {
-	if c.n < 0 {
-		return 0, errExtractTooLarge
-	}
-	if int64(len(p)) > c.n+1 {
-		p = p[:c.n+1]
-	}
-	n, err := c.r.Read(p)
-	c.n -= int64(n)
-	if c.n < 0 {
-		return n, errExtractTooLarge
-	}
-	return n, err
-}
-
 func extractScionBinary(tarballPath, destDir string, logger io.Writer, maxBytes int64) (string, error) {
 	return extractRootEntry(tarballPath, destDir, "scion", logger, maxBytes)
 }
@@ -1812,7 +1808,7 @@ func extractRootEntry(tarballPath, destDir, entry string, logger io.Writer, maxB
 	}
 	defer func() { _ = gz.Close() }()
 
-	tr := tar.NewReader(&cappedReader{r: gz, n: maxBytes})
+	tr := tar.NewReader(githubfetch.NewStreamCapReader(gz, maxBytes, errExtractTooLarge))
 	extractDir := filepath.Join(destDir, "extracted")
 	if err := os.MkdirAll(extractDir, 0o755); err != nil {
 		return "", fmt.Errorf("create extract directory: %w", err)

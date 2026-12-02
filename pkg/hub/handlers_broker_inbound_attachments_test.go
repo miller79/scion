@@ -41,6 +41,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -64,10 +65,17 @@ type brokerAttFile struct {
 // tests).
 func brokerAttRequest(t *testing.T, srv *Server, path, contentType string, body io.Reader) *httptest.ResponseRecorder {
 	t.Helper()
+	brokerIdent := testPluginBrokerIdentity(t, srv, "slack")
+	if contentType == "application/json" && body != nil {
+		raw, err := io.ReadAll(body)
+		require.NoError(t, err)
+		body = bytes.NewReader(raw)
+		brokerIdent = testPluginBrokerIdentityForJSON(t, srv, raw)
+	}
 	req := httptest.NewRequest(http.MethodPost, path, body)
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-Scion-Plugin-Name", "test-plugin")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), brokerIdent))
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, req)
 	return rec
@@ -153,7 +161,8 @@ func requireNoUploadsAtAll(t *testing.T, st artifacts.Store) {
 func brokerInbound(t *testing.T, srv *Server, sender string, a *store.Agent, ids []string) *httptest.ResponseRecorder {
 	t.Helper()
 	raw, err := json.Marshal(inboundMessageRequest{
-		Topic: "scion.project." + a.ProjectID + ".agent." + a.Slug + ".messages",
+		Surface: "telegram",
+		Topic:   "scion.project." + a.ProjectID + ".agent." + a.Slug + ".messages",
 		Message: &messages.StructuredMessage{
 			Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
 			Channel: "telegram", Sender: sender, Recipient: "agent:" + a.Slug,
@@ -170,6 +179,7 @@ func brokerInbound(t *testing.T, srv *Server, sender string, a *store.Agent, ids
 func brokerInboundRouted(t *testing.T, srv *Server, sender string, a *store.Agent) *httptest.ResponseRecorder {
 	t.Helper()
 	raw, err := json.Marshal(routedInboundRequest{
+		Surface:   "telegram",
 		ProjectID: a.ProjectID, DefaultAgent: a.Slug,
 		Message: &messages.StructuredMessage{Version: messages.Version, Channel: "telegram", Sender: sender,
 			Msg: "hello", Type: messages.TypeInstruction},
@@ -579,8 +589,6 @@ func TestBrokerInbound_AttachmentIDsDelivered(t *testing.T) {
 	assert.Equal(t, messages.AttachmentDeliverable, entry.State)
 	assert.Equal(t, ids[0], entry.Delivery.ArtifactID)
 	assert.True(t, strings.HasPrefix(entry.InboxPath, attachmentInboxDir), entry.InboxPath)
-	assert.Empty(t, entry.ProjectedPath, "no scratchpad projection for a plugin conversation")
-	assert.Empty(t, entry.ProjectedMount)
 
 	// The id is now bound to the stored message, which was persisted.
 	_, state, err := f.srv.attachmentService().UsableAttachment(context.Background(), ids[0], artifacts.PrincipalKindUser, f.ua.ID)
@@ -646,6 +654,24 @@ func TestBrokerInbound_AttachmentDispatchFailureMarksMessage(t *testing.T) {
 	assert.Equal(t, store.MessageDispatchFailed, stored.DispatchState)
 }
 
+// TestBrokerInbound_NoAttachmentDispatchFailureWritesNoMessage: when
+// hub.conduit_deliver is off, a message without attachment ids is persisted
+// only after dispatch succeeds, so a failed dispatch writes no message row.
+func TestBrokerInbound_NoAttachmentDispatchFailureWritesNoMessage(t *testing.T) {
+	f := newSendFixture(t)
+	require.False(t, f.srv.conduitDeliverEnabled(), "precondition: hub.conduit_deliver defaults off")
+	sender := "user:" + f.ua.Email
+	f.disp.returnErr = errors.New("broker refused the dispatch")
+
+	rec := brokerInbound(t, f.srv, sender, f.target, nil)
+	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+	require.Len(t, f.disp.getCalls(), 1)
+
+	msgs, err := f.st.ListMessages(context.Background(), store.MessageFilter{AgentID: f.target.ID}, store.ListOptions{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, msgs.Items, "no message row should be written when dispatch fails without attachment ids")
+}
+
 // TestBrokerInbound_AttachmentsNotReadableByOtherUsersAgent (artifact
 // mode, multi-user): user B's agent in the same project cannot read user
 // A's upload by any path: not as an unsent upload, not by naming its id,
@@ -676,7 +702,6 @@ func TestBrokerInbound_AttachmentsNotReadableByOtherUsersAgent(t *testing.T) {
 	calls := f.disp.getCalls()
 	require.Len(t, calls, 1)
 	del := calls[0].StructuredMessage.AttachmentPlan[0].Delivery
-	assert.Empty(t, del.ProjectedPath)
 	project := f.projA.ID
 	assert.False(t, svc.MayReadAttachments(attachmentDecisionForRecipient(bAgent), del.MessageID, &project))
 	plan := f.srv.attachmentDelivery().Plan(ctx, bAgent, []messages.AttachmentDelivery{del})
@@ -825,7 +850,8 @@ func TestBrokerInbound_AttachmentIDsOnBroadcastRefused(t *testing.T) {
 	sender := "user:" + f.ua.Email
 	ids := brokerUploadedIDs(t, brokerUpload(t, f.srv, sender, f.projA.ID, nil, brokerAttFile{"notes.txt", "hello"}))
 	raw, err := json.Marshal(inboundMessageRequest{
-		Topic: "scion.project." + f.target.ProjectID + ".agent." + f.target.Slug + ".messages",
+		Surface: "telegram",
+		Topic:   "scion.project." + f.target.ProjectID + ".agent." + f.target.Slug + ".messages",
 		Message: &messages.StructuredMessage{
 			Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
 			Channel: "telegram", Sender: sender, Recipient: "agent:" + f.target.Slug,
@@ -977,6 +1003,7 @@ func TestBrokerInboundRouted_AttachmentIDsRefused(t *testing.T) {
 	sender := "user:" + f.ua.Email
 	ids := brokerUploadedIDs(t, brokerUpload(t, f.srv, sender, f.projA.ID, nil, brokerAttFile{"notes.txt", "hello"}))
 	raw, err := json.Marshal(routedInboundRequest{
+		Surface:   "telegram",
 		ProjectID: f.projA.ID, DefaultAgent: f.target.Slug,
 		Message: &messages.StructuredMessage{Version: messages.Version, Channel: "telegram", Sender: sender,
 			Msg: "hello", Type: messages.TypeInstruction},
@@ -998,15 +1025,85 @@ func TestBrokerInboundRouted_AttachmentIDsRefused(t *testing.T) {
 // built it, so checks that read the identity behave the same.
 func TestResolveBrokerInboundSender_IdentityFields(t *testing.T) {
 	f := newSendFixture(t)
-	got, refusal := f.srv.resolveBrokerInboundSender(context.Background(), "user:"+f.ua.Email)
+	got, gotUser, refusal := f.srv.resolveBrokerInboundSender(context.Background(), "user:"+f.ua.Email)
 	require.Nil(t, refusal)
 	require.NotNil(t, got)
+	require.NotNil(t, gotUser)
+	assert.Equal(t, f.ua.ID, gotUser.ID)
 	assert.Equal(t, f.ua.ID, got.ID())
 	assert.Equal(t, f.ua.Email, got.Email())
 	assert.Equal(t, f.ua.DisplayName, got.DisplayName())
 	assert.Equal(t, f.ua.Role, got.Role())
 	assert.Equal(t, "user", got.Type())
 	assert.Equal(t, "integration", got.ClientType())
+}
+
+// TestResolveBrokerInboundSender_StoreErrorLoggedAndGeneric500: when the
+// store lookup fails with a non-ErrNotFound error, resolveBrokerInboundSender
+// logs the underlying cause on the hub message logger and returns a generic
+// 500 without leaking the store error into the HTTP response body.
+func TestResolveBrokerInboundSender_StoreErrorLoggedAndGeneric500(t *testing.T) {
+	sentinel := errors.New("db replica connection refused")
+	srv, st, _, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *hubstorefakes.HookStore {
+		return &hubstorefakes.HookStore{
+			Store: inner,
+			Fault: f,
+			OnGetUserByEmail: func(_ context.Context, _ string) (*store.User, error) {
+				return nil, sentinel
+			},
+		}
+	})
+
+	ctx := context.Background()
+	proj := &store.Project{ID: uuid.NewString(), Name: "InboundErr", Slug: "inbound-err"}
+	require.NoError(t, st.CreateProject(ctx, proj))
+	target := &store.Agent{
+		ID: uuid.NewString(), ProjectID: proj.ID, Name: "tgt", Slug: "tgt",
+		Phase: "running", MessageMode: store.MessageModeProject,
+	}
+	require.NoError(t, st.CreateAgent(ctx, target))
+
+	sender := "user:alice@test.com"
+	for route, call := range map[string]func() *httptest.ResponseRecorder{
+		"legacy": func() *httptest.ResponseRecorder { return brokerInbound(t, srv, sender, target, nil) },
+		"routed": func() *httptest.ResponseRecorder { return brokerInboundRouted(t, srv, sender, target) },
+	} {
+		t.Run(route, func(t *testing.T) {
+			var buf bytes.Buffer
+			srv.messageLog = slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			fault.Arm()
+
+			rec := call()
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+
+			var env struct {
+				Error struct {
+					Code    string                 `json:"code"`
+					Message string                 `json:"message"`
+					Details map[string]interface{} `json:"details"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+			assert.Equal(t, ErrCodeInternalError, env.Error.Code)
+			assert.Equal(t, "internal error resolving sender identity", env.Error.Message)
+			assert.Nil(t, env.Error.Details)
+			assert.NotContains(t, rec.Body.String(), sentinel.Error(), "store error must not leak into HTTP response")
+
+			var matched bool
+			for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+				if line == "" {
+					continue
+				}
+				var entry map[string]interface{}
+				require.NoError(t, json.Unmarshal([]byte(line), &entry))
+				if entry["level"] == "ERROR" && entry["error"] == sentinel.Error() && entry["sender"] == sender {
+					matched = true
+					break
+				}
+			}
+			assert.True(t, matched, "expected ERROR log entry with sender and underlying store error; got:\n%s", buf.String())
+		})
+	}
 }
 
 // brokerSenderContextRefs counts, per enclosing top-level function, the
@@ -1077,4 +1174,37 @@ func TestBrokerSenderContext_SingleIdentitySetter(t *testing.T) {
 	assert.Equal(t, map[string]int{"broker_inbound_sender.go:plantedSetter": 1}, got)
 	got = brokerSenderContextRefs(map[string]*ast.File{"zz_planted.go": planted}, "brokerSenderContext")
 	assert.Equal(t, map[string]int{"zz_planted.go:plantedSetter": 1}, got)
+}
+
+// TestBrokerInboundAttachments_LostBindReportsWarning verifies that a broker
+// inbound message whose named attachment cannot be bound after persistence
+// reports the drop in attachment_warnings (ptone/scion#6766).
+func TestBrokerInboundAttachments_LostBindReportsWarning(t *testing.T) {
+	f, _ := newBrokerAttFixture(t)
+	up := brokerUpload(t, f.srv, "user:"+f.ua.Email, f.projA.ID, []string{f.target.Slug}, brokerAttFile{name: "broker-race.txt", content: "lost"})
+	require.Equal(t, http.StatusCreated, up.Code, up.Body.String())
+	var upResp struct {
+		Attachments []AttachmentRef `json:"attachments"`
+	}
+	require.NoError(t, json.Unmarshal(up.Body.Bytes(), &upResp))
+	require.Len(t, upResp.Attachments, 1)
+	id := upResp.Attachments[0].ID
+
+	f.srv.SetArtifactStore(failBindStore{Store: f.art})
+	t.Cleanup(func() { f.srv.SetArtifactStore(f.art) })
+
+	rec := brokerInbound(t, f.srv, "user:"+f.ua.Email, f.target, []string{id})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Delivered          bool                `json:"delivered"`
+		AttachmentWarnings []AttachmentWarning `json:"attachment_warnings"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.True(t, resp.Delivered)
+	require.Len(t, resp.AttachmentWarnings, 1)
+	assert.Equal(t, AttachmentWarning{
+		ID:     id,
+		Path:   "broker-race.txt",
+		Reason: attachmentWarnAlreadyBound,
+	}, resp.AttachmentWarnings[0])
 }

@@ -43,12 +43,22 @@ type TrajectorySegment struct {
 	RawSha256 string `json:"raw_sha256,omitempty"`
 	// CompressedSize holds the value of the "compressed_size" field.
 	CompressedSize int64 `json:"compressed_size,omitempty"`
+	// ChargedBytes holds the value of the "charged_bytes" field.
+	ChargedBytes int64 `json:"charged_bytes,omitempty"`
 	// CompressedSha256 holds the value of the "compressed_sha256" field.
 	CompressedSha256 string `json:"compressed_sha256,omitempty"`
 	// IncompleteTail holds the value of the "incomplete_tail" field.
 	IncompleteTail bool `json:"incomplete_tail,omitempty"`
 	// SessionID holds the value of the "session_id" field.
 	SessionID string `json:"session_id,omitempty"`
+	// ArtifactSize holds the value of the "artifact_size" field.
+	ArtifactSize *int64 `json:"artifact_size,omitempty"`
+	// ArtifactSha256 holds the value of the "artifact_sha256" field.
+	ArtifactSha256 *string `json:"artifact_sha256,omitempty"`
+	// SnapshotMethod holds the value of the "snapshot_method" field.
+	SnapshotMethod *string `json:"snapshot_method,omitempty"`
+	// UploadSource holds the value of the "upload_source" field.
+	UploadSource string `json:"upload_source,omitempty"`
 	// ObjectPath holds the value of the "object_path" field.
 	ObjectPath string `json:"object_path,omitempty"`
 	// ManifestPath holds the value of the "manifest_path" field.
@@ -73,9 +83,9 @@ func (*TrajectorySegment) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case trajectorysegment.FieldIncompleteTail:
 			values[i] = new(sql.NullBool)
-		case trajectorysegment.FieldGeneration, trajectorysegment.FieldByteStart, trajectorysegment.FieldByteEnd, trajectorysegment.FieldCompressedSize:
+		case trajectorysegment.FieldGeneration, trajectorysegment.FieldByteStart, trajectorysegment.FieldByteEnd, trajectorysegment.FieldCompressedSize, trajectorysegment.FieldChargedBytes, trajectorysegment.FieldArtifactSize:
 			values[i] = new(sql.NullInt64)
-		case trajectorysegment.FieldID, trajectorysegment.FieldHubID, trajectorysegment.FieldOriginHubID, trajectorysegment.FieldProjectID, trajectorysegment.FieldAgentID, trajectorysegment.FieldRunID, trajectorysegment.FieldHarness, trajectorysegment.FieldNativeRelativePath, trajectorysegment.FieldArtifactKind, trajectorysegment.FieldRawSha256, trajectorysegment.FieldCompressedSha256, trajectorysegment.FieldSessionID, trajectorysegment.FieldObjectPath, trajectorysegment.FieldManifestPath, trajectorysegment.FieldStatus, trajectorysegment.FieldNormalizeStatus:
+		case trajectorysegment.FieldID, trajectorysegment.FieldHubID, trajectorysegment.FieldOriginHubID, trajectorysegment.FieldProjectID, trajectorysegment.FieldAgentID, trajectorysegment.FieldRunID, trajectorysegment.FieldHarness, trajectorysegment.FieldNativeRelativePath, trajectorysegment.FieldArtifactKind, trajectorysegment.FieldRawSha256, trajectorysegment.FieldCompressedSha256, trajectorysegment.FieldSessionID, trajectorysegment.FieldArtifactSha256, trajectorysegment.FieldSnapshotMethod, trajectorysegment.FieldUploadSource, trajectorysegment.FieldObjectPath, trajectorysegment.FieldManifestPath, trajectorysegment.FieldStatus, trajectorysegment.FieldNormalizeStatus:
 			values[i] = new(sql.NullString)
 		case trajectorysegment.FieldCreatedAt, trajectorysegment.FieldCommittedAt, trajectorysegment.FieldPrepareExpiresAt:
 			values[i] = new(sql.NullTime)
@@ -178,6 +188,12 @@ func (_m *TrajectorySegment) assignValues(columns []string, values []any) error 
 			} else if value.Valid {
 				_m.CompressedSize = value.Int64
 			}
+		case trajectorysegment.FieldChargedBytes:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field charged_bytes", values[i])
+			} else if value.Valid {
+				_m.ChargedBytes = value.Int64
+			}
 		case trajectorysegment.FieldCompressedSha256:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field compressed_sha256", values[i])
@@ -195,6 +211,33 @@ func (_m *TrajectorySegment) assignValues(columns []string, values []any) error 
 				return fmt.Errorf("unexpected type %T for field session_id", values[i])
 			} else if value.Valid {
 				_m.SessionID = value.String
+			}
+		case trajectorysegment.FieldArtifactSize:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field artifact_size", values[i])
+			} else if value.Valid {
+				_m.ArtifactSize = new(int64)
+				*_m.ArtifactSize = value.Int64
+			}
+		case trajectorysegment.FieldArtifactSha256:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field artifact_sha256", values[i])
+			} else if value.Valid {
+				_m.ArtifactSha256 = new(string)
+				*_m.ArtifactSha256 = value.String
+			}
+		case trajectorysegment.FieldSnapshotMethod:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field snapshot_method", values[i])
+			} else if value.Valid {
+				_m.SnapshotMethod = new(string)
+				*_m.SnapshotMethod = value.String
+			}
+		case trajectorysegment.FieldUploadSource:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field upload_source", values[i])
+			} else if value.Valid {
+				_m.UploadSource = value.String
 			}
 		case trajectorysegment.FieldObjectPath:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -314,6 +357,9 @@ func (_m *TrajectorySegment) String() string {
 	builder.WriteString("compressed_size=")
 	builder.WriteString(fmt.Sprintf("%v", _m.CompressedSize))
 	builder.WriteString(", ")
+	builder.WriteString("charged_bytes=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ChargedBytes))
+	builder.WriteString(", ")
 	builder.WriteString("compressed_sha256=")
 	builder.WriteString(_m.CompressedSha256)
 	builder.WriteString(", ")
@@ -322,6 +368,24 @@ func (_m *TrajectorySegment) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("session_id=")
 	builder.WriteString(_m.SessionID)
+	builder.WriteString(", ")
+	if v := _m.ArtifactSize; v != nil {
+		builder.WriteString("artifact_size=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.ArtifactSha256; v != nil {
+		builder.WriteString("artifact_sha256=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.SnapshotMethod; v != nil {
+		builder.WriteString("snapshot_method=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	builder.WriteString("upload_source=")
+	builder.WriteString(_m.UploadSource)
 	builder.WriteString(", ")
 	builder.WriteString("object_path=")
 	builder.WriteString(_m.ObjectPath)

@@ -15,6 +15,7 @@
 package github_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -28,6 +29,7 @@ import (
 
 	triggithub "github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/github"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source/sourcetest"
 )
 
 func signTestWebhook(body []byte, secret string) string {
@@ -106,18 +108,31 @@ func TestWireVerifier_VerifyAndDedupKey(t *testing.T) {
 		t.Errorf("DedupKey must change when body changes")
 	}
 
-	// Bad signature rejected.
+	// Bad signature rejected: malformed format classifies as precheck; valid
+	// sha256=<64 lowercase hex> with wrong secret classifies as mismatch.
 	badSigReq := req.Clone(context.Background())
 	badSigReq.Header.Set("X-Hub-Signature-256", "sha256=0000")
 	if _, err := v.Verify(badSigReq, body, secrets); !errors.Is(err, triggithub.ErrInvalidWebhookSignature) {
 		t.Errorf("expected ErrInvalidWebhookSignature, got %v", err)
+	} else if got := source.SignatureFailureReason(err); got != source.SignatureFailureReasonPrecheck {
+		t.Errorf("malformed sig reason = %q, want %q", got, source.SignatureFailureReasonPrecheck)
 	}
 
-	// Uppercase hex signature rejected.
+	wrongSecretReq := req.Clone(context.Background())
+	wrongSecretReq.Header.Set("X-Hub-Signature-256", signTestWebhook(body, "wrong-secret"))
+	if _, err := v.Verify(wrongSecretReq, body, secrets); !errors.Is(err, triggithub.ErrInvalidWebhookSignature) {
+		t.Errorf("expected ErrInvalidWebhookSignature for wrong secret, got %v", err)
+	} else if got := source.SignatureFailureReason(err); got != source.SignatureFailureReasonMismatch {
+		t.Errorf("wrong-secret sig reason = %q, want %q", got, source.SignatureFailureReasonMismatch)
+	}
+
+	// Uppercase hex signature rejected as precheck.
 	upperSigReq := req.Clone(context.Background())
 	upperSigReq.Header.Set("X-Hub-Signature-256", "sha256="+strings.ToUpper(strings.TrimPrefix(signTestWebhook(body, secret), "sha256=")))
 	if _, err := v.Verify(upperSigReq, body, secrets); !errors.Is(err, triggithub.ErrInvalidWebhookSignature) {
 		t.Errorf("expected ErrInvalidWebhookSignature for uppercase hex, got %v", err)
+	} else if got := source.SignatureFailureReason(err); got != source.SignatureFailureReasonPrecheck {
+		t.Errorf("uppercase hex sig reason = %q, want %q", got, source.SignatureFailureReasonPrecheck)
 	}
 
 	// Target mismatch rejected.
@@ -179,6 +194,391 @@ func TestWireVerifier_VerifyAndDedupKey(t *testing.T) {
 	}
 }
 
+func TestWireVerifier_Conformance(t *testing.T) {
+	const secret = "conformance-github-secret"
+	sourcetest.RunWireVerifierConformance(t, sourcetest.WireVerifierFixture{
+		Verifier: &triggithub.WireVerifier{ExpectedAppID: 12345},
+		Secret:   secret,
+		NewValidRequest: func(t *testing.T) (*http.Request, []byte) {
+			t.Helper()
+			body := []byte(`{"action":"created"}`)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(body))
+			req.Header.Set("X-Hub-Signature-256", signTestWebhook(body, secret))
+			req.Header.Set("X-GitHub-Event", triggithub.EventIssueComment)
+			req.Header.Set("X-GitHub-Delivery", "11111111-2222-3333-4444-555555555555")
+			req.Header.Set("X-GitHub-Hook-Installation-Target-Type", "integration")
+			req.Header.Set("X-GitHub-Hook-Installation-Target-ID", "12345")
+			return req, body
+		},
+		CorruptSignature: func(r *http.Request) {
+			r.Header.Set("X-Hub-Signature-256", signTestWebhook([]byte(`{"action":"created"}`), "wrong-secret"))
+		},
+		StripSignature: func(r *http.Request) {
+			r.Header.Del("X-Hub-Signature-256")
+		},
+		CorruptPostAuthHeaders: func(r *http.Request) {
+			r.Header.Add("X-GitHub-Event", triggithub.EventIssues)
+		},
+	})
+}
+
+type stubNormalizer struct{ calls int }
+
+func (s *stubNormalizer) Normalize(_ context.Context, _ source.Delivery, _ any, _ source.Target) (source.Event, error) {
+	s.calls++
+	return source.Event{Handled: true, SourceID: "1"}, nil
+}
+
+type stubSink struct{ calls int }
+
+func (s *stubSink) EnqueueForTargets(_ context.Context, _ source.Event, _ string, _ []source.Target) ([]source.TargetResult, error) {
+	s.calls++
+	return nil, nil
+}
+
+type stubAudit struct {
+	targetMismatch int
+	receipts       int
+	sigFailures    []string
+}
+
+func (s *stubAudit) RecordReceipt(_ context.Context, _ source.ReceiptAuditRecord) { s.receipts++ }
+func (s *stubAudit) RecordSignatureFailure(_ context.Context, _ time.Time, reason string) {
+	s.sigFailures = append(s.sigFailures, reason)
+}
+func (s *stubAudit) RecordTargetMismatch(_ context.Context, _ time.Time) { s.targetMismatch++ }
+func (s *stubAudit) RecordSelfIgnored(_ context.Context)                 {}
+
+type stubMetrics struct{ calls int }
+
+func (s *stubMetrics) RecordDelivery(_, _ string) { s.calls++ }
+
+func TestWireVerifier_RouteDeps_GateFlipNeverBypassesChecks(t *testing.T) {
+	secret := "flip-secret"
+	body := []byte(`{"action":"created"}`)
+	sig := signTestWebhook(body, secret)
+
+	cases := []struct {
+		name           string
+		seq            []bool
+		targetType     string
+		targetID       string
+		deliveryID     string
+		wantStatus     int
+		wantBodySubstr string
+		wantMismatch   int
+		wantMetrics    int
+	}{
+		{
+			name:           "off_to_on_wrong_target_returns_200_ignored_no_audit",
+			seq:            []bool{false, true},
+			targetType:     "repository",
+			targetID:       "9999",
+			deliveryID:     "11111111-2222-3333-4444-555555555555",
+			wantStatus:     http.StatusOK,
+			wantBodySubstr: `"status":"ignored"`,
+			wantMismatch:   0,
+			wantMetrics:    0,
+		},
+		{
+			name:           "on_to_off_wrong_target_returns_400",
+			seq:            []bool{true, false},
+			targetType:     "repository",
+			targetID:       "9999",
+			deliveryID:     "11111111-2222-3333-4444-555555555555",
+			wantStatus:     http.StatusBadRequest,
+			wantBodySubstr: "wrong target",
+			wantMismatch:   1,
+			wantMetrics:    1,
+		},
+		{
+			name:           "off_to_on_non_guid_delivery_returns_200_ignored",
+			seq:            []bool{false, true},
+			targetType:     "integration",
+			targetID:       "12345",
+			deliveryID:     "not-a-guid",
+			wantStatus:     http.StatusOK,
+			wantBodySubstr: `"status":"ignored"`,
+			wantMismatch:   0,
+			wantMetrics:    0,
+		},
+		{
+			name:           "on_to_off_non_guid_delivery_returns_400",
+			seq:            []bool{true, false},
+			targetType:     "integration",
+			targetID:       "12345",
+			deliveryID:     "not-a-guid",
+			wantStatus:     http.StatusBadRequest,
+			wantBodySubstr: "invalid delivery id",
+			wantMismatch:   0,
+			wantMetrics:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			norm := &stubNormalizer{}
+			sink := &stubSink{}
+			aud := &stubAudit{}
+			met := &stubMetrics{}
+			reads := 0
+			deps := source.RouteDeps{
+				Kind:       triggithub.SourceKind,
+				Verifier:   &triggithub.WireVerifier{ExpectedAppID: 12345},
+				Normalizer: norm,
+				Sink:       sink,
+				Audit:      aud,
+				Metrics:    met,
+				Secrets:    source.SecretFunc(func(context.Context) (string, error) { return secret, nil }),
+				ContentEnabled: func(context.Context) bool {
+					idx := reads
+					if idx >= len(tc.seq) {
+						idx = len(tc.seq) - 1
+					}
+					reads++
+					return tc.seq[idx]
+				},
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(body))
+			req.Header.Set("X-Hub-Signature-256", sig)
+			req.Header.Set("X-GitHub-Event", triggithub.EventIssueComment)
+			req.Header.Set("X-GitHub-Delivery", tc.deliveryID)
+			req.Header.Set("X-GitHub-Hook-Installation-Target-Type", tc.targetType)
+			req.Header.Set("X-GitHub-Hook-Installation-Target-ID", tc.targetID)
+
+			rec := httptest.NewRecorder()
+			deps.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantBodySubstr) {
+				t.Errorf("body = %q, want substring %q", rec.Body.String(), tc.wantBodySubstr)
+			}
+			if reads != 1 {
+				t.Errorf("ContentEnabled reads = %d, want 1", reads)
+			}
+			if norm.calls != 0 || sink.calls != 0 {
+				t.Errorf("Normalize (%d) and Sink (%d) must never be called", norm.calls, sink.calls)
+			}
+			if aud.targetMismatch != tc.wantMismatch || met.calls != tc.wantMetrics {
+				t.Errorf("audit mismatch=%d (want %d), metrics=%d (want %d)", aud.targetMismatch, tc.wantMismatch, met.calls, tc.wantMetrics)
+			}
+		})
+	}
+}
+
+func TestWireVerifier_RouteDeps_SignatureFailureReasons_Uniform401(t *testing.T) {
+	const (
+		secret      = "sig-reason-table-secret"
+		wrongSecret = "sig-reason-table-wrong-secret"
+	)
+	body := []byte(`{"action":"created"}`)
+	validSig := signTestWebhook(body, secret)
+	wrongSecretSig := signTestWebhook(body, wrongSecret)
+	upperHexSig := "sha256=" + strings.ToUpper(strings.TrimPrefix(validSig, "sha256="))
+
+	cases := []struct {
+		name       string
+		setHeaders func(h http.Header)
+		wantReason string
+	}{
+		{
+			name:       "missing",
+			setHeaders: func(h http.Header) {},
+			wantReason: source.SignatureFailureReasonPrecheck,
+		},
+		{
+			name: "empty",
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", "")
+			},
+			wantReason: source.SignatureFailureReasonPrecheck,
+		},
+		{
+			name: "duplicated",
+			setHeaders: func(h http.Header) {
+				h.Add("X-Hub-Signature-256", wrongSecretSig)
+				h.Add("X-Hub-Signature-256", wrongSecretSig)
+			},
+			wantReason: source.SignatureFailureReasonPrecheck,
+		},
+		{
+			name: "wrong_prefix",
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", "sha1="+strings.TrimPrefix(wrongSecretSig, "sha256="))
+			},
+			wantReason: source.SignatureFailureReasonPrecheck,
+		},
+		{
+			name: "wrong_length",
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", "sha256=deadbeef")
+			},
+			wantReason: source.SignatureFailureReasonPrecheck,
+		},
+		{
+			name: "uppercase_hex",
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", upperHexSig)
+			},
+			wantReason: source.SignatureFailureReasonPrecheck,
+		},
+		{
+			name: "valid_format_wrong_secret",
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", wrongSecretSig)
+			},
+			wantReason: source.SignatureFailureReasonMismatch,
+		},
+	}
+
+	var baselineBody []byte
+	var baselineHeader http.Header
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			norm := &stubNormalizer{}
+			sink := &stubSink{}
+			aud := &stubAudit{}
+			deps := source.RouteDeps{
+				Kind:       triggithub.SourceKind,
+				Verifier:   &triggithub.WireVerifier{ExpectedAppID: 12345},
+				Normalizer: norm,
+				Sink:       sink,
+				Audit:      aud,
+				Secrets:    source.SecretFunc(func(context.Context) (string, error) { return secret, nil }),
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(body))
+			req.Header.Set("X-GitHub-Event", triggithub.EventInstallation)
+			tc.setHeaders(req.Header)
+
+			rec := httptest.NewRecorder()
+			deps.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401: %s", rec.Code, rec.Body.String())
+			}
+			if norm.calls != 0 || sink.calls != 0 {
+				t.Errorf("Normalize (%d) and Sink (%d) must not be called on signature failure", norm.calls, sink.calls)
+			}
+			if len(aud.sigFailures) != 1 || aud.sigFailures[0] != tc.wantReason {
+				t.Fatalf("sigFailures = %v, want [%s]", aud.sigFailures, tc.wantReason)
+			}
+
+			if baselineBody == nil {
+				baselineBody = append([]byte(nil), rec.Body.Bytes()...)
+				baselineHeader = rec.Header().Clone()
+			} else {
+				if !bytes.Equal(baselineBody, rec.Body.Bytes()) {
+					t.Errorf("401 body differs from baseline:\ngot:  %s\nwant: %s", rec.Body.String(), string(baselineBody))
+				}
+				if baselineHeader.Get("Content-Type") != rec.Header().Get("Content-Type") || len(baselineHeader) != len(rec.Header()) {
+					t.Errorf("401 headers differ from baseline: got %v, want %v", rec.Header(), baselineHeader)
+				}
+			}
+		})
+	}
+}
+
+func TestWireVerifier_RouteDeps_ClientInputNeverProduces500AndSecretErrorProduces500(t *testing.T) {
+	const secret = "client-input-guard-secret"
+
+	clientCases := []struct {
+		name       string
+		body       []byte
+		setHeaders func(h http.Header)
+	}{
+		{
+			name:       "missing_all_headers_empty_body",
+			body:       nil,
+			setHeaders: func(h http.Header) {},
+		},
+		{
+			name: "malformed_sig_and_duplicate_event_and_bad_delivery",
+			body: []byte("not-json-\x00\xff"),
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", "garbage")
+				h.Add("X-GitHub-Event", "issue_comment")
+				h.Add("X-GitHub-Event", "issues")
+				h.Set("X-GitHub-Delivery", "not-a-guid")
+				h.Set("X-GitHub-Hook-Installation-Target-Type", "wrong")
+				h.Set("X-GitHub-Hook-Installation-Target-ID", "not-a-number")
+			},
+		},
+		{
+			name: "duplicated_signature_headers",
+			body: []byte(`{"action":"created"}`),
+			setHeaders: func(h http.Header) {
+				wrong := signTestWebhook([]byte(`{"action":"created"}`), "other-secret")
+				h.Add("X-Hub-Signature-256", wrong)
+				h.Add("X-Hub-Signature-256", wrong)
+				h.Set("X-GitHub-Event", triggithub.EventIssueComment)
+			},
+		},
+		{
+			name: "valid_format_wrong_secret",
+			body: []byte(`{"action":"created"}`),
+			setHeaders: func(h http.Header) {
+				h.Set("X-Hub-Signature-256", signTestWebhook([]byte(`{"action":"created"}`), "wrong-secret"))
+				h.Set("X-GitHub-Event", triggithub.EventIssueComment)
+			},
+		},
+	}
+
+	for _, tc := range clientCases {
+		t.Run("client_input/"+tc.name, func(t *testing.T) {
+			aud := &stubAudit{}
+			deps := source.RouteDeps{
+				Kind:     triggithub.SourceKind,
+				Verifier: &triggithub.WireVerifier{ExpectedAppID: 12345},
+				Audit:    aud,
+				Secrets:  source.SecretFunc(func(context.Context) (string, error) { return secret, nil }),
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(tc.body))
+			tc.setHeaders(req.Header)
+			rec := httptest.NewRecorder()
+			deps.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (client input must never produce 500): %s", rec.Code, rec.Body.String())
+			}
+			if len(aud.sigFailures) != 1 {
+				t.Errorf("sigFailures = %v, want 1 audit record", aud.sigFailures)
+			}
+		})
+	}
+
+	t.Run("transient_secret_source_error_returns_500_without_sig_audit", func(t *testing.T) {
+		const canary = "CANARY_KMS_ERROR_DETAIL"
+		aud := &stubAudit{}
+		deps := source.RouteDeps{
+			Kind:     triggithub.SourceKind,
+			Verifier: &triggithub.WireVerifier{ExpectedAppID: 12345},
+			Audit:    aud,
+			Secrets: source.SecretFunc(func(context.Context) (string, error) {
+				return "", errors.New("kms unavailable: " + canary)
+			}),
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("X-GitHub-Event", triggithub.EventPing)
+		rec := httptest.NewRecorder()
+		deps.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), canary) {
+			t.Errorf("500 response leaked secret backend error detail: %s", rec.Body.String())
+		}
+		if len(aud.sigFailures) != 0 {
+			t.Errorf("transient secret error must not emit signature-failure audit, got %v", aud.sigFailures)
+		}
+	})
+}
+
 func TestInstallationResolver(t *testing.T) {
 	var lifecycleCalled bool
 	resolver := &triggithub.InstallationResolver{
@@ -213,6 +613,17 @@ func TestInstallationResolver(t *testing.T) {
 	}
 	if len(targets) != 1 || targets[0].ProjectID != "proj-1" || targets[0].Resource != "acme/widgets" {
 		t.Fatalf("unexpected targets: %+v", targets)
+	}
+
+	// Also resolves directly from a normalized source.Event without re-parsing raw JSON.
+	evPayload := source.Event{SourceID: "77", Resource: "acme/widgets"}
+	instFromEv, err := resolver.Installation(ctx, source.Delivery{Event: triggithub.EventIssueComment}, evPayload)
+	if err != nil || instFromEv.ID != "77" {
+		t.Fatalf("Installation(source.Event) = (%+v, %v), want ID 77", instFromEv, err)
+	}
+	targetsFromEv, err := resolver.Targets(ctx, instFromEv, evPayload)
+	if err != nil || len(targetsFromEv) != 1 || targetsFromEv[0].Resource != "acme/widgets" {
+		t.Fatalf("Targets(source.Event) = (%+v, %v), want acme/widgets", targetsFromEv, err)
 	}
 
 	// Content event is not a lifecycle event.

@@ -72,6 +72,12 @@ export const EARLIER_COMMENT_HINT = 'Earlier comment: read-only';
 export class ScionReviewEditor extends LitElement {
   /** The review text to open (Markdown with CriticMarkup, LF line ends). */
   @property({ type: String }) content = '';
+  /**
+   * The unmodified base version text (LF line ends). When provided, marks
+   * absent from baseContent are restored as this reviewer's own (editable)
+   * while marks present in baseContent stay earlier (read-only).
+   */
+  @property({ type: String }) baseContent?: string;
   @property({ type: String }) artifactId = '';
   /** Version whose files links and images resolve in. */
   @property({ type: Number }) seq = 0;
@@ -92,8 +98,10 @@ export class ScionReviewEditor extends LitElement {
   @query('scion-review-note-dialog') private dialog?: ScionReviewNoteDialog;
 
   private controller: ReviewController | null = null;
-  /** The text last loaded or reported, to tell outside changes from echoes. */
+  /** The text last loaded or flushed, to tell outside changes from echoes. */
   private known = '';
+  /** The text last loaded or emitted in review-change. */
+  private lastReported = '';
   private changeTimer: ReturnType<typeof setTimeout> | null = null;
   private starting: Promise<void> | null = null;
 
@@ -124,7 +132,11 @@ export class ScionReviewEditor extends LitElement {
   }
 
   override updated(changed: PropertyValues<this>): void {
-    if (changed.has('content') && this.controller && this.content !== this.known) {
+    if (
+      (changed.has('content') || changed.has('baseContent')) &&
+      this.controller &&
+      (this.content !== this.known || changed.has('baseContent'))
+    ) {
       this.open(this.content);
     }
     if (changed.has('scrollInset')) this.applyScrollInset();
@@ -206,8 +218,12 @@ export class ScionReviewEditor extends LitElement {
     if (!this.controller) return;
     this.clearTimer();
     this.known = text;
-    if (this.controller.load(text)) {
+    this.lastReported = text;
+    if (this.controller.load(text, this.baseContent)) {
       this.emit('review-ready', {});
+      if (this.controller.baseFailClosed) {
+        this.emit('review-hint', { kind: 'unmarked-source' });
+      }
     } else {
       this.emit('review-load-failed', {});
     }
@@ -265,7 +281,8 @@ export class ScionReviewEditor extends LitElement {
   private flushChange(blur = false): void {
     if (!this.controller?.dirty) return;
     const text = this.flush();
-    if (text === null) return;
+    if (text === null || text === this.lastReported) return;
+    this.lastReported = text;
     const detail: ReviewChangeDetail = { text, blur };
     this.emit('review-change', detail);
   }

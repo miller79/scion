@@ -750,7 +750,8 @@ func telemetryPresence(rawBody []byte) *fieldPresence {
 
 // agentDefaultsRequestKeys are the agent_defaults keys a server-config PUT
 // writes (buildSingleSectionDoc). The section's other keys are read-only
-// here: default_max_agent_role and default_agent_role are accepted only as
+// here: default_max_agent_role, default_agent_role and
+// default_installation_agent_role are accepted only as
 // an unchanged echo of GET (dbUnwrittenLayer1Paths), and
 // default_harness_auth has no request field. They are never in
 // agentDefaultsPresence, so a save never changes or clears them.
@@ -811,6 +812,17 @@ func githubAppPresenceFromTop(fp *fieldPresence) *fieldPresence {
 	return githubAppPresence(b)
 }
 
+func jiraPresenceFromTop(fp *fieldPresence) *fieldPresence {
+	if fp == nil {
+		return nil
+	}
+	b, err := json.Marshal(fp.raw)
+	if err != nil {
+		return nil
+	}
+	return sectionBodyPresence("jira", b)
+}
+
 // sentFold returns the raw value sent for name: the member named exactly
 // name, otherwise one whose name matches it case-insensitively, as the
 // typed request decode matches members to fields. ok is false when no
@@ -842,7 +854,7 @@ func (fp *fieldPresence) sentFold(name string) (json.RawMessage, bool) {
 // full, so a sent map replaces the stored one whole, and an explicit null
 // or {} clears it. An omitted map section is not written.
 var bodyMergedSections = []string{
-	"access", "endpoints", "lifecycle", "notifications", "federation",
+	"access", "endpoints", "lifecycle", "notifications", "federation", "jira",
 	"auto_expose_ports", "quotas", "agent_secrets", "broker_policy", hubObservabilitySection,
 	opsettings.BrandingSectionName, opsettings.UploadsSectionName,
 }

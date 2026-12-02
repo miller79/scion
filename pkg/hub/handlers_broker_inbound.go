@@ -48,6 +48,7 @@ type inboundMessageRequest struct {
 	ExternalRef string `json:"external_ref,omitempty"`
 	ParentRef   string `json:"parent_ref,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
+	LegacyRef   string `json:"legacy_ref,omitempty"`
 
 	// AttachmentIDs names attachments stored as artifacts that the sender
 	// uploaded (POST /api/v1/broker/inbound/attachments). Each must be an
@@ -97,8 +98,7 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 
 	// Parse request body
 	var req inboundMessageRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &req) {
 		return
 	}
 
@@ -118,6 +118,16 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, fmt.Sprintf("channel %q is reserved for internal use", req.Message.Channel), nil)
 		return
 	}
+	derivedChannel, ok := s.validateAndBindBrokerInboundSurface(
+		r.Context(), w, broker,
+		req.Surface, req.ExternalRef, req.ParentRef, req.DisplayName, req.LegacyRef,
+		req.Message.Channel,
+	)
+	if !ok {
+		return
+	}
+	// Hub derives channel from the authenticated plugin identity (P5-D3).
+	req.Message.Channel = derivedChannel
 
 	// #2257 P2 (design auto-offload-large-dm §4.2 item 1): strip hub-reserved
 	// offload metadata keys from plugin-supplied messages before any further
@@ -132,12 +142,6 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	projectID, agentSlug, err := parseAgentMessageTopic(req.Topic)
 	if err != nil {
 		BadRequest(w, "invalid topic: "+err.Error())
-		return
-	}
-
-	// Validate DM key format when the thread_id looks like a DM key.
-	if req.Message.ThreadID != "" && strings.HasPrefix(req.Message.ThreadID, "dm:") && !validDMKey(req.Message.ThreadID) {
-		BadRequest(w, "invalid DM key format")
 		return
 	}
 
@@ -167,8 +171,9 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	var senderIdentity Identity
 	var senderUser *AuthenticatedUser
 	if strings.HasPrefix(req.Message.Sender, "user:") {
+		var senderRecord *store.User
 		var refusal *apiError
-		senderUser, refusal = s.resolveBrokerInboundSender(r.Context(), req.Message.Sender)
+		senderUser, senderRecord, refusal = s.resolveBrokerInboundSender(r.Context(), req.Message.Sender)
 		if refusal != nil {
 			log.Warn("broker inbound sender refused",
 				"sender", req.Message.Sender, "refusal", brokerRefusalLogText(refusal))
@@ -179,8 +184,9 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 		// persistence blocks can reuse it without redundant DB lookups.
 		req.Message.SenderID = senderUser.ID()
 		// The sender's profile time zone travels with the message (the
-		// reserved-key strip above removed any plugin-supplied value).
-		req.Message.Metadata = s.stampSenderTimezone(r.Context(), req.Message.Metadata, req.Message.Sender, senderUser.ID())
+		// reserved-key strip above removed any plugin-supplied value). Reuse
+		// the already-loaded user record (ptone/scion#7034).
+		req.Message.Metadata = stampSenderTimezoneForUser(req.Message.Metadata, req.Message.Sender, senderRecord, "")
 		senderIdentity = senderUser
 	} else {
 		// Non-user senders use the broker identity (non-nil by the HMAC
@@ -201,20 +207,6 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 				"agent_slug":    agentSlug,
 			})
 		return
-	}
-
-	// Ownership check: verify the DM key IDs match the actual participants.
-	// The agent in the DM key must match the resolved agent; the user must
-	// match the sender.
-	if req.Message.ThreadID != "" && strings.HasPrefix(req.Message.ThreadID, "dm:") {
-		dmAgentID, dmUserID := parseDMKeyIDs(req.Message.ThreadID)
-		// SenderID was cached by the upstream permission check for "user:"
-		// senders, so no additional DB lookup is needed here.
-		senderID := req.Message.SenderID
-		if dmAgentID != agent.ID || dmUserID != senderID {
-			BadRequest(w, "DM thread_id does not match the sender and recipient")
-			return
-		}
 	}
 
 	// Attachments stored as artifacts named by id: only a resolved "user:"
@@ -304,7 +296,7 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	// This catches malformed payloads from external channels (e.g. the Teams
 	// adapter emitting channel="" with a non-empty ThreadID) before dispatch
 	// (Phase 7, AC-8).
-	if err := messaging.ValidateLegacyMessage(req.Message); err != nil {
+	if err := messaging.ValidateStructured(req.Message); err != nil {
 		writeError(w, http.StatusBadRequest, ErrCodeValidationError, err.Error(), nil)
 		return
 	}
@@ -315,19 +307,8 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Phase 11: Broker edge conversation resolution.
-	// If the plugin provided surface + external_ref, resolve or create a
-	// conversation before dispatch.  ExternalRef without Surface is rejected
-	// (AC-8 regression guard: a bare thread/ref with no surface is malformed).
-	if req.ExternalRef != "" && req.Surface == "" {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"external_ref requires surface to be set", nil)
-		return
-	}
-	if req.ParentRef != "" && req.ExternalRef == "" {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"parent_ref requires external_ref to be set", nil)
-		return
-	}
+	// surface, parent_ref, and field length bounds were already validated by
+	// validateAndBindBrokerInboundSurface above.
 	// preDispatchConvResult is declared here so Phase 9b(ii) rendering can
 	// use it after the Phase 11 block and before dispatch.
 	var preDispatchConvResult *messaging.ConversationResult
@@ -341,7 +322,7 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 		convResult, convErr := s.resolveBrokerInboundConversation(
 			r.Context(), log, agent.ProjectID,
 			req.Surface, req.ExternalRef, req.ParentRef, req.DisplayName, agent.ID,
-			req.Message.Channel, req.Message.ThreadID,
+			req.Message.Channel, req.LegacyRef, "",
 		)
 		if convErr != nil {
 			if externalRefOfOtherProject(convErr) {
@@ -393,13 +374,9 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	var convFromPhase5 *messaging.ConversationResult
 	if !req.Message.Broadcasted && preDispatchConvResult == nil {
 		var convErr error
-		convFromPhase5, convErr = s.resolvePhase5Conversation(r.Context(), req.Message.ThreadID, agent.ProjectID, senderUserID, agent.ID, req.Message.Channel)
+		convFromPhase5, convErr = s.resolvePhase5Conversation(r.Context(), "", agent.ProjectID, senderUserID, agent.ID, req.Message.Channel)
 		if convErr != nil {
-			metricKey := "broker.dm"
-			if req.Message.ThreadID != "" {
-				metricKey = "broker.thread"
-			}
-			messaging.WriteDenialMetrics.Inc(metricKey)
+			messaging.WriteDenialMetrics.Inc("broker.dm")
 			s.messageLog.Error("conversation resolution failed", "error", convErr)
 			writeError(w, http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
 			return
@@ -458,6 +435,13 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	// Dispatch is skipped while the recipient is mid-`scion reincarnate`;
 	// the persisted row is then stamped "deferred" via agentReincarnating.
 	agentReincarnating := reincarnationInFlight(agent)
+	storeThreadID := req.LegacyRef
+	if storeThreadID == "" {
+		storeThreadID = req.ExternalRef
+	}
+	if effectiveConv != nil && strings.HasPrefix(effectiveConv.ExternalRef, "dm:") {
+		storeThreadID = effectiveConv.ExternalRef
+	}
 	storeMsg := &store.Message{
 		ID:            brokerInboundMsgID,
 		ProjectID:     agent.ProjectID,
@@ -470,7 +454,7 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 		Urgent:        req.Message.Urgent,
 		AgentID:       agent.ID,
 		Channel:       req.Message.Channel,
-		ThreadID:      req.Message.ThreadID,
+		ThreadID:      storeThreadID,
 		Broadcasted:   req.Message.Broadcasted,
 		DispatchState: store.MessageDispatchDispatched,
 		CreatedAt:     now,
@@ -536,6 +520,7 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	persisted := false
 	var persistErr error
 	var boundAttachments []AttachmentRef
+	var attachmentWarnings []AttachmentWarning
 	if len(attachRefs) > 0 {
 		if err := persistInbound(); err != nil {
 			log.Error("Failed to persist inbound broker message with attachments",
@@ -545,7 +530,7 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		persisted = true
-		boundAttachments = s.bindChatAttachments(senderCtx, artifacts.PrincipalKindUser, senderUser.ID(), storeMsg.ID,
+		boundAttachments, attachmentWarnings = s.bindChatAttachments(senderCtx, artifacts.PrincipalKindUser, senderUser.ID(), storeMsg.ID,
 			s.bindProject(senderCtx, storeMsg, attachRefs), attachRefs)
 		req.Message.AttachmentDeliveries = attachmentDeliveries(storeMsg.ID, boundAttachments)
 		s.applyAttachmentPlan(r.Context(), agent, req.Message)
@@ -575,11 +560,12 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	// be nil for broadcasts or when resolution was skipped — the renderer
 	// correctly omits the conversation key (honest absence per §4.3).
 	renderInput := messaging.RenderDeliveryInput{
-		MessageID:  brokerInboundMsgID,
-		ConvResult: effectiveConv,
-		Msg:        req.Message,
-		CreatedAt:  now,
-		Plan:       req.Message.AttachmentPlan,
+		MessageID:     brokerInboundMsgID,
+		ConvResult:    effectiveConv,
+		Msg:           req.Message,
+		CreatedAt:     now,
+		Plan:          req.Message.AttachmentPlan,
+		FirstDelivery: isFirstDeliveryForAgent(r.Context(), s.store, agent, brokerInboundMsgID),
 	}
 	// Additive mention routing: read co-addressees from broker metadata
 	// so the delivery envelope includes the "to" field listing all
@@ -787,6 +773,9 @@ func (s *Server) handleBrokerInbound(w http.ResponseWriter, r *http.Request) {
 	if agentReincarnating {
 		resp["deferred"] = "agent is reincarnating"
 	}
+	if len(attachmentWarnings) > 0 {
+		resp["attachment_warnings"] = attachmentWarnings
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -842,7 +831,7 @@ func (s *Server) resolvePhase5Conversation(
 		if wcs != nil {
 			threadOpts = append(threadOpts, messaging.WithTopicLookup(wcs))
 		}
-		if surface := messaging.ChannelToSurface(channel, s.messageLog); surface != "native" {
+		if surface := s.channelToSurface(channel, s.messageLog); surface != "native" {
 			threadOpts = append(threadOpts, messaging.WithThreadSurface(surface))
 		}
 		// A25.6 F1/F3: threadID may carry a dm: prefix, in which case this

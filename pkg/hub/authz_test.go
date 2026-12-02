@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authzkernel"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
@@ -1357,10 +1358,9 @@ func TestGetEffectivePermissions_GroupResolutionFailure_FailsClosed(t *testing.T
 
 	// Create an AuthzService with the error-injecting store wrapper.
 	injectedErr := errors.New("simulated store failure")
-	errStore := &errorInjectingStore{
-		Store:                 realStore,
+	errStore := newErrorInjectingStore(realStore, errorInjectingStoreOpts{
 		getEffectiveGroupsErr: injectedErr,
-	}
+	})
 	authzWithErr := NewAuthzService(errStore, slog.Default())
 
 	perms, err := authzWithErr.getEffectivePermissions(ctx,
@@ -1402,13 +1402,12 @@ func TestResolveAdminUsers_GetGroupMembersFailure_FailsClosed(t *testing.T) {
 
 	// Inject GetGroupMembers error into the production lockout resolver.
 	injectedErr := errors.New("simulated GetGroupMembers failure")
-	errStore := &errorInjectingStore{
-		Store:              realStore,
+	errStore := newErrorInjectingStore(realStore, errorInjectingStoreOpts{
 		getGroupMembersErr: injectedErr,
-	}
-	preview := &PreviewService{store: errStore}
+	})
+	preview := NewPreviewServiceWithKey(errStore, nil, nil, nil)
 
-	_, err = preview.resolveAdminUsers(ctx, time.Now(), ScopeTypeSystem, "")
+	_, err = preview.ResolveAdminUsers(ctx, time.Now(), ScopeTypeSystem, "")
 
 	// Must fail closed: error propagates instead of continuing with empty members.
 	assert.Error(t, err, "resolveAdminUsers must propagate GetGroupMembers error")
@@ -1445,13 +1444,12 @@ func TestResolveAdminUsers_GetEffectiveGroupsFailure_FailsClosed(t *testing.T) {
 
 	// Inject GetEffectiveGroups error into the production lockout resolver.
 	injectedErr := errors.New("simulated GetEffectiveGroups failure")
-	errStore := &errorInjectingStore{
-		Store:                 realStore,
+	errStore := newErrorInjectingStore(realStore, errorInjectingStoreOpts{
 		getEffectiveGroupsErr: injectedErr,
-	}
-	preview := &PreviewService{store: errStore}
+	})
+	preview := NewPreviewServiceWithKey(errStore, nil, nil, nil)
 
-	_, err = preview.resolveAdminUsers(ctx, time.Now(), ScopeTypeSystem, "")
+	_, err = preview.ResolveAdminUsers(ctx, time.Now(), ScopeTypeSystem, "")
 
 	// Must fail closed: error propagates instead of setting groupIDs = nil.
 	assert.Error(t, err, "resolveAdminUsers must propagate GetEffectiveGroups error")
@@ -1556,7 +1554,7 @@ func nilBindingEvalTimes() []time.Time {
 	return []time.Time{
 		ref,
 		time.Time{},
-		setZeroBound,
+		authzkernel.SetZeroBound,
 		time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC),
 		time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
 	}

@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/dbmetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/ssemetrics"
 )
@@ -172,10 +173,56 @@ type pgExecutor interface {
 // compile-time check that PostgresEventPublisher satisfies EventPublisher.
 var _ EventPublisher = (*PostgresEventPublisher)(nil)
 
+// PostgresEventPublisherOption configures a PostgresEventPublisher.
+type PostgresEventPublisherOption func(*pgEventPublisherOptions)
+
+type pgEventPublisherOptions struct {
+	maxConns int
+}
+
+// WithEventPoolMaxConns caps pgxpool.Config.MaxConns for the event publisher
+// pool. A non-positive value uses config.DefaultPostgresEventPoolMaxConns.
+func WithEventPoolMaxConns(maxConns int) PostgresEventPublisherOption {
+	return func(o *pgEventPublisherOptions) {
+		o.maxConns = maxConns
+	}
+}
+
+// ResolveEventPoolMaxConns returns the effective MaxConns cap selected by opts
+// (falling back to config.DefaultPostgresEventPoolMaxConns when unset or <= 0).
+func ResolveEventPoolMaxConns(opts ...PostgresEventPublisherOption) int {
+	var cfg pgEventPublisherOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.maxConns <= 0 {
+		return config.DefaultPostgresEventPoolMaxConns
+	}
+	return cfg.maxConns
+}
+
+// buildEventPoolConfig parses dsn and applies the event pool keepalives and
+// explicit MaxConns cap (defaulting to config.DefaultPostgresEventPoolMaxConns
+// when maxConns <= 0).
+func buildEventPoolConfig(dsn string, maxConns int) (*pgxpool.Config, error) {
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parsing postgres event dsn: %w", err)
+	}
+	applyEventPoolKeepalives(poolCfg, dsn)
+	if maxConns <= 0 {
+		maxConns = config.DefaultPostgresEventPoolMaxConns
+	}
+	poolCfg.MaxConns = int32(maxConns)
+	return poolCfg, nil
+}
+
 // NewPostgresEventPublisher connects to Postgres at dsn, ensures the
 // payload-offload table exists, and starts the listener and maintenance
 // goroutines. If metrics is nil a disabled (no-op) recorder is used.
-func NewPostgresEventPublisher(ctx context.Context, dsn string, metrics dbmetrics.Recorder, log *slog.Logger) (*PostgresEventPublisher, error) {
+func NewPostgresEventPublisher(ctx context.Context, dsn string, metrics dbmetrics.Recorder, log *slog.Logger, opts ...PostgresEventPublisherOption) (*PostgresEventPublisher, error) {
 	if metrics == nil {
 		metrics = dbmetrics.NewDisabled()
 	}
@@ -183,11 +230,17 @@ func NewPostgresEventPublisher(ctx context.Context, dsn string, metrics dbmetric
 		log = slog.Default()
 	}
 
-	poolCfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("parsing postgres event dsn: %w", err)
+	var cfg pgEventPublisherOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
-	applyEventPoolKeepalives(poolCfg)
+
+	poolCfg, err := buildEventPoolConfig(dsn, cfg.maxConns)
+	if err != nil {
+		return nil, err
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
@@ -490,12 +543,30 @@ func (p *PostgresEventPublisher) runOnListen() {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					p.log.Error("Listen callback panicked", "panic", r)
+					p.log.Error("Listen callback panicked", "panic_type", fmt.Sprintf("%T", r))
 				}
 			}()
 			fn()
 		}()
 	}
+}
+
+// runOnReconnect starts the SetOnReconnect callback, if registered.
+func (p *PostgresEventPublisher) runOnReconnect() {
+	p.mu.RLock()
+	fn := p.onReconnect
+	p.mu.RUnlock()
+	if fn == nil {
+		return
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				p.log.Error("Reconnect callback panicked", "panic_type", fmt.Sprintf("%T", r))
+			}
+		}()
+		fn()
+	}()
 }
 
 // runListener maintains a dedicated connection that LISTENs on the desired
@@ -551,19 +622,7 @@ func (p *PostgresEventPublisher) runListener() {
 			//   2. Any event processed concurrently triggers its own
 			//      refreshAndApply, which will pick up the latest state.
 			//   3. The 60s poll backstop provides an additional safety net.
-			p.mu.RLock()
-			fn := p.onReconnect
-			p.mu.RUnlock()
-			if fn != nil {
-				go func() {
-					defer func() {
-						if r := recover(); r != nil {
-							p.log.Error("Reconnect callback panicked", "panic", r)
-						}
-					}()
-					fn()
-				}()
-			}
+			p.runOnReconnect()
 		}
 		firstConnect = false
 
@@ -826,26 +885,61 @@ func (p *PostgresEventPublisher) sleep(d time.Duration) bool {
 	}
 }
 
-// eventConnectTimeout bounds a single connection attempt for the event pool and
-// listener, so a network black-hole surfaces as a retryable error instead of a
-// hang.
-const eventConnectTimeout = 10 * time.Second
+const (
+	// eventConnectTimeout bounds a single connection attempt for the event pool and
+	// listener, so a network black-hole surfaces as a retryable error instead of a
+	// hang.
+	eventConnectTimeout = 10 * time.Second
+
+	// defaultEventPoolMaxConnIdleTime recycles idle event and command-bus pool
+	// connections well before CloudSQL's ~10m idle timeout.
+	defaultEventPoolMaxConnIdleTime = 5 * time.Minute
+
+	// defaultEventPoolMaxConnLifetime bounds total connection age for the event
+	// and command-bus pools.
+	defaultEventPoolMaxConnLifetime = 30 * time.Minute
+)
 
 // applyEventPoolKeepalives attaches TCP keepalive GUCs and a connect timeout to
 // the event pool's per-connection config, and bounds idle/total connection age.
 // CloudSQL (and NAT gateways) silently drop idle connections; keepalives let the
 // kernel detect a dead peer and the idle/lifetime caps recycle connections before
 // the remote does, so the listener and publishers don't stall on a dead socket.
-func applyEventPoolKeepalives(cfg *pgxpool.Config) {
+//
+// Explicit DSN parameters (pool_max_conn_idle_time, pool_max_conn_lifetime) take
+// precedence over the defaults above. Because pgxpool.ParseConfig always fills
+// those fields with pgx's own defaults (30m idle / 1h lifetime) when omitted, we
+// inspect the parsed DSN via pgx.ParseConfig (which preserves pool_* keys in
+// RuntimeParams) to distinguish explicit DSN settings from pgx defaults.
+func applyEventPoolKeepalives(cfg *pgxpool.Config, dsn string) {
+	if cfg == nil {
+		return
+	}
 	applyConnKeepalives(cfg.ConnConfig)
-	// Recycle idle event-pool connections well before CloudSQL's ~10m idle
-	// timeout, and bound total connection age.
-	if cfg.MaxConnIdleTime == 0 {
-		cfg.MaxConnIdleTime = 5 * time.Minute
+	hasIdleTime, hasLifetime := dsnExplicitPoolLifetimes(dsn)
+	if !hasIdleTime {
+		cfg.MaxConnIdleTime = defaultEventPoolMaxConnIdleTime
 	}
-	if cfg.MaxConnLifetime == 0 {
-		cfg.MaxConnLifetime = 30 * time.Minute
+	if !hasLifetime {
+		cfg.MaxConnLifetime = defaultEventPoolMaxConnLifetime
 	}
+}
+
+// dsnExplicitPoolLifetimes reports whether dsn explicitly sets
+// pool_max_conn_idle_time or pool_max_conn_lifetime. It uses pgx.ParseConfig
+// so URL query parameters and keyword/value pairs are parsed with the exact
+// same rules as pgxpool.ParseConfig without stripping pool_* keys.
+func dsnExplicitPoolLifetimes(dsn string) (hasIdleTime, hasLifetime bool) {
+	if dsn == "" {
+		return false, false
+	}
+	cc, err := pgx.ParseConfig(dsn)
+	if err != nil || cc == nil {
+		return false, false
+	}
+	_, hasIdleTime = cc.RuntimeParams["pool_max_conn_idle_time"]
+	_, hasLifetime = cc.RuntimeParams["pool_max_conn_lifetime"]
+	return hasIdleTime, hasLifetime
 }
 
 // applyConnKeepalives sets the connect timeout and server-side TCP keepalive GUCs

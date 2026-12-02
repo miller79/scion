@@ -197,11 +197,28 @@ type HubServerConfig struct {
 	// (minimum 5 minutes).
 	IdleSuspendAfter time.Duration `json:"idleSuspendAfter" yaml:"idleSuspendAfter" koanf:"idleSuspendAfter"`
 
+	// BackgroundLivenessCapLocal caps how long a low-CPU post-startup
+	// background process keeps a local-runtime agent (docker, podman,
+	// container) from auto-suspending after its last activity/CPU work.
+	// Nil means default (2h); 0 disables.
+	BackgroundLivenessCapLocal *time.Duration `json:"backgroundLivenessCapLocal,omitempty" yaml:"backgroundLivenessCapLocal,omitempty" koanf:"backgroundLivenessCapLocal"`
+
+	// BackgroundLivenessCapReserved caps how long a low-CPU post-startup
+	// background process keeps a reserving/billed-runtime agent (kubernetes,
+	// cloudrun, substrate) from auto-suspending after its last activity/CPU
+	// work. Nil means default (30m); 0 disables.
+	BackgroundLivenessCapReserved *time.Duration `json:"backgroundLivenessCapReserved,omitempty" yaml:"backgroundLivenessCapReserved,omitempty" koanf:"backgroundLivenessCapReserved"`
+
 	// MissingAgentGrace is how long a running agent must be continuously
 	// absent from its runtime broker's complete heartbeat inventory before
 	// the Hub marks it phase=error with exit reason container_missing.
 	// Default: 3 minutes (minimum 1 minute).
 	MissingAgentGrace time.Duration `json:"missingAgentGrace" yaml:"missingAgentGrace" koanf:"missingAgentGrace"`
+
+	// MessageReadyHold bounds how long a message held awaiting agent harness
+	// readiness (hold_kind=ready) waits before expiring to failed.
+	// Default: 5 minutes (ptone/scion#10319).
+	MessageReadyHold time.Duration `json:"messageReadyHold" yaml:"messageReadyHold" koanf:"messageReadyHold"`
 
 	// --- Start claim (every agent start runs under an owned, leased claim) ---
 
@@ -755,6 +772,19 @@ func ValidateHubInternalURL(raw string) (string, error) {
 	return validateHubOriginURL(HubInternalURLKey, raw)
 }
 
+// MCPHubEndpointKey is the settings key of MCPServerConfig.HubEndpoint. It is
+// set only in the settings file or the environment
+// (SCION_SERVER_MCP_HUBENDPOINT): the server-config API refuses it in every
+// mode so a web session cannot redirect standalone MCP traffic (which carries
+// caller credentials and transport auth) to an arbitrary host.
+const MCPHubEndpointKey = "server.mcp.hub_endpoint"
+
+// ValidateMCPHubEndpoint checks server.mcp.hub_endpoint by the rules of
+// ValidateAgentEndpoint and returns its normalized form ("" when unset).
+func ValidateMCPHubEndpoint(raw string) (string, error) {
+	return validateHubOriginURL(MCPHubEndpointKey, raw)
+}
+
 // validateHubOriginURL implements ValidateAgentEndpoint for the settings
 // key named key, which prefixes every error message.
 func validateHubOriginURL(key, raw string) (string, error) {
@@ -944,6 +974,15 @@ type RuntimeTargetConfig struct {
 	CredentialsFile           string   `json:"credentialsFile,omitempty" yaml:"credentialsFile,omitempty" koanf:"credentialsFile"`
 }
 
+// Default Postgres connection pool caps for auxiliary Hub pools and plugins.
+// Sized conservatively so multiple HA Hub replicas and co-deployed plugins
+// stay comfortably within a modest Cloud SQL max_connections budget (e.g. 100).
+const (
+	DefaultPostgresEventPoolMaxConns  = 4
+	DefaultPostgresCommandBusMaxConns = 2
+	DefaultPostgresPluginMaxOpenConns = 5
+)
+
 // DatabaseConfig holds database connection settings.
 type DatabaseConfig struct {
 	Driver string `json:"driver" yaml:"driver" koanf:"driver"` // sqlite, postgres
@@ -955,6 +994,18 @@ type DatabaseConfig struct {
 	MaxOpenConns int `json:"max_open_conns" yaml:"max_open_conns" koanf:"max_open_conns"`
 	// MaxIdleConns is the maximum number of idle connections in the pool.
 	MaxIdleConns int `json:"max_idle_conns" yaml:"max_idle_conns" koanf:"max_idle_conns"`
+	// EventPoolMaxConns caps pgxpool.Config.MaxConns for the Postgres
+	// LISTEN/NOTIFY event publisher pool (default 4 on Postgres; ignored on
+	// SQLite). The dedicated LISTEN connection is outside this pool.
+	EventPoolMaxConns int `json:"event_pool_max_conns,omitempty" yaml:"event_pool_max_conns,omitempty" koanf:"event_pool_max_conns"`
+	// CommandBusMaxConns caps pgxpool.Config.MaxConns for the Postgres
+	// command bus pool (default 2 on Postgres; ignored on SQLite). The
+	// dedicated LISTEN connection is outside this pool.
+	CommandBusMaxConns int `json:"command_bus_max_conns,omitempty" yaml:"command_bus_max_conns,omitempty" koanf:"command_bus_max_conns"`
+	// PluginMaxOpenConns caps database/sql MaxOpenConns for hub-managed
+	// Postgres broker plugins (default 5 on Postgres; ignored on SQLite).
+	// Injected into plugins as database_max_open_conns alongside database_url.
+	PluginMaxOpenConns int `json:"plugin_max_open_conns,omitempty" yaml:"plugin_max_open_conns,omitempty" koanf:"plugin_max_open_conns"`
 	// ConnMaxLifetime is the maximum amount of time a connection may be
 	// reused, parsed as a Go duration string (e.g. "30m"). Empty means unlimited.
 	ConnMaxLifetime string `json:"conn_max_lifetime" yaml:"conn_max_lifetime" koanf:"conn_max_lifetime"`
@@ -1404,6 +1455,9 @@ type GlobalConfig struct {
 	// --role relay; server.relay).
 	Relay RelayServerConfig `json:"relay,omitzero" yaml:"relay,omitempty" koanf:"relay"`
 
+	// MCP holds settings for the MCP server listener (server.mcp).
+	MCP MCPServerConfig `json:"mcp,omitzero" yaml:"mcp,omitempty" koanf:"mcp"`
+
 	// Runtime Broker API server settings
 	RuntimeBroker RuntimeBrokerConfig `json:"runtimeBroker" yaml:"runtimeBroker" koanf:"runtimeBroker"`
 
@@ -1525,6 +1579,9 @@ type GlobalConfig struct {
 
 	// GitHub App settings
 	GitHubApp GitHubAppConfig `json:"githubApp" yaml:"githubApp" koanf:"githubApp"`
+
+	// Jira Cloud site settings
+	Jira JiraConfig `json:"jira" yaml:"jira" koanf:"jira"`
 
 	// Scheduler settings
 	Scheduler SchedulerConfig `json:"scheduler" yaml:"scheduler" koanf:"scheduler"`
@@ -1707,6 +1764,39 @@ func (c MoveBundleConfig) ImportLimits() api.MoveBundleLimits {
 	return c.toAPILimits(timeout)
 }
 
+// Allowed values for GitHubAppConfig.ExtraReposPolicy.
+const (
+	GitHubExtraReposPolicyProjectAdmin = "project_admin"
+	GitHubExtraReposPolicyHubAdmin     = "hub_admin"
+	GitHubExtraReposPolicyOff          = "off"
+)
+
+// NormalizeGitHubExtraReposPolicy returns the effective extra-repos policy,
+// defaulting to project_admin when empty.
+func NormalizeGitHubExtraReposPolicy(v string) string {
+	switch v {
+	case GitHubExtraReposPolicyProjectAdmin, GitHubExtraReposPolicyHubAdmin, GitHubExtraReposPolicyOff:
+		return v
+	case "":
+		return GitHubExtraReposPolicyProjectAdmin
+	default:
+		return v
+	}
+}
+
+// ValidGitHubExtraReposPolicy reports whether v is an explicit valid
+// extra-repos policy value ("project_admin", "hub_admin", or "off").
+// Empty strings and unknown values are rejected so API writes match the
+// opsettings schema enum and cannot cause in-memory/DB divergence.
+func ValidGitHubExtraReposPolicy(v string) bool {
+	switch v {
+	case GitHubExtraReposPolicyProjectAdmin, GitHubExtraReposPolicyHubAdmin, GitHubExtraReposPolicyOff:
+		return true
+	default:
+		return false
+	}
+}
+
 // GitHubAppConfig holds configuration for the Hub's GitHub App integration.
 type GitHubAppConfig struct {
 	AppID                 int64    `json:"appId" yaml:"appId" koanf:"appId"`
@@ -1718,6 +1808,18 @@ type GitHubAppConfig struct {
 	InstallationURL       string   `json:"installationUrl,omitempty" yaml:"installationUrl,omitempty" koanf:"installationUrl"`
 	AppSlug               string   `json:"appSlug,omitempty" yaml:"appSlug,omitempty" koanf:"appSlug"`
 	CommandMentionAliases []string `json:"commandMentionAliases,omitempty" yaml:"commandMentionAliases,omitempty" koanf:"commandMentionAliases"`
+	ExtraReposPolicy      string   `json:"extraReposPolicy,omitempty" yaml:"extraReposPolicy,omitempty" koanf:"extraReposPolicy"`
+}
+
+// JiraConfig holds configuration for the Hub's Jira Cloud site integration.
+type JiraConfig struct {
+	SiteURL         string `json:"siteUrl,omitempty" yaml:"siteUrl,omitempty" koanf:"siteUrl"`
+	CloudID         string `json:"cloudId,omitempty" yaml:"cloudId,omitempty" koanf:"cloudId"`
+	WebhooksEnabled bool   `json:"webhooksEnabled,omitempty" yaml:"webhooksEnabled,omitempty" koanf:"webhooksEnabled"`
+	MCPEnabled      bool   `json:"mcpEnabled,omitempty" yaml:"mcpEnabled,omitempty" koanf:"mcpEnabled"`
+	MCPURL          string `json:"mcpUrl,omitempty" yaml:"mcpUrl,omitempty" koanf:"mcpUrl"`
+	APIBaseURL      string `json:"apiBaseUrl,omitempty" yaml:"apiBaseUrl,omitempty" koanf:"apiBaseUrl"`
+	AuthURL         string `json:"authUrl,omitempty" yaml:"authUrl,omitempty" koanf:"authUrl"`
 }
 
 // SecretsConfig holds configuration for the secrets backend.
@@ -1741,9 +1843,99 @@ type StorageConfig struct {
 	LocalPath string `json:"localPath" yaml:"localPath" koanf:"localPath"`
 }
 
+// MCPServerConfig holds settings for the Scion MCP server listener (server.mcp).
+type MCPServerConfig struct {
+	Enabled                bool          `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
+	Host                   string        `json:"host,omitempty" yaml:"host,omitempty" koanf:"host"`
+	Port                   int           `json:"port,omitempty" yaml:"port,omitempty" koanf:"port"`
+	Path                   string        `json:"path,omitempty" yaml:"path,omitempty" koanf:"path"`
+	PublicURL              string        `json:"publicUrl,omitempty" yaml:"publicUrl,omitempty" koanf:"publicUrl"`
+	HubEndpoint            string        `json:"hubEndpoint,omitempty" yaml:"hubEndpoint,omitempty" koanf:"hubEndpoint"`
+	AllowedOrigins         []string      `json:"allowedOrigins,omitempty" yaml:"allowedOrigins,omitempty" koanf:"allowedOrigins"`
+	MaxStreamsPerPrincipal int           `json:"maxStreamsPerPrincipal,omitempty" yaml:"maxStreamsPerPrincipal,omitempty" koanf:"maxStreamsPerPrincipal"`
+	StreamWait             time.Duration `json:"streamWait,omitempty" yaml:"streamWait,omitempty" koanf:"streamWait"`
+}
+
+// IsZero reports whether MCPServerConfig has no non-default fields set.
+func (c MCPServerConfig) IsZero() bool {
+	return !c.Enabled &&
+		c.Host == "" &&
+		c.Port == 0 &&
+		c.Path == "" &&
+		c.PublicURL == "" &&
+		c.HubEndpoint == "" &&
+		len(c.AllowedOrigins) == 0 &&
+		c.MaxStreamsPerPrincipal == 0 &&
+		c.StreamWait == 0
+}
+
+// MaxMCPStreamWait is the maximum allowed server.mcp.stream_wait duration,
+// matching the Hub's DefaultMaxWait of 55s (design §4.4).
+const MaxMCPStreamWait = 55 * time.Second
+
+// ValidateV1MCPConfig validates raw server.mcp settings from settings.yaml,
+// rejecting unparseable, non-positive, or above-ceiling (>55s) stream_wait
+// values and negative stream caps at config load time rather than silently
+// ignoring them.
+func ValidateV1MCPConfig(m *V1ServerMCPConfig) error {
+	if m == nil {
+		return nil
+	}
+	if m.StreamWait != "" {
+		d, err := time.ParseDuration(m.StreamWait)
+		if err != nil {
+			return fmt.Errorf("server.mcp.stream_wait: invalid duration %q: %w", m.StreamWait, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("server.mcp.stream_wait: must be positive, got %q", m.StreamWait)
+		}
+		if d > MaxMCPStreamWait {
+			return fmt.Errorf("server.mcp.stream_wait: must not exceed %s (Hub maximum), got %q", MaxMCPStreamWait, m.StreamWait)
+		}
+	}
+	if m.MaxStreamsPerPrincipal < 0 {
+		return fmt.Errorf("server.mcp.max_streams_per_principal: must be non-negative, got %d", m.MaxStreamsPerPrincipal)
+	}
+	return nil
+}
+
+func validateMCPGlobalConfig(gc *GlobalConfig) error {
+	if gc == nil {
+		return nil
+	}
+	if gc.MCP.MaxStreamsPerPrincipal < 0 {
+		return fmt.Errorf("server.mcp.max_streams_per_principal: must be non-negative, got %d", gc.MCP.MaxStreamsPerPrincipal)
+	}
+	if gc.MCP.StreamWait < 0 {
+		return fmt.Errorf("server.mcp.stream_wait: must be non-negative, got %s", gc.MCP.StreamWait)
+	}
+	if gc.MCP.StreamWait > MaxMCPStreamWait {
+		return fmt.Errorf("server.mcp.stream_wait: must not exceed %s (Hub maximum), got %s", MaxMCPStreamWait, gc.MCP.StreamWait)
+	}
+	return nil
+}
+
 // DefaultBrokerHost is the built-in runtime broker listen host
 // (server.broker.host) used when settings do not set one.
 const DefaultBrokerHost = "0.0.0.0"
+
+// DefaultBrokerCORSAllowedHeaders returns a fresh copy of the default CORS
+// allowed headers for the Runtime Broker, including the broker HMAC signing
+// headers. Both DefaultGlobalConfig and runtimebroker.DefaultServerConfig use
+// this so the two defaults cannot drift.
+func DefaultBrokerCORSAllowedHeaders() []string {
+	return []string{
+		"Authorization",
+		"Content-Type",
+		"X-Scion-Broker-Token",
+		"X-API-Key",
+		"X-Scion-Broker-ID",
+		"X-Scion-Timestamp",
+		"X-Scion-Nonce",
+		"X-Scion-Signature",
+		"X-Scion-Signed-Headers",
+	}
+}
 
 // DefaultGlobalConfig returns the default global configuration.
 func DefaultGlobalConfig() GlobalConfig {
@@ -1769,7 +1961,7 @@ func DefaultGlobalConfig() GlobalConfig {
 			CORSEnabled:                   false,             // off by default with no origins: nothing calls the broker from a browser (opt in with server.broker.cors)
 			CORSAllowedOrigins:            []string{},
 			CORSAllowedMethods:            []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-			CORSAllowedHeaders:            []string{"Authorization", "Content-Type", "X-Scion-Broker-Token", "X-API-Key"},
+			CORSAllowedHeaders:            DefaultBrokerCORSAllowedHeaders(),
 			CORSMaxAge:                    3600,
 			AllowContainerScriptHarnesses: true,
 		},
@@ -1832,6 +2024,17 @@ func applyDatabasePoolDefaults(db *DatabaseConfig) {
 		if db.MaxIdleConns <= 1 {
 			db.MaxIdleConns = 2
 		}
+		if db.EventPoolMaxConns <= 0 {
+			db.EventPoolMaxConns = DefaultPostgresEventPoolMaxConns
+		}
+		if db.CommandBusMaxConns <= 0 {
+			db.CommandBusMaxConns = DefaultPostgresCommandBusMaxConns
+		}
+		if db.PluginMaxOpenConns <= 1 {
+			// A single-connection pool self-deadlocks Postgres HA plugins that
+			// pin one connection for an advisory lock while serving queries.
+			db.PluginMaxOpenConns = DefaultPostgresPluginMaxOpenConns
+		}
 		if db.ConnMaxLifetime == "" {
 			db.ConnMaxLifetime = "30m"
 		}
@@ -1874,6 +2077,9 @@ func LoadGlobalConfig(configPath string) (*GlobalConfig, error) {
 		if err := validateConduitDeliverRuntimesConfig(gc); err != nil {
 			return nil, err
 		}
+		if err := validateMCPGlobalConfig(gc); err != nil {
+			return nil, err
+		}
 		markTrustedProxiesSet(gc, nil)
 		return gc, nil
 	}
@@ -1890,6 +2096,9 @@ func LoadGlobalConfig(configPath string) (*GlobalConfig, error) {
 		return nil, err
 	}
 	if err := validateConduitDeliverRuntimesConfig(gc); err != nil {
+		return nil, err
+	}
+	if err := validateMCPGlobalConfig(gc); err != nil {
 		return nil, err
 	}
 	markTrustedProxiesSet(gc, nil)
@@ -2255,9 +2464,10 @@ func loadGlobalConfigLegacy(configPath string, topLevel map[string]interface{}) 
 		var probe GlobalConfig
 		_ = unmarshalWithUnusedKeyCheck(k, &probe, "server config", serverConfigSources(configPath))
 	}
-	// server.yaml names trustedProxies, even as an empty list: the
-	// operator chose a list (GlobalConfig.TrustedProxiesSet).
-	trustedProxiesInFile := k.Exists("trustedProxies")
+	// server.yaml names trustedProxies with a non-null value, even as an
+	// empty list: the operator chose a list (GlobalConfig.TrustedProxiesSet).
+	// A YAML null is treated as unset, matching settings.yaml.
+	trustedProxiesInFile := k.Exists("trustedProxies") && k.Get("trustedProxies") != nil
 
 	// 3b. settings.yaml top-level telemetry.enabled. Of the top-level
 	// sections only telemetryEnabled is env-overridable (the rest are
@@ -2835,9 +3045,22 @@ func embeddedAgentDefaultsKoanfMap() map[string]interface{} {
 	return out
 }
 
-// commaSplitKoanfKeys lists koanf paths that represent list values and may
-// arrive as comma-separated strings from environment variables.
-var commaSplitKoanfKeys = []string{
+// corsListKoanfKeys lists the six CORS list settings whose string values are
+// always normalized with parseCommaSeparatedList (split on commas, trimmed,
+// empty entries dropped) even when no comma is present, matching
+// normalizeCORSList in the startup loader.
+var corsListKoanfKeys = []string{
+	"server.hub.cors.allowed_origins",
+	"server.hub.cors.allowed_methods",
+	"server.hub.cors.allowed_headers",
+	"server.broker.cors.allowed_origins",
+	"server.broker.cors.allowed_methods",
+	"server.broker.cors.allowed_headers",
+}
+
+// commaSplitBaseKoanfKeys lists non-CORS koanf paths that represent list values
+// and may arrive as comma-separated strings from environment variables.
+var commaSplitBaseKoanfKeys = []string{
 	"server.hub.admin_emails",
 	"server.auth.authorized_domains",
 	"server.hub.conduit.peer_service_accounts",
@@ -2845,6 +3068,12 @@ var commaSplitKoanfKeys = []string{
 	"server.hub.conduit.deny_ports",
 	"server.federation.algorithms",
 }
+
+// commaSplitKoanfKeys lists all koanf paths that represent list values and may
+// arrive as comma-separated strings from environment variables. Built from
+// commaSplitBaseKoanfKeys and corsListKoanfKeys so the CORS keys are defined
+// in one place and cannot drift.
+var commaSplitKoanfKeys = append(append([]string(nil), commaSplitBaseKoanfKeys...), corsListKoanfKeys...)
 
 // envListConfigKeys are the GlobalConfig koanf keys (as mapped by
 // envKeyToConfigKey) of list settings whose SCION_SERVER_* env var holds a
@@ -2862,12 +3091,17 @@ var envListConfigKeys = []string{
 // for known list keys. Koanf's env provider loads all values as strings, but
 // list fields must be slices for correct JSON serialization by ExtractSectionFromKoanf.
 func splitCommaSeparatedKoanfKeys(k *koanf.Koanf) {
-	splitKoanfListKeys(k, commaSplitKoanfKeys)
+	splitKoanfListKeys(k, commaSplitBaseKoanfKeys)
+	splitKoanfListKeysWithMode(k, corsListKoanfKeys, true)
 }
 
 // splitKoanfListKeys replaces a string value of each listed key with the
 // comma-separated list it holds (entries trimmed, empty entries dropped).
 func splitKoanfListKeys(k *koanf.Koanf, keys []string) {
+	splitKoanfListKeysWithMode(k, keys, false)
+}
+
+func splitKoanfListKeysWithMode(k *koanf.Koanf, keys []string, alwaysNormalize bool) {
 	for _, key := range keys {
 		if !k.Exists(key) {
 			continue
@@ -2877,7 +3111,7 @@ func splitKoanfListKeys(k *koanf.Koanf, keys []string) {
 		if !ok {
 			continue
 		}
-		if strings.Contains(s, ",") {
+		if alwaysNormalize || strings.Contains(s, ",") {
 			parts := parseCommaSeparatedList(s)
 			sliceVal := make([]interface{}, len(parts))
 			for i, p := range parts {
@@ -3181,6 +3415,9 @@ func loadServerFromSettingsFile(dir string) (*GlobalConfig, bool, error) {
 	var v1Server V1ServerConfig
 	if err := decodeSettingsYAMLNode(serverNode, &v1Server); err != nil {
 		return nil, true, formatServerDecodeError(settingsPath, serverNode)
+	}
+	if err := ValidateV1MCPConfig(v1Server.MCP); err != nil {
+		return nil, true, fmt.Errorf("invalid settings in %s: %w", settingsPath, err)
 	}
 
 	var raw map[string]interface{}

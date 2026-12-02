@@ -60,7 +60,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
@@ -72,6 +75,12 @@ const (
 	DefaultTimeout              = 10 * time.Second
 	DefaultConnectTimeout       = 5 * time.Second
 	DefaultMaxRedirects         = 3
+
+	// systemIdleConnTimeout caps how long an idle NetworkSystem keep-alive
+	// connection stays open when a caller does not invoke CloseIdleConnections.
+	// 15 s covers multi-file fetches within one operation while limiting FD and
+	// goroutine linger for per-operation Fetchers.
+	systemIdleConnTimeout = 15 * time.Second
 )
 
 // Reason classifies why a fetch failed. It is for server-side logs only.
@@ -200,6 +209,12 @@ type Fetcher struct {
 	cfg      Config
 	resolver Resolver
 
+	// Lazily initialized shared transport for NetworkSystem mode so sequential
+	// and parallel calls reuse TCP/TLS connections. NetworkVetted never uses
+	// this field and keeps a per-hop IP-pinned transport with DisableKeepAlives.
+	systemTransportOnce sync.Once
+	systemTransport     atomic.Pointer[http.Transport]
+
 	// Test seams, unexported so production code cannot relax them. In
 	// production denied is isDenied, port is "443" and rootCAs is nil (the
 	// system roots).
@@ -231,6 +246,21 @@ func New(cfg Config) *Fetcher {
 		denied:   isDenied,
 		port:     "443",
 	}
+}
+
+// NetworkMode returns the Fetcher's configured NetworkMode (NetworkVetted or
+// NetworkSystem).
+func (f *Fetcher) NetworkMode() NetworkMode { return f.cfg.Network }
+
+// RedirectsDisabled reports whether HTTP redirects are refused on this Fetcher.
+func (f *Fetcher) RedirectsDisabled() bool { return f.cfg.DisableRedirects }
+
+// AllowedHosts returns a copy of the Fetcher's configured host allowlist.
+func (f *Fetcher) AllowedHosts() []string {
+	if len(f.cfg.AllowedHosts) == 0 {
+		return nil
+	}
+	return append([]string(nil), f.cfg.AllowedHosts...)
 }
 
 // fetchMode selects how a successful response body is read.
@@ -370,6 +400,11 @@ var allowlistedResponseHeaders = []string{
 	"X-RateLimit-Reset",
 	"X-RateLimit-Used",
 	"X-RateLimit-Resource",
+	"RateLimit-Limit",
+	"RateLimit-Remaining",
+	"RateLimit-Reset",
+	"Link",
+	"X-Next-Page",
 	"X-GitHub-SSO",
 	"Content-Type",
 	"Content-Length",
@@ -455,17 +490,18 @@ func (f *Fetcher) fetch(ctx context.Context, rawURL string, mode fetchMode, auth
 // non-redirect *http.Response and its URL string.
 func (f *Fetcher) doFollow(ctx context.Context, rawURL string, mode fetchMode, authorization string, reqHeader http.Header) (*http.Response, string, error) {
 	current := rawURL
-	authHost := ""
+	authOrigin := ""
 	for hop := 0; ; hop++ {
 		u, err := f.checkURL(current)
 		if err != nil {
 			return nil, current, hideDetail(err, current)
 		}
+		origin := f.canonicalOrigin(u)
 		if hop == 0 {
-			authHost = u.Hostname()
+			authOrigin = origin
 		}
 		hopAuth := ""
-		if strings.EqualFold(u.Hostname(), authHost) {
+		if origin == authOrigin {
 			hopAuth = authorization
 		}
 		var resp *http.Response
@@ -567,6 +603,23 @@ func (f *Fetcher) checkURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// canonicalOrigin returns the normalized host:port for u so that hop-0
+// Authorization is never sent across a host or port change in either
+// NetworkVetted or NetworkSystem mode. An omitted port defaults to f.port in
+// NetworkVetted mode ("443" in production) and "443" in NetworkSystem mode.
+func (f *Fetcher) canonicalOrigin(u *url.URL) string {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	port := u.Port()
+	if port == "" {
+		if f.cfg.Network == NetworkVetted && f.port != "" {
+			port = f.port
+		} else {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // hostAllowed reports whether host is in Config.AllowedHosts.
 func (f *Fetcher) hostAllowed(host string) bool {
 	host = strings.TrimSuffix(host, ".")
@@ -636,6 +689,49 @@ func (f *Fetcher) vet(ctx context.Context, host, shownHost string) (netip.Addr, 
 	return addrs[0].Unmap(), nil
 }
 
+// DialTCP opens a TCP connection to host:port using the Fetcher's network mode.
+// In NetworkVetted mode it validates the host, resolves DNS once, rejects any
+// denied address (loopback, private, link-local, metadata) with
+// ReasonDeniedAddress, and dials the vetted IP directly so DNS rebinding cannot
+// bypass the denylist. In NetworkSystem mode it dials host:port directly.
+func (f *Fetcher) DialTCP(ctx context.Context, host string, port int) (net.Conn, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, fail(ReasonBadURL, "host is required")
+	}
+	if port < 1 || port > 65535 {
+		return nil, fail(ReasonBadURL, "invalid port %d", port)
+	}
+	dialer := &net.Dialer{Timeout: f.cfg.ConnectTimeout}
+	portStr := strconv.Itoa(port)
+	if f.cfg.Network == NetworkSystem {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, portStr))
+		if err != nil {
+			if expired(ctx) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, fail(ReasonTimeout, "dial %s: %v", host, err)
+			}
+			return nil, fail(ReasonConnect, "dial %s: %v", host, err)
+		}
+		return conn, nil
+	}
+	// NetworkVetted: accept either a literal IP (checked by vet) or a plausible DNS name.
+	if _, err := netip.ParseAddr(host); err != nil && !plausibleDNSName(host) {
+		return nil, fail(ReasonHost, "invalid host %q", host)
+	}
+	addr, err := f.vet(ctx, host, host)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), portStr))
+	if err != nil {
+		if expired(ctx) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, fail(ReasonTimeout, "dial %s: %v", host, err)
+		}
+		return nil, fail(ReasonConnect, "dial %s: %v", host, err)
+	}
+	return conn, nil
+}
+
 // get sends one request to addr, the vetted address of u's host. The
 // transport dials that address only and verifies TLS against u's host.
 // authorization, when non-empty, is sent as the Authorization header.
@@ -663,33 +759,63 @@ func (f *Fetcher) get(ctx context.Context, u *url.URL, addr netip.Addr, mode fet
 	return f.sendRequest(ctx, transport, u, target, mode, authorization, reqHeader)
 }
 
-// getSystem sends one request using a clone of http.DefaultTransport (honouring
-// HTTPS_PROXY and without the IP denylist).
+// getSystemTransport lazily initializes and returns the shared *http.Transport
+// used by NetworkSystem requests. Reusing one transport per Fetcher keeps
+// TCP/TLS connections alive across sequential and parallel fetches while
+// preserving HTTPS_PROXY, TLS >= 1.2, DisableCompression, and header limits.
+func (f *Fetcher) getSystemTransport() *http.Transport {
+	f.systemTransportOnce.Do(func() {
+		var transport *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			transport = dt.Clone()
+		} else {
+			transport = &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+			}
+		}
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+			if transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+				transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+			}
+		}
+		if f.rootCAs != nil {
+			transport.TLSClientConfig.RootCAs = f.rootCAs
+		}
+		transport.TLSHandshakeTimeout = f.cfg.ConnectTimeout
+		transport.DisableKeepAlives = false
+		transport.DisableCompression = true
+		transport.MaxResponseHeaderBytes = 64 << 10
+		if transport.MaxIdleConns == 0 || transport.MaxIdleConns > 32 {
+			transport.MaxIdleConns = 32
+		}
+		if transport.MaxIdleConnsPerHost < 8 {
+			transport.MaxIdleConnsPerHost = 8
+		}
+		if transport.IdleConnTimeout == 0 || transport.IdleConnTimeout > systemIdleConnTimeout {
+			transport.IdleConnTimeout = systemIdleConnTimeout
+		}
+		f.systemTransport.Store(transport)
+	})
+	return f.systemTransport.Load()
+}
+
+// CloseIdleConnections closes any idle keep-alive connections held by this
+// Fetcher's NetworkSystem transport. It is safe for concurrent use, does not
+// interrupt active requests, and is a no-op in NetworkVetted mode or before
+// any NetworkSystem request has been made.
+func (f *Fetcher) CloseIdleConnections() {
+	if t := f.systemTransport.Load(); t != nil {
+		t.CloseIdleConnections()
+	}
+}
+
+// getSystem sends one request using the Fetcher's shared clone of
+// http.DefaultTransport (honouring HTTPS_PROXY and without the IP denylist).
 func (f *Fetcher) getSystem(ctx context.Context, u *url.URL, mode fetchMode, authorization string, reqHeader http.Header) (*http.Response, error) {
-	var transport *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		transport = dt.Clone()
-	} else {
-		transport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-		}
-	}
-	if transport.TLSClientConfig == nil {
-		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	} else {
-		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		if transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
-			transport.TLSClientConfig.MinVersion = tls.VersionTLS12
-		}
-	}
-	if f.rootCAs != nil {
-		transport.TLSClientConfig.RootCAs = f.rootCAs
-	}
-	transport.TLSHandshakeTimeout = f.cfg.ConnectTimeout
-	transport.DisableKeepAlives = true
-	transport.DisableCompression = true
-	transport.MaxResponseHeaderBytes = 64 << 10
-	return f.sendRequest(ctx, transport, u, u.Host, mode, authorization, reqHeader)
+	return f.sendRequest(ctx, f.getSystemTransport(), u, u.Host, mode, authorization, reqHeader)
 }
 
 func (f *Fetcher) sendRequest(ctx context.Context, transport *http.Transport, u *url.URL, target string, mode fetchMode, authorization string, reqHeader http.Header) (*http.Response, error) {

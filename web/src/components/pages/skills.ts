@@ -21,6 +21,7 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
+import { syncSingleSelectMenuChecked, type SlCheckboxMenuItem } from '../../utils/menu-checkbox.js';
 import { customElement, property, state } from 'lit/decorators.js';
 
 import type { PageData, Skill, SkillScope, Capabilities } from '../../shared/types.js';
@@ -587,16 +588,25 @@ export class ScionPageSkills extends LitElement {
                   Sort: ${this.sortField}
                 </sl-button>
                 <sl-menu
-                  @sl-select=${(e: CustomEvent<{ item: { value: string } }>) =>
-                    this.toggleSort(e.detail.item.value as SkillSortField)}
+                  @sl-select=${(e: CustomEvent<{ item: SlCheckboxMenuItem }>) => {
+                    const value = e.detail.item.value as SkillSortField;
+                    this.toggleSort(value);
+                    syncSingleSelectMenuChecked(e.detail.item, this.sortField === value);
+                  }}
                 >
-                  <sl-menu-item value="name" ?checked=${this.sortField === 'name'}
+                  <sl-menu-item type="checkbox" value="name" ?checked=${this.sortField === 'name'}
                     >Name</sl-menu-item
                   >
-                  <sl-menu-item value="created" ?checked=${this.sortField === 'created'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="created"
+                    ?checked=${this.sortField === 'created'}
                     >Created</sl-menu-item
                   >
-                  <sl-menu-item value="updated" ?checked=${this.sortField === 'updated'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="updated"
+                    ?checked=${this.sortField === 'updated'}
                     >Updated</sl-menu-item
                   >
                 </sl-menu>
@@ -681,7 +691,7 @@ export class ScionPageSkills extends LitElement {
   private renderEmptyState() {
     return html`
       <div class="empty-state">
-        <sl-icon name="lightning-charge"></sl-icon>
+        <sl-icon name="book"></sl-icon>
         <h2>No Skills Found</h2>
         <p>
           Skills are reusable capabilities for
@@ -717,7 +727,7 @@ export class ScionPageSkills extends LitElement {
         <div class="skill-header">
           <div>
             <h3 class="resource-name">
-              <sl-icon name="lightning-charge"></sl-icon>
+              <sl-icon name="book"></sl-icon>
               <span>${skill.name}</span>
             </h3>
             <div class="skill-meta">
@@ -782,7 +792,7 @@ export class ScionPageSkills extends LitElement {
       >
         <td>
           <span class="name-cell">
-            <sl-icon name="lightning-charge"></sl-icon>
+            <sl-icon name="book"></sl-icon>
             <a href="/skills/${skill.id}">${skill.name}</a>
           </span>
         </td>

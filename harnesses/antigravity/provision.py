@@ -20,7 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -49,16 +49,93 @@ AGY_MCP_MAPPING: dict[str, Any] = {
     },
 }
 
-def _get_agy_version() -> tuple[int, ...] | None:
-    """Parse AGY CLI version into a comparable tuple, e.g. (1, 1, 10)."""
+AGY_MIN_VERTEX_VERSION = (1, 1, 10)
+# Cold page-in of `agy --version` on contended nodes or after a VM stop/start
+# can exceed 5s; 15s leaves half of the 30s provisioner budget (config.yaml)
+# for the rest of provisioning.
+AGY_VERSION_PROBE_TIMEOUT = 15
+# Fail-closed when the version probe times out. Flip to False to warn and
+# continue (fail-open) on timeout.
+AGY_VERSION_FAIL_CLOSED_ON_TIMEOUT = True
+_PROBE_OUTPUT_LIMIT = 120
+
+
+class _AgyVersionProbe(NamedTuple):
+    version: tuple[int, ...] | None
+    status: str  # "ok", "timeout", "not_installed", "unparseable"
+    detail: str
+
+
+def _truncate_single_line(text: str, limit: int = _PROBE_OUTPUT_LIMIT) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) > limit:
+        return collapsed[:limit] + "..."
+    return collapsed
+
+
+def _probe_agy_version(
+    timeout: float = AGY_VERSION_PROBE_TIMEOUT,
+) -> _AgyVersionProbe:
+    """Probe the installed AGY CLI version and classify any failure.
+
+    Logs failure reasons to stderr without emitting environment or secrets.
+    """
     try:
-        out = subprocess.check_output(
-            ["agy", "--version"], text=True, timeout=5
-        ).strip()
-        parts = out.split(".")
-        return tuple(int(p) for p in parts)
-    except (subprocess.SubprocessError, ValueError, OSError):
-        return None
+        proc = subprocess.run(
+            ["agy", "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = f"agy version probe timed out after {timeout:g}s"
+        print(
+            f"antigravity provision: warning: {detail} ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "timeout", detail)
+    except FileNotFoundError as exc:
+        detail = "agy binary not found (not installed)"
+        print(
+            f"antigravity provision: warning: {detail} ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "not_installed", detail)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = f"agy could not be executed ({type(exc).__name__}: {exc})"
+        print(
+            f"antigravity provision: warning: {detail}",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "not_installed", detail)
+
+    if proc.returncode != 0:
+        err_excerpt = _truncate_single_line(proc.stderr or "")
+        suffix = f": {err_excerpt}" if err_excerpt else ""
+        detail = f"agy --version failed with exit code {proc.returncode}{suffix}"
+        print(
+            f"antigravity provision: warning: {detail}",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "not_installed", detail)
+
+    out = (proc.stdout or "").strip()
+    version = scion_harness.parse_semver(out)
+    if version is None:
+        excerpt = _truncate_single_line(out)
+        if excerpt:
+            detail = f"agy --version returned unparseable version output: {excerpt!r}"
+        else:
+            detail = "agy --version returned empty version output"
+        print(
+            f"antigravity provision: warning: {detail}",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "unparseable", detail)
+
+    return _AgyVersionProbe(version, "ok", "")
 
 
 def _resolve_model(ctx: scion_harness.ProvisionContext) -> str:
@@ -72,13 +149,11 @@ def _resolve_model(ctx: scion_harness.ProvisionContext) -> str:
          scion_harness.normalize_model_alias(), rather than passed raw. A
          tier such as "medium" set directly on harness_config (e.g. by an
          older template or an explicit override) is resolved the same way
-         SCION_MODEL would be, instead of leaking into settings.json
-         unresolved.
-      3. AGY_MODEL (operator-set env var fallback).
-      4. harness_config.model_aliases["medium"] (the default tier alias from
+         SCION_MODEL would be, instead of reaching agy unresolved.
+      3. harness_config.model_aliases["medium"] (the default tier alias from
          config.yaml, so updating the alias table changes the default with no
          code change).
-      5. FLASH_MODEL (last-resort fallback when model_aliases is missing or
+      4. FLASH_MODEL (last-resort fallback when model_aliases is missing or
          omits "medium").
     """
     resolved = scion_harness.resolve_model(ctx)
@@ -89,9 +164,6 @@ def _resolve_model(ctx: scion_harness.ProvisionContext) -> str:
     )
     if configured:
         return configured
-    agy_model = os.environ.get("AGY_MODEL", "").strip()
-    if agy_model:
-        return agy_model
     aliases = (
         ctx.harness_config.get("model_aliases")
         if isinstance(ctx.harness_config, dict)
@@ -217,11 +289,21 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
 
     if method == "vertex-ai":
         # vertex-ai is now the ADC path: validate version and wire ADC environment.
-        ver = _get_agy_version()
-        if ver is None or ver < (1, 1, 10):
-            ver_str = ".".join(str(v) for v in ver) if ver else "unknown"
+        probe = _probe_agy_version()
+        min_ver_str = scion_harness.format_semver(AGY_MIN_VERTEX_VERSION)
+        if probe.version is not None:
+            if probe.version < AGY_MIN_VERTEX_VERSION:
+                ver_str = ".".join(str(v) for v in probe.version)
+                raise scion_harness.ProvisionError(
+                    f"vertex-ai auth requires AGY CLI >= {min_ver_str}, found {ver_str}"
+                )
+        elif probe.status == "timeout" and not AGY_VERSION_FAIL_CLOSED_ON_TIMEOUT:
+            ctx.warn(
+                f"{probe.detail}; continuing with vertex-ai auth (fail-open on timeout)"
+            )
+        else:
             raise scion_harness.ProvisionError(
-                f"vertex-ai auth requires AGY CLI >= 1.1.10, found {ver_str}"
+                f"vertex-ai auth requires AGY CLI >= {min_ver_str}: {probe.detail}"
             )
         is_adc = True
         env_overlay["AGY_ADC_AUTH"] = "true"
@@ -243,7 +325,12 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
         if location:
             env_overlay["GOOGLE_CLOUD_LOCATION"] = location
 
-        ctx.info(f"vertex-ai ADC auth: AGY version {'.'.join(str(v) for v in ver)}")
+        ver_display = (
+            ".".join(str(v) for v in probe.version)
+            if probe.version is not None
+            else "unknown (probe timed out)"
+        )
+        ctx.info(f"vertex-ai ADC auth: AGY version {ver_display}")
 
     elif method == "api-key":
         api_key_name = resolved.env_key or "GEMINI_API_KEY"
@@ -321,14 +408,15 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
     ctx.info(f"model={model} tier={thinking_tier or '<agy default>'}")
 
     _generate_wrapper_script(
-        ctx.home, has_token, is_enterprise, is_adc=is_adc, thinking_tier=thinking_tier,
+        ctx.home, has_token, is_enterprise, is_adc=is_adc,
+        model=model, thinking_tier=thinking_tier,
         secrets_dir=scion_harness.harness_dir_override(scion_harness.HARNESS_SECRETS_DIR_ENV),
     )
     ctx.write_outputs(resolved, env=env_overlay)
     _copy_instructions(ctx.bundle_dir, ctx.home, instructions_file)
     _generate_hooks_json(ctx.home)
     _prestage_onboarding(
-        ctx.home, enterprise=is_enterprise, model=model,
+        ctx.home, enterprise=is_enterprise,
         thinking_tier=thinking_tier, auth_method=method,
     )
 
@@ -423,6 +511,7 @@ def _generate_hooks_json(home: str) -> None:
 def _generate_wrapper_script(
     home: str, has_token: bool, is_enterprise: bool,
     is_adc: bool = False,
+    model: str = "",
     thinking_tier: str | None = None,
     secrets_dir: str | None = None,
 ) -> None:
@@ -528,6 +617,39 @@ else
 fi
 """
 
+    effort_flag = f" --effort {shlex.quote(thinking_tier)}" if thinking_tier else ""
+    if model:
+        model_block = f"""
+# Default model fallback: pass --model when caller argv omits it (e.g. older
+# brokers or resumed agents). agy's --model accepts model IDs, whereas
+# settings.json "model" only matches display labels (ptone/scion#9679).
+_has_model_flag=false
+_skip_next=false
+for _arg in "$@"; do
+    if [ "$_skip_next" = "true" ]; then
+        _skip_next=false
+        continue
+    fi
+    case "$_arg" in
+        --) break ;;
+        -prompt-interactive|--prompt-interactive) _skip_next=true ;;
+        --model|--model=*|-model|-model=*) _has_model_flag=true; break ;;
+    esac
+done
+_model_args=()
+if [ "$_has_model_flag" = "false" ]; then
+    _model_args=(--model {shlex.quote(model)})
+fi
+
+# Exec AGY with all arguments passed through
+exec agy --dangerously-skip-permissions{effort_flag} "${{_model_args[@]}}" "$@"
+"""
+    else:
+        model_block = f"""
+# Exec AGY with all arguments passed through
+exec agy --dangerously-skip-permissions{effort_flag} "$@"
+"""
+
     script = f"""#!/bin/bash
 # Generated by antigravity provision.py {PROVISION_VERSION}
 set -e
@@ -571,10 +693,7 @@ with open(p, 'w') as f: json.dump(d, f, indent=2); f.write('\\n')
 print('agy-wrapper: marked enterprise onboarding complete', file=sys.stderr)
 "
 fi
-
-# Exec AGY with all arguments passed through
-exec agy --dangerously-skip-permissions{f' --effort {shlex.quote(thinking_tier)}' if thinking_tier else ''} "$@"
-"""
+{model_block}"""
 
     wrapper_path = os.path.join(home, ".scion", "harness", "agy-wrapper.sh")
     os.makedirs(os.path.dirname(wrapper_path), exist_ok=True)
@@ -645,9 +764,12 @@ def _prestage_onboarding(
               os.path.join(cli_dir, "brain")):
         os.makedirs(d, exist_ok=True)
 
-    # settings.json — trusts workspace, marks onboarding complete, sets model.
+    # settings.json — trusts workspace and marks onboarding complete.
     # onboardingComplete lives here (not in cache/onboarding.json) per
-    # observed post-login AGY config state.
+    # observed post-login AGY config state. "model" is intentionally NOT
+    # written here: agy 1.5.18 matches settings.json "model" against display
+    # labels only, whereas model_aliases uses model IDs; models are passed via
+    # --model on argv instead (ptone/scion#9679).
     settings_path = os.path.join(cli_dir, "settings.json")
     settings: dict[str, Any] = {
         "colorScheme": "dark",
@@ -695,9 +817,6 @@ def _prestage_onboarding(
             elif workspace not in trusted_workspaces:
                 trusted_workspaces.append(workspace)
                 changed = True
-    if model and settings.get("model") != model:
-        settings["model"] = model
-        changed = True
     if auth_method == "api-key" and settings.get("modelProvider") != "gemini":
         settings["modelProvider"] = "gemini"
         changed = True

@@ -129,9 +129,10 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/pending-secrets/": "authenticated",
 
 	// ── Usage ──────────────────────────────────────────────────────────
-	"/api/v1/usage/me": "authenticated", // Caller's own quota usage (distinct from /api/v1/me/usage token usage)
-	"/api/v1/me/usage": "authenticated", // Caller's own Track 1 token usage (behind tokenomics.usage_ledger)
-	"/api/v1/usage":    "admin",         // Global Track 1 token usage — hub.metrics.read (behind tokenomics.usage_ledger)
+	"/api/v1/usage/me":         "authenticated", // Caller's own quota usage (distinct from /api/v1/me/usage token usage)
+	"/api/v1/me/usage":         "authenticated", // Caller's own Track 1 token usage (behind tokenomics.usage_ledger)
+	"/api/v1/me/usage/budgets": "authenticated", // Caller's own token budgets (behind tokenomics.usage_ledger + tokenomics.token_budgets)
+	"/api/v1/usage":            "admin",         // Global Track 1 token usage — hub.metrics.read (behind tokenomics.usage_ledger)
 
 	// ── Session metrics ────────────────────────────────────────────────
 	"/api/v1/metrics/session/": "authenticated", // Session metrics (DB-backed)
@@ -173,8 +174,12 @@ var routeAuthzManifest = map[string]string{
 	// ── Profile secret requests roll-up ────────────────────────────────
 	"/api/v1/users/me/secret-requests": "authenticated", // GET: caller's open/resolved secret requests across member projects and DMs; interactive session only
 
+	// ── Profile command requests roll-up ───────────────────────────────
+	"/api/v1/users/me/command-requests": "authenticated", // GET: caller's open/resolved command requests as named approver; interactive session only
+
 	// ── Profile inbox summary ──────────────────────────────────────────
-	"/api/v1/users/me/inbox/summary": "authenticated", // GET: caller's inbox summary across categories; session or UAT with inbox:read
+	"/api/v1/users/me/inbox/summary":   "authenticated", // GET: caller's inbox summary across categories; session or UAT with inbox:read
+	"/api/v1/users/me/messages/stream": "authenticated", // GET (SSE): caller's best-effort inbox message stream; session, UAT (inbox:read + REST conversation scopes), or project visitor (federation.project_visitors); gated by hub.mcp_server
 
 	// ── Hub-scoped injected skills ─────────────────────────────────────
 	"/api/v1/hub/settings/injected-skills": "authenticated", // GET: authenticated (any user), PUT: admin (role check in handler)
@@ -206,6 +211,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/scheduler":                    "admin", // Scheduler status
 	"/api/v1/admin/allow-list":                   "admin", // Allow list management
 	"/api/v1/admin/allow-list/":                  "admin", // Allow list by email
+	"/api/v1/admin/federated-workloads":          "admin", // Federated workload registration
 	"/api/v1/admin/users/invite/bulk":            "admin", // Bulk user invite
 	"/api/v1/admin/users/invite":                 "admin", // User invite
 	"/api/v1/admin/invites":                      "admin", // List invites
@@ -238,7 +244,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/decision-retention":           "admin", // Admin decision retention settings (session only)
 	"/api/v1/admin/system-one/adapters":          "admin", // System One provider adapter capabilities (session only; 404 when hub.system_one is off)
 	"/api/v1/admin/system-one/instances":         "admin", // System One provider instances (session only; 404 when hub.system_one is off)
-	"/api/v1/admin/system-one/instances/":        "admin", // System One provider instance by name and probe (session only; 404 when hub.system_one is off)
+	"/api/v1/admin/system-one/instances/":        "admin", // System One provider instance by name, probe, and allowlisting projects (session only; 404 when hub.system_one is off)
 	"/api/v1/admin/conduit/grant-keys/rotate":    "admin", // POST: rotate the conduit grant signing key; returns kids and timestamps only; 404 when hub.conduit is off
 	"/api/v1/admin/conduit/grant-keys/revoke":    "admin", // POST {kid}: revoke a conduit grant key at once; returns the kid only; 404 when hub.conduit is off
 	"/api/v1/admin/keys/status":                  "admin", // GET: this instance's server key status report (IDs, deadlines, counts; never key material); platform admin only; 404 when server.secret_rotation is off
@@ -252,6 +258,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/roles/export":                 "admin", // Admin roles export
 	"/api/v1/admin/roles/import":                 "admin", // Admin roles import
 	"/api/v1/admin/role-bindings":                "admin", // Admin role bindings
+	"/api/v1/admin/role-bindings/replace":        "admin", // Admin role binding atomic replace
 	"/api/v1/admin/role-bindings/":               "admin", // Admin role binding by ID
 	"/api/v1/admin/permissions":                  "admin", // Admin permissions
 	"/api/v1/admin/access-constraints":           "admin", // Admin access constraints
@@ -277,8 +284,9 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/messages/":             "authenticated", // Message routes
 	"/api/v1/message-channels":      "authenticated", // Message channels
 	"/api/v1/conversations":         "authenticated", // List/create conversations
-	"/api/v1/conversations/":        "authenticated", // Conversation routes (including message attachment download for users, UATs, and agents)
+	"/api/v1/conversations/":        "authenticated", // Conversation routes (GET, DELETE/archive/unarchive behind hub.conversation_lifecycle, messages, watch, default-agent, participants, leave, attachment download)
 	"/api/v1/conversations/resolve": "authenticated", // Resolve a conversation reference
+	"/api/v1/conversations/bulk":    "authenticated", // Bulk archive/delete inactive conversations (behind hub.conversation_lifecycle)
 	"/api/v1/thread-groups":         "authenticated", // List/create thread groups
 	"/api/v1/thread-groups/":        "authenticated", // Thread group routes
 
@@ -358,6 +366,11 @@ var routeAuthzManifest = map[string]string{
 	"GET /api/v1/trigger-presets":                           "authenticated", // List trigger rule preset schemas (stateless; 404 when hub.github_triggers is off)
 	"POST /api/v1/trigger-presets/compile":                  "authenticated", // Compile trigger rule preset form (stateless; 404 when hub.github_triggers is off)
 
+	// ── Jira Cloud integration (method-scoped, gated by hub.jira_integration) ──
+	"GET /api/v1/jira":                        "authenticated", // Get Jira Cloud site config and readiness
+	"PUT /api/v1/jira":                        "authenticated", // Update Jira Cloud site config
+	"POST /api/v1/jira/webhook-secret/rotate": "authenticated", // Rotate Jira Cloud webhook signing secret
+
 	// ── Hub test identities (test_identity.issue; 404 unless enabled) ──
 	"POST /api/v1/test-identities":                     "authenticated", // Issue a test identity
 	"GET /api/v1/test-identities":                      "authenticated", // List test identities
@@ -383,6 +396,9 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/teams/link":           "authenticated", // Teams account linking
 	"/api/v1/teams/link/verify":    "authenticated", // Teams link verification
 	"/api/v1/teams/link/status":    "authenticated", // Teams link status
+	"/api/v1/slack/link":           "authenticated", // Slack account linking
+	"/api/v1/slack/link/verify":    "authenticated", // Slack link verification
+	"/api/v1/slack/link/status":    "authenticated", // Slack link status
 
 	// ── Resource import ────────────────────────────────────────────────
 	"/api/v1/resources/import":   "authenticated", // Resource import (templates + harness-configs)

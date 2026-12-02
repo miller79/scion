@@ -106,9 +106,9 @@ func TestGovernanceDeleteAudit_OneEnvelopeAfterCommit(t *testing.T) {
 	gs, ps, _, s := govTestSetup(t)
 	adminID, created := p6SeedUpdatableConstraint(t, gs, ps, s, "p6-delete-secret-name")
 	deleteSink := &p6DeleteAuditSink{store: s}
-	gs.deleteAuditSink = deleteSink
+	gs.SetDeleteAuditSink(deleteSink)
 	createSink := auditevent.NewCaptureSink()
-	gs.auditSink = createSink
+	gs.SetAuditSink(createSink)
 
 	result, err := p6CommitDelete(t, p6OperationContext(t, "request-p6-delete"), gs, ps, created, pvTestActor(adminID))
 	require.NoError(t, err)
@@ -161,9 +161,9 @@ func TestGovernanceDeleteAudit_SinkFailurePreservesCommit(t *testing.T) {
 	adminID, created := p6SeedUpdatableConstraint(t, gs, ps, s, "p6-delete-sink-failure")
 	const secretCanary = "SECRET-DELETE-SINK-CANARY-2404"
 	deleteSink := &p6DeleteAuditSink{store: s, err: errors.New(secretCanary)}
-	gs.deleteAuditSink = deleteSink
+	gs.SetDeleteAuditSink(deleteSink)
 	logCapture := &capturingHandler{}
-	gs.logger = slog.New(logCapture)
+	gs.SetLogger(slog.New(logCapture))
 
 	result, err := p6CommitDelete(t, p6OperationContext(t, "request-p6-delete-sink"), gs, ps, created, pvTestActor(adminID))
 	require.NoError(t, err, "a sink failure never fails or compensates the committed delete")
@@ -199,9 +199,9 @@ func TestGovernanceDeleteAudit_BuildFailurePreservesCommit(t *testing.T) {
 	gs, ps, _, s := govTestSetup(t)
 	adminID, created := p6SeedUpdatableConstraint(t, gs, ps, s, "p6-delete-build-failure")
 	deleteSink := &p6DeleteAuditSink{store: s}
-	gs.deleteAuditSink = deleteSink
+	gs.SetDeleteAuditSink(deleteSink)
 	logCapture := &capturingHandler{}
-	gs.logger = slog.New(logCapture)
+	gs.SetLogger(slog.New(logCapture))
 	// A malformed trusted correlation passes preview validation and
 	// authorization but fails envelope validation in the post-commit build.
 	ctx := auditevent.ContextWithOperation(context.Background(), auditevent.AuditOperationContext{CorrelationID: "bad\ncorrelation"})
@@ -235,10 +235,10 @@ func TestInitBoundaryServices_DeleteSinkUsesSharedAsyncWriter(t *testing.T) {
 	gs := srv.governanceService
 	require.NotNil(t, gs)
 	require.NotNil(t, srv.auditWriter)
-	require.NotNil(t, gs.deleteAuditSink, "initBoundaryServices must inject the delete sink")
-	assert.Same(t, srv.decisionAuditLogger.sink, gs.deleteAuditSink,
+	require.NotNil(t, gs.DeleteAuditSink(), "initBoundaryServices must inject the delete sink")
+	assert.Same(t, srv.decisionAuditLogger.sink, gs.DeleteAuditSink(),
 		"the delete sink is the structured-log sink over s.auditWriter")
-	assert.NotSame(t, gs.auditSink, gs.deleteAuditSink, "CREATE keeps its synchronous sink")
+	assert.NotSame(t, gs.AuditSink(), gs.DeleteAuditSink(), "CREATE keeps its synchronous sink")
 
 	targetID := pvSeedUser(t, s, "p6-prod-sink-target")
 	enqueuedBefore := srv.auditWriter.Snapshot().Enqueued
@@ -338,7 +338,7 @@ func TestAccessConstraintMutationResponses_AuditIDIsUUID(t *testing.T) {
 	// the audit request ref (a test server has no request logger by default).
 	srv.SetRequestLogger(slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	deleteSink := &p6DeleteAuditSink{store: s}
-	srv.governanceService.deleteAuditSink = deleteSink
+	srv.governanceService.SetDeleteAuditSink(deleteSink)
 	targetID := pvSeedUser(t, s, "p6-http-target")
 	draft := func(permissions []string) map[string]any {
 		return map[string]any{
@@ -438,6 +438,80 @@ func TestAccessConstraintMutationResponses_AuditIDIsUUID(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, gone.Code, "body: %s", gone.Body.String())
 }
 
+// TestAccessConstraintClientTagPropagation verifies that X-Scion-Client is
+// sanitised and propagated into AuditRequest.Client for both
+// createAccessConstraint (access_boundary/create) and deleteAccessConstraint
+// (access_boundary/delete).
+func TestAccessConstraintClientTagPropagation(t *testing.T) {
+	srv, s := b7TestServer(t)
+	srv.SetRequestLogger(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	createSink := &p6DeleteAuditSink{store: s}
+	deleteSink := &p6DeleteAuditSink{store: s}
+	srv.governanceService.SetAuditSink(createSink)
+	srv.governanceService.SetDeleteAuditSink(deleteSink)
+
+	targetID := pvSeedUser(t, s, "client-tag-ac-target")
+	draft := map[string]any{
+		"name":    "client-tag-boundary",
+		"purpose": "verify client tag on create and delete audit events",
+		"subject": map[string]any{
+			"kind":          "principal",
+			"principalType": "user",
+			"principalId":   targetID,
+		},
+		"scope":              map[string]any{"type": "system"},
+		"maximumPermissions": []string{"agent.read"},
+	}
+
+	previewToken := func(body map[string]any) string {
+		t.Helper()
+		resp := doRequest(t, srv, http.MethodPost, "/api/v1/admin/access-constraint-previews", body)
+		require.Equal(t, http.StatusOK, resp.Code, "preview: %s", resp.Body.String())
+		var preview PreviewResult
+		require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &preview))
+		require.NotEmpty(t, preview.PreviewToken)
+		return preview.PreviewToken
+	}
+
+	// 1. CREATE with clean X-Scion-Client: mcp.
+	createBody := map[string]any{
+		"name":               draft["name"],
+		"purpose":            draft["purpose"],
+		"subject":            draft["subject"],
+		"scope":              draft["scope"],
+		"maximumPermissions": draft["maximumPermissions"],
+		"previewToken":       previewToken(map[string]any{"operation": "create", "draft": draft}),
+	}
+	createResp := doRequestHeaders(t, srv, http.MethodPost, "/api/v1/admin/access-constraints", createBody,
+		map[string]string{logging.HeaderScionClient: "mcp"})
+	require.Equal(t, http.StatusCreated, createResp.Code, "create: %s", createResp.Body.String())
+	var created mutationResponse
+	require.NoError(t, json.Unmarshal(createResp.Body.Bytes(), &created))
+
+	require.Equal(t, 1, createSink.calls)
+	require.NotNil(t, createSink.events[0].Request)
+	assert.Equal(t, "mcp", createSink.events[0].Request.Client)
+
+	// 2. DELETE with hostile X-Scion-Client value -> sanitised and bounded.
+	deleteToken := previewToken(map[string]any{
+		"operation":    "delete",
+		"constraintId": created.ID,
+		"baseRevision": created.Revision,
+	})
+	hostile := "mcp\r\n{\"evil\":1}\x00" + strings.Repeat("z", logging.MaxClientTagBytes+20)
+	deleteResp := doRequestHeaders(t, srv, http.MethodDelete, "/api/v1/admin/access-constraints/"+created.ID, nil,
+		map[string]string{
+			"X-Preview-Token":         deleteToken,
+			logging.HeaderScionClient: hostile,
+		})
+	require.Equal(t, http.StatusOK, deleteResp.Code, "delete: %s", deleteResp.Body.String())
+
+	require.Equal(t, 1, deleteSink.calls)
+	require.NotNil(t, deleteSink.events[0].Request)
+	assert.Equal(t, logging.SanitizeClientTag(hostile), deleteSink.events[0].Request.Client)
+	assert.LessOrEqual(t, len(deleteSink.events[0].Request.Client), logging.MaxClientTagBytes)
+}
+
 // ---------------------------------------------------------------------------
 // FU-4 (ptone/scion#5852): atomic DELETE revision check under concurrent writes
 // ---------------------------------------------------------------------------
@@ -479,10 +553,10 @@ func TestGovernanceDelete_ConcurrentUpdateBetweenPreviewAndDeleteReturnsStale(t 
 		reachedDelete: make(chan struct{}),
 		releaseDelete: make(chan struct{}),
 	}
-	raceGS := NewGovernanceService(raceStore, ps, authz, gs.logger)
-	raceGS.nowFunc = gs.nowFunc
+	raceGS := NewGovernanceService(raceStore, ps, newAccessConstraintPermissionSource(authz), gs.Logger())
+	raceGS.SetNowFunc(gs.NowFunc())
 	deleteSink := &p6DeleteAuditSink{store: realStore}
-	raceGS.deleteAuditSink = deleteSink
+	raceGS.SetDeleteAuditSink(deleteSink)
 
 	actor := pvTestActor(adminID)
 	preview, err := ps.GeneratePreview(context.Background(), PreviewRequest{
@@ -570,8 +644,8 @@ func TestGovernanceDelete_ConcurrentUpdateHTTP409AndConcurrentDeleteHTTP404(t *t
 			releaseDelete: make(chan struct{}),
 		}
 		deleteSink := &p6DeleteAuditSink{store: realStore}
-		raceGS := NewGovernanceService(raceStore, srv.previewService, srv.authzService, srv.governanceService.logger)
-		raceGS.deleteAuditSink = deleteSink
+		raceGS := NewGovernanceService(raceStore, srv.previewService, newAccessConstraintPermissionSource(srv.authzService), srv.governanceService.Logger())
+		raceGS.SetDeleteAuditSink(deleteSink)
 		srv.governanceService = raceGS
 
 		previewResp := doRequest(t, srv, http.MethodPost, "/api/v1/admin/access-constraint-previews", map[string]any{
@@ -635,8 +709,8 @@ func TestGovernanceDelete_ConcurrentUpdateHTTP409AndConcurrentDeleteHTTP404(t *t
 			releaseDelete: make(chan struct{}),
 		}
 		deleteSink := &p6DeleteAuditSink{store: realStore}
-		raceGS := NewGovernanceService(raceStore, srv.previewService, srv.authzService, srv.governanceService.logger)
-		raceGS.deleteAuditSink = deleteSink
+		raceGS := NewGovernanceService(raceStore, srv.previewService, newAccessConstraintPermissionSource(srv.authzService), srv.governanceService.Logger())
+		raceGS.SetDeleteAuditSink(deleteSink)
 		srv.governanceService = raceGS
 
 		previewResp := doRequest(t, srv, http.MethodPost, "/api/v1/admin/access-constraint-previews", map[string]any{

@@ -127,6 +127,10 @@ type FireRequest struct {
 	// and project live-agent caps in Stage 2 §7.4). Returning a non-empty
 	// skipReason with err == nil skips the fire without counting an error.
 	BeforeFire func(ctx context.Context) (skipReason string, err error)
+	// NoWake suppresses all wake paths (both explicit payload wake and
+	// auto-wake of hub-suspended agents), used by hub-authored failure
+	// notifications (Stage 2 §10).
+	NoWake bool
 }
 
 // FireStatus is the terminal outcome classification of a fire.
@@ -152,7 +156,10 @@ type FireOutcome struct {
 	Error         string // generic text for the history row; "" when fired
 	ResultRef     string // message id, created agent id, or exec run id
 	TargetAgentID string // optional created/targeted agent UUID (trigger_fires.target_agent_id)
-	// AfterRecord runs after the caller has persisted the fire outcome.
+	// AfterRecord runs after the caller has persisted the fire outcome (and its
+	// own audit and notification bookkeeping). It executes on the drainer's
+	// queue-item context, so any hook that performs network or blocking work
+	// must bound itself with its own timeout.
 	AfterRecord func(ctx context.Context)
 	// Detached indicates that the action owns the fire's terminal outcome write
 	// (for example, an admitted scheduled exec run recorded by its tracker or

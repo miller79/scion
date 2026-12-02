@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -106,11 +107,13 @@ type Layer1Snapshot struct {
 	AuthorizedDomains []string
 
 	// Lifecycle
-	AutoSuspendStalled  bool
-	StalledThreshold    string // DB-backed snapshots only (see type comment)
-	AutoSuspendIdle     bool
-	IdleSuspendAfter    string // DB-backed snapshots only (see type comment)
-	SoftDeleteRetention string // DB-backed snapshots only (see type comment); "" = startup value
+	AutoSuspendStalled            bool
+	StalledThreshold              string // DB-backed snapshots only (see type comment)
+	AutoSuspendIdle               bool
+	IdleSuspendAfter              string // DB-backed snapshots only (see type comment)
+	BackgroundLivenessCapLocal    string // DB-backed snapshots only (see type comment)
+	BackgroundLivenessCapReserved string // DB-backed snapshots only (see type comment)
+	SoftDeleteRetention           string // DB-backed snapshots only (see type comment); "" = startup value
 	// SoftDeleteRetainFiles is nil when unset; ApplySnapshot then uses the
 	// startup value. DB-backed snapshots only (see type comment).
 	SoftDeleteRetainFiles *bool
@@ -139,10 +142,11 @@ type Layer1Snapshot struct {
 	HasMaintenanceRow bool
 
 	// Telemetry
-	TelemetryEnabled         *bool
-	TelemetryEnforced        bool
-	TelemetryEnforcedInvalid bool
-	TelemetryConfig          *config.V1TelemetryConfig
+	TelemetryEnabled             *bool
+	TelemetryEnforced            bool
+	TelemetryEnforcedInvalid     bool
+	TrajectoryAllowProjectOptOut *bool
+	TelemetryConfig              *config.V1TelemetryConfig
 
 	// Auto-expose ports
 	AutoExposePortsEnabled *bool
@@ -163,6 +167,7 @@ type Layer1Snapshot struct {
 
 	// Uploads (uploads section: server.hub.uploads); zero fields mean default.
 	Uploads         config.HubUploadsConfig
+	UploadsSettings opsettings.UploadsSettings
 	UploadsInDB     bool
 	UploadsFromFile bool
 
@@ -228,6 +233,16 @@ type Layer1Snapshot struct {
 	GitHubPrivateKeyPath        string
 	GitHubAppSlug               string
 	GitHubCommandMentionAliases []string
+	GitHubExtraReposPolicy      string
+
+	// Jira Cloud (non-secret fields only)
+	JiraSiteURL         string
+	JiraCloudID         string
+	JiraWebhooksEnabled bool
+	JiraMCPEnabled      bool
+	JiraMCPURL          string
+	JiraAPIBaseURL      string
+	JiraAuthURL         string
 
 	// Notifications
 	NotificationChannels []config.V1NotificationChannelConfig
@@ -586,13 +601,15 @@ func (o *OperationalSettings) refresh(ctx context.Context) (changed []string, re
 	seen := make(map[string]bool, len(rows))
 
 	for _, row := range rows {
-		if row.Section == "_meta" || row.Section == store.HubSettingsRevisionSection {
+		sec := opsettings.SectionByName(row.Section)
+		if sec == nil {
 			continue
 		}
 		seen[row.Section] = true
 
 		prev, exists := o.cache[row.Section]
-		if reset || !exists || prev.Revision != row.Revision {
+		if reset || !exists || prev.Revision != row.Revision ||
+			!bytes.Equal(prev.Value, row.Value) || !prev.UpdatedAt.Equal(row.UpdatedAt) {
 			changed = append(changed, row.Section)
 		}
 		malformed := !json.Valid(row.Value)
@@ -601,7 +618,7 @@ func (o *OperationalSettings) refresh(ctx context.Context) (changed []string, re
 				"section", row.Section,
 				"revision", row.Revision,
 			)
-		} else if sec := opsettings.SectionByName(row.Section); sec != nil && sec.New != nil {
+		} else if sec.New != nil {
 			// Syntactically valid JSON can still be semantically wrong (e.g.
 			// {"cross_project_messaging_enabled":"yes"} — valid JSON, but "yes"
 			// does not unmarshal into *bool). Detect at ingest so the failure
@@ -762,13 +779,18 @@ func (o *OperationalSettings) Snapshot() Layer1Snapshot {
 			if json.Unmarshal(rawTel, &probe) == nil && probe.Enforced {
 				snap.TelemetryEnforcedInvalid = true
 			}
-		} else if resolved, err := ts.Resolve(); err != nil {
-			slog.Error("operational settings: ignoring invalid telemetry.enforced in DB row", "error", err)
-			if ts.Enforced {
-				snap.TelemetryEnforcedInvalid = true
-			}
 		} else {
-			snap.TelemetryEnforced = resolved.Enforced
+			if ts.Trajectory != nil {
+				snap.TrajectoryAllowProjectOptOut = copyBoolPtr(ts.Trajectory.AllowProjectOptOut)
+			}
+			if resolved, err := ts.Resolve(); err != nil {
+				slog.Error("operational settings: ignoring invalid telemetry.enforced in DB row", "error", err)
+				if ts.Enforced {
+					snap.TelemetryEnforcedInvalid = true
+				}
+			} else {
+				snap.TelemetryEnforced = resolved.Enforced
+			}
 		}
 	}
 	_, snap.BrandingInDB = dbSections[opsettings.BrandingSectionName]
@@ -1370,6 +1392,8 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	snap.StalledThreshold = k.String("server.hub.stalled_threshold")
 	snap.AutoSuspendIdle = k.Bool("server.hub.auto_suspend_idle")
 	snap.IdleSuspendAfter = k.String("server.hub.idle_suspend_after")
+	snap.BackgroundLivenessCapLocal = k.String("server.hub.background_liveness_cap_local")
+	snap.BackgroundLivenessCapReserved = k.String("server.hub.background_liveness_cap_reserved")
 	snap.SoftDeleteRetention = k.String("server.hub.soft_delete_retention")
 	if k.Exists("server.hub.soft_delete_retain_files") {
 		v := k.Bool("server.hub.soft_delete_retain_files")
@@ -1418,6 +1442,28 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	}
 	if k.Exists(config.HubUploadsMaxWorkspaceFileSizeKey) {
 		snap.Uploads.MaxWorkspaceFileSize = k.Int64(config.HubUploadsMaxWorkspaceFileSizeKey)
+	}
+	if k.Exists(config.HubUploadsChunkBytesKey) {
+		v := k.Int64(config.HubUploadsChunkBytesKey)
+		snap.UploadsSettings.ChunkBytes = &v
+	}
+	if k.Exists(config.HubUploadsSessionIdleTTLKey) {
+		snap.UploadsSettings.SessionIdleTTL = k.String(config.HubUploadsSessionIdleTTLKey)
+	}
+	if k.Exists(config.HubUploadsSessionMaxLifetimeKey) {
+		snap.UploadsSettings.SessionMaxLifetime = k.String(config.HubUploadsSessionMaxLifetimeKey)
+	}
+	if k.Exists(config.HubUploadsMaxSessionsPerUserKey) {
+		v := k.Int(config.HubUploadsMaxSessionsPerUserKey)
+		snap.UploadsSettings.MaxSessionsPerUser = &v
+	}
+	if k.Exists(config.HubUploadsMaxPendingBytesPerUserKey) {
+		v := k.Int64(config.HubUploadsMaxPendingBytesPerUserKey)
+		snap.UploadsSettings.MaxPendingBytesPerUser = &v
+	}
+	if k.Exists(config.HubUploadsMaxPendingBytesHubKey) {
+		v := k.Int64(config.HubUploadsMaxPendingBytesHubKey)
+		snap.UploadsSettings.MaxPendingBytesHub = &v
 	}
 
 	// Branding
@@ -1512,6 +1558,16 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	snap.GitHubPrivateKeyPath = k.String("server.github_app.private_key_path")
 	snap.GitHubAppSlug = k.String("server.github_app.app_slug")
 	snap.GitHubCommandMentionAliases = k.Strings("server.github_app.command_mention_aliases")
+	snap.GitHubExtraReposPolicy = k.String("server.github_app.extra_repos_policy")
+
+	// Jira Cloud
+	snap.JiraSiteURL = k.String("server.jira.site_url")
+	snap.JiraCloudID = k.String("server.jira.cloud_id")
+	snap.JiraWebhooksEnabled = k.Bool("server.jira.webhooks_enabled")
+	snap.JiraMCPEnabled = k.Bool("server.jira.mcp_enabled")
+	snap.JiraMCPURL = k.String("server.jira.mcp_url")
+	snap.JiraAPIBaseURL = k.String("server.jira.api_base_url")
+	snap.JiraAuthURL = k.String("server.jira.auth_url")
 
 	// Notifications
 	if k.Exists("server.notification_channels") {
@@ -1634,6 +1690,16 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 	snap.GitHubPrivateKeyPath = gc.GitHubApp.PrivateKeyPath
 	snap.GitHubAppSlug = gc.GitHubApp.AppSlug
 	snap.GitHubCommandMentionAliases = slices.Clone(gc.GitHubApp.CommandMentionAliases)
+	snap.GitHubExtraReposPolicy = gc.GitHubApp.ExtraReposPolicy
+
+	// Jira Cloud (non-secret)
+	snap.JiraSiteURL = gc.Jira.SiteURL
+	snap.JiraCloudID = gc.Jira.CloudID
+	snap.JiraWebhooksEnabled = gc.Jira.WebhooksEnabled
+	snap.JiraMCPEnabled = gc.Jira.MCPEnabled
+	snap.JiraMCPURL = gc.Jira.MCPURL
+	snap.JiraAPIBaseURL = gc.Jira.APIBaseURL
+	snap.JiraAuthURL = gc.Jira.AuthURL
 
 	// Project defaults — read from settings.yaml project_defaults section
 	snap.DefaultScratchpad = gc.DefaultScratchpad
@@ -1846,6 +1912,14 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, "telemetry_enforced")
 	}
 	s.config.TelemetryEnforced = telemetryEnforced
+	trajectoryAllowOptOut := copyBoolPtr(s.config.TrajectoryAllowProjectOptOut)
+	if snap.FromOperationalSettings {
+		trajectoryAllowOptOut = copyBoolPtr(snap.TrajectoryAllowProjectOptOut)
+	}
+	if !boolPtrEqual(s.config.TrajectoryAllowProjectOptOut, trajectoryAllowOptOut) {
+		applied = append(applied, "telemetry_trajectory_allow_project_opt_out")
+	}
+	s.config.TrajectoryAllowProjectOptOut = trajectoryAllowOptOut
 	telemetryConfig := s.config.TelemetryConfig
 	if snap.TelemetryConfig != nil {
 		telemetryConfig = config.ConvertV1TelemetryToAPI(snap.TelemetryConfig)
@@ -1973,6 +2047,30 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		}
 	}
 
+	// Background liveness caps (local & reserved runtimes; "0s" disables)
+	if snap.BackgroundLivenessCapLocal != "" {
+		if d, err := time.ParseDuration(snap.BackgroundLivenessCapLocal); err == nil && d >= 0 {
+			if s.config.BackgroundLivenessCapLocal == nil || *s.config.BackgroundLivenessCapLocal != d {
+				applied = append(applied, "background_liveness_cap_local")
+			}
+			v := d
+			s.config.BackgroundLivenessCapLocal = &v
+		} else {
+			slog.Warn("invalid background_liveness_cap_local duration, keeping current value", "value", snap.BackgroundLivenessCapLocal, "error", err)
+		}
+	}
+	if snap.BackgroundLivenessCapReserved != "" {
+		if d, err := time.ParseDuration(snap.BackgroundLivenessCapReserved); err == nil && d >= 0 {
+			if s.config.BackgroundLivenessCapReserved == nil || *s.config.BackgroundLivenessCapReserved != d {
+				applied = append(applied, "background_liveness_cap_reserved")
+			}
+			v := d
+			s.config.BackgroundLivenessCapReserved = &v
+		} else {
+			slog.Warn("invalid background_liveness_cap_reserved duration, keeping current value", "value", snap.BackgroundLivenessCapReserved, "error", err)
+		}
+	}
+
 	// Start claim timing. The base is the startup value, so removing a
 	// setting reverts to it.
 	sc, scWarns := parseStartClaimSettings(s.config.StartClaim, snap.StartClaimLeaseTTL, snap.StartMaxDuration, snap.StartUnconfirmedHold, snap.StartCreateUnconfirmedHold)
@@ -2057,6 +2155,7 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		}
 		gh.AppSlug = snap.GitHubAppSlug
 		gh.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
+		gh.ExtraReposPolicy = snap.GitHubExtraReposPolicy
 	} else {
 		if snap.GitHubAppSlug != "" {
 			gh.AppSlug = snap.GitHubAppSlug
@@ -2064,10 +2163,30 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		if len(snap.GitHubCommandMentionAliases) > 0 {
 			gh.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
 		}
+		if snap.GitHubExtraReposPolicy != "" {
+			gh.ExtraReposPolicy = snap.GitHubExtraReposPolicy
+		}
 	}
 	githubAppChanged := s.setGitHubAppPublicLocked(gh)
 	if githubAppChanged {
 		applied = append(applied, "github_app")
+	}
+
+	// Jira Cloud site config: live-reloaded without restart.
+	jiraNext := JiraServerConfig{
+		SiteURL:         snap.JiraSiteURL,
+		CloudID:         snap.JiraCloudID,
+		WebhooksEnabled: snap.JiraWebhooksEnabled,
+		MCPEnabled:      snap.JiraMCPEnabled,
+		MCPURL:          snap.JiraMCPURL,
+		APIBaseURL:      snap.JiraAPIBaseURL,
+		AuthURL:         snap.JiraAuthURL,
+	}
+	if snap.FromOperationalSettings || jiraNext != (JiraServerConfig{}) {
+		if s.config.JiraConfig != jiraNext {
+			s.config.JiraConfig = jiraNext
+			applied = append(applied, "jira")
+		}
 	}
 
 	// Hub name: the configured value, or when unset the name this replica
@@ -2398,6 +2517,7 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	s.reconcileLifecycleEvents(context.Background())
 	s.reconcileTriggerDrainer(context.Background())
 	s.reconcileUsageLedgerAsync(context.Background())
+	s.reconcileTokenBudgets(context.Background())
 
 	return map[string]interface{}{
 		"applied":          applied,
@@ -2675,6 +2795,31 @@ func (o *OperationalSettings) Artifacts() opsettings.ArtifactsConfig {
 		// check existed) turns remote images off. Say so once per revision.
 		slog.Warn("artifacts settings: remote images are off because a remote image setting is invalid",
 			"problem", cfg.RemoteImagesInvalid, "revision", state.Revision)
+	}
+	return cfg
+}
+
+// Uploads returns the resolved resumable chunked upload settings (the
+// "uploads" section, ptone/scion#8654 §3.11). It returns
+// opsettings.DefaultUploadsConfig when the section is absent, and
+// opsettings.MalformedUploadsConfig (compiled defaults with Malformed=true)
+// when the stored document is unreadable or invalid.
+//
+// Hot-reloadable: reads from the DB-backed cache on every request.
+func (o *OperationalSettings) Uploads() opsettings.UploadsConfig {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	state, ok := o.cache[opsettings.UploadsSectionName]
+	if !ok {
+		return opsettings.DefaultUploadsConfig()
+	}
+	if state.Malformed {
+		return opsettings.MalformedUploadsConfig()
+	}
+	cfg, err := opsettings.ParseUploadsDoc(state.Value)
+	if err != nil {
+		return opsettings.MalformedUploadsConfig()
 	}
 	return cfg
 }

@@ -125,7 +125,10 @@ func resolveInstallSource(source string) (localPath string, cleanup func(), err 
 		}
 
 		fmt.Printf("Fetching remote source: %s\n", source)
-		cachePath, fetchErr := config.FetchRemoteTemplate(context.Background(), normalized, remoteFetchCredential(normalized))
+		cachePath, fetchErr := config.FetchRemoteTemplateWithOptions(context.Background(), normalized, config.FetchOptions{
+			SCMCredential:   remoteFetchCredential(normalized),
+			PrivateCacheDir: true,
+		})
 		if fetchErr != nil {
 			return "", nil, fmt.Errorf("failed to fetch remote source: %w", fetchErr)
 		}
@@ -147,7 +150,8 @@ func resolveInstallSource(source string) (localPath string, cleanup func(), err 
 }
 
 // normalizeHarnessConfigSourceURL normalizes a user-provided source URL.
-// It prepends https:// for bare hostnames (e.g. "github.com/org/repo/...").
+// It prepends https:// for bare hostnames (e.g. "github.com/org/repo/..." or
+// "gitlab.com/group/project/...").
 func normalizeHarnessConfigSourceURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "file://") {

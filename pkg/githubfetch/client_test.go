@@ -380,7 +380,9 @@ func TestFetchFolder_AnonVsCredAndRedirectAuthStripping(t *testing.T) {
 		}
 		defer func() { _ = root.Close() }()
 
-		res, err := client.FetchFolder(context.Background(), src, Credential{Kind: CredAnonymous}, root, ImportHostedLimits())
+		lim := ImportHostedLimits()
+		lim.RawMaxFiles = -1 // exercise tarball/archive branch
+		res, err := client.FetchFolder(context.Background(), src, Credential{Kind: CredAnonymous}, root, lim)
 		if err != nil {
 			t.Fatalf("FetchFolder anon: %v", err)
 		}
@@ -461,6 +463,9 @@ func TestFetchFolder_AnonVsCredAndRedirectAuthStripping(t *testing.T) {
 		cred := Credential{Token: secretToken, Scope: "secret:test", Kind: CredSecret}
 		src, _ := ParseURL("https://github.com/acme/private/tree/" + sha + "/templates/my-app")
 
+		tarLim := ImportHostedLimits()
+		tarLim.RawMaxFiles = -1 // exercise api.github.com -> codeload tarball redirect path
+
 		// 1. Redirect api.github.com -> codeload.github.com succeeds and strips Authorization.
 		redirectTarget = "https://codeload.github.com/acme/private/legacy.tar.gz?token=short-lived-codeload-secret"
 		ep := DefaultEndpoint()
@@ -476,7 +481,7 @@ func TestFetchFolder_AnonVsCredAndRedirectAuthStripping(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = root.Close() }()
-		_, err = client.FetchFolder(context.Background(), src, cred, root, ImportHostedLimits())
+		_, err = client.FetchFolder(context.Background(), src, cred, root, tarLim)
 		if err != nil {
 			t.Fatalf("codeload redirect FetchFolder: %v", err)
 		}
@@ -491,7 +496,7 @@ func TestFetchFolder_AnonVsCredAndRedirectAuthStripping(t *testing.T) {
 		redirectTarget = "https://sub.api.github.com/evil/tarball"
 		root2, _ := os.OpenRoot(t.TempDir())
 		defer func() { _ = root2.Close() }()
-		_, err = client.FetchFolder(context.Background(), src, cred, root2, ImportHostedLimits())
+		_, err = client.FetchFolder(context.Background(), src, cred, root2, tarLim)
 		var ghe *Error
 		if !errors.As(err, &ghe) || ghe.Kind != KindUnreachable {
 			t.Fatalf("non-allowlisted redirect err = %v, want KindUnreachable", err)
@@ -504,7 +509,7 @@ func TestFetchFolder_AnonVsCredAndRedirectAuthStripping(t *testing.T) {
 		redirectTarget = "http://api.github.com/repos/acme/private/tarball/" + sha
 		root3, _ := os.OpenRoot(t.TempDir())
 		defer func() { _ = root3.Close() }()
-		_, err = client.FetchFolder(context.Background(), src, cred, root3, ImportHostedLimits())
+		_, err = client.FetchFolder(context.Background(), src, cred, root3, tarLim)
 		if !errors.As(err, &ghe) || ghe.Kind != KindUnreachable {
 			t.Fatalf("http downgrade redirect err = %v, want KindUnreachable", err)
 		}
@@ -513,7 +518,7 @@ func TestFetchFolder_AnonVsCredAndRedirectAuthStripping(t *testing.T) {
 		redirectTarget = "https://api.github.com/hop1"
 		root4, _ := os.OpenRoot(t.TempDir())
 		defer func() { _ = root4.Close() }()
-		_, err = client.FetchFolder(context.Background(), src, cred, root4, ImportHostedLimits())
+		_, err = client.FetchFolder(context.Background(), src, cred, root4, tarLim)
 		if !errors.As(err, &ghe) || ghe.Kind != KindUnreachable {
 			t.Fatalf(">3 redirects err = %v, want KindUnreachable", err)
 		}
@@ -721,6 +726,73 @@ func TestExtractTarGz_SecurityAndIntegrity(t *testing.T) {
 			t.Fatalf("got files=%d skipped=%+v, want files=1 ExportIgnored=1", files, skipped)
 		}
 	})
+
+	t.Run("unsafe name and device outside sub-path are skipped; inside sub-path are rejected", func(t *testing.T) {
+		// Outside sub-path: odd filename with backslash and a FIFO outside "t"
+		// must not fail extraction of "t".
+		tarOutside := buildTestTarGz(t, sha, []tarTestEntry{
+			{name: "repo-sha/other/a\\b.txt", body: []byte("weird")},
+			{name: "repo-sha/other/dev", typeflag: tar.TypeFifo},
+			{name: "repo-sha/t/a.txt", body: content},
+		})
+		dir := t.TempDir()
+		root, _ := os.OpenRoot(dir)
+		files, _, _, err := extractTarGz(bytes.NewReader(tarOutside), "acme/repo", "t", sha, validTree, root, ImportHostedLimits())
+		_ = root.Close()
+		if err != nil {
+			t.Fatalf("unsafe entries outside sub-path should be skipped, got: %v", err)
+		}
+		if files != 1 {
+			t.Fatalf("got files=%d, want 1", files)
+		}
+
+		// Inside sub-path: backslash name must be rejected.
+		tarInsideName := buildTestTarGz(t, sha, []tarTestEntry{
+			{name: "repo-sha/t/a\\b.txt", body: []byte("bad")},
+		})
+		root2, _ := os.OpenRoot(t.TempDir())
+		_, _, _, err = extractTarGz(bytes.NewReader(tarInsideName), "acme/repo", "t", sha, nil, root2, ImportHostedLimits())
+		_ = root2.Close()
+		assertErrorKind(t, err, KindUnsupportedContent)
+
+		// Inside sub-path: traversal segment must be rejected.
+		tarInsideDotDot := buildTestTarGz(t, sha, []tarTestEntry{
+			{name: "repo-sha/t/../escape.txt", body: []byte("bad")},
+		})
+		root3, _ := os.OpenRoot(t.TempDir())
+		_, _, _, err = extractTarGz(bytes.NewReader(tarInsideDotDot), "acme/repo", "t", sha, nil, root3, ImportHostedLimits())
+		_ = root3.Close()
+		assertErrorKind(t, err, KindUnsupportedContent)
+	})
+
+	t.Run("MaxFiles counts regular files only, not directories", func(t *testing.T) {
+		// 1999 regular files spread across 20 directories (2019 total entries)
+		// must succeed under a 2000 MaxFiles cap.
+		entries := make([]tarTestEntry, 0, 2020)
+		for d := 0; d < 20; d++ {
+			entries = append(entries, tarTestEntry{
+				name:     fmt.Sprintf("repo-sha/t/dir-%02d/", d),
+				typeflag: tar.TypeDir,
+			})
+		}
+		for i := 0; i < 1999; i++ {
+			entries = append(entries, tarTestEntry{
+				name: fmt.Sprintf("repo-sha/t/dir-%02d/f-%04d.txt", i%20, i),
+				body: []byte("x"),
+			})
+		}
+		tarData := buildTestTarGz(t, sha, entries)
+		lim := ImportHostedLimits() // MaxFiles = 2000
+		root, _ := os.OpenRoot(t.TempDir())
+		defer func() { _ = root.Close() }()
+		files, _, _, err := extractTarGz(bytes.NewReader(tarData), "acme/repo", "t", sha, nil, root, lim)
+		if err != nil {
+			t.Fatalf("1999 files across 20 dirs under MaxFiles=2000 failed: %v", err)
+		}
+		if files != 1999 {
+			t.Fatalf("files = %d, want 1999", files)
+		}
+	})
 }
 
 func TestListTree_TruncatedAndOversizedFailBeforeDownload(t *testing.T) {
@@ -875,6 +947,8 @@ func TestErrorClassificationAndNoTokenLeak(t *testing.T) {
 		{"403 plain", 403, nil, "forbidden", secretCred, KindForbidden, "denied access"},
 		{"403 rate limit header", 403, map[string]string{"X-RateLimit-Remaining": "0", "Retry-After": "45"}, "", secretCred, KindRateLimited, "rate limit"},
 		{"403 secondary rate limit", 403, nil, "You have exceeded a secondary rate limit", secretCred, KindRateLimited, "rate limit"},
+		{"422 unknown ref", 422, nil, `{"message":"No commit found for SHA: deleted-branch"}`, secretCred, KindNotFound, "not found"},
+		{"422 other", 422, nil, `{"message":"Validation Failed"}`, secretCred, KindUpstream, "HTTP 422"},
 		{"429", 429, map[string]string{"Retry-After": "30"}, "", secretCred, KindRateLimited, "rate limit"},
 	}
 
@@ -1016,6 +1090,7 @@ func TestClient_RetryTransientOnly(t *testing.T) {
 	const sha = "1111111111111111111111111111111111111111"
 	src := Source{Owner: "acme", Repo: "repo", Ref: "main"}
 
+	cred := Credential{Token: "tok-test", Scope: "env:retry-test", Kind: CredEnv}
 	for _, reason := range []remotefetch.Reason{remotefetch.ReasonConnect, remotefetch.ReasonTimeout} {
 		t.Run("retries transient "+string(reason), func(t *testing.T) {
 			attempts := 0
@@ -1027,7 +1102,7 @@ func TestClient_RetryTransientOnly(t *testing.T) {
 				return &Response{Status: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sha + "\n"))}, nil
 			})
 			client := New(Options{Endpoint: DefaultEndpoint(), Doer: doer, Cooldown: NewCooldown(nil), MaxRetries: 1})
-			res, _, err := client.ResolveRef(context.Background(), src, Credential{})
+			res, _, err := client.ResolveRef(context.Background(), src, cred)
 			if err != nil {
 				t.Fatalf("expected retry to succeed, got %v", err)
 			}
@@ -1050,7 +1125,7 @@ func TestClient_RetryTransientOnly(t *testing.T) {
 				return nil, &remotefetch.Error{Reason: reason, Detail: "policy"}
 			})
 			client := New(Options{Endpoint: DefaultEndpoint(), Doer: doer, Cooldown: NewCooldown(nil), MaxRetries: 1})
-			_, _, err := client.ResolveRef(context.Background(), src, Credential{})
+			_, _, err := client.ResolveRef(context.Background(), src, cred)
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -1134,7 +1209,9 @@ func TestFetchFolder_StreamingDoesNotBufferWholeArchive(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	res, err := client.FetchFolder(context.Background(), src, Credential{}, root, ImportHostedLimits())
+	streamLim := ImportHostedLimits()
+	streamLim.RawMaxFiles = -1 // exercise streaming tarball path
+	res, err := client.FetchFolder(context.Background(), src, Credential{}, root, streamLim)
 	if err != nil {
 		t.Fatalf("streaming FetchFolder: %v", err)
 	}
@@ -1149,6 +1226,51 @@ func TestFetchFolder_StreamingDoesNotBufferWholeArchive(t *testing.T) {
 	// TotalAlloc would exceed 48 MiB).
 	if allocDelta > 24<<20 {
 		t.Fatalf("TotalAlloc grew by %d bytes for a %d-byte streamed archive; expected streaming without buffering", allocDelta, payloadSize)
+	}
+}
+
+func TestListTreeShallow_OmitsRecursiveQuery(t *testing.T) {
+	const (
+		commitSHA = "abc1234567890abcdef1234567890abcdef12345"
+		treeSHA   = "fedcba9876543210fedcba9876543210fedcba98"
+	)
+	var gotURLs []string
+	doer := funcDoer(func(_ context.Context, r Request) (*Response, error) {
+		gotURLs = append(gotURLs, r.URL)
+		body, _ := json.Marshal(map[string]any{
+			"sha":       treeSHA,
+			"truncated": false,
+			"tree": []map[string]any{
+				{"path": "scion-agent.yaml", "mode": "100644", "type": "blob", "sha": "1111111111111111111111111111111111111111", "size": 12},
+				{"path": "sub", "mode": "040000", "type": "tree", "sha": "2222222222222222222222222222222222222222"},
+			},
+		})
+		return &Response{Status: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	client := New(Options{Endpoint: DefaultEndpoint(), Doer: doer, Cooldown: NewCooldown(nil)})
+
+	// Subfolder path
+	tree, err := client.ListTreeShallow(context.Background(), Source{Owner: "acme", Repo: "repo", Path: ".scion/templates/my-tmpl"}, commitSHA, Credential{}, Limits{})
+	if err != nil {
+		t.Fatalf("ListTreeShallow subfolder: %v", err)
+	}
+	if tree.TreeSHA != treeSHA {
+		t.Fatalf("TreeSHA = %q, want %q", tree.TreeSHA, treeSHA)
+	}
+	if len(gotURLs) != 1 || gotURLs[0] != "https://api.github.com/repos/acme/repo/git/trees/"+commitSHA+":.scion/templates/my-tmpl" {
+		t.Fatalf("unexpected URL for subfolder: %v", gotURLs)
+	}
+
+	// Repo root (empty path)
+	treeRoot, err := client.ListTreeShallow(context.Background(), Source{Owner: "acme", Repo: "repo"}, commitSHA, Credential{}, Limits{})
+	if err != nil {
+		t.Fatalf("ListTreeShallow root: %v", err)
+	}
+	if treeRoot.TreeSHA != treeSHA {
+		t.Fatalf("root TreeSHA = %q, want %q", treeRoot.TreeSHA, treeSHA)
+	}
+	if len(gotURLs) != 2 || gotURLs[1] != "https://api.github.com/repos/acme/repo/git/trees/"+commitSHA {
+		t.Fatalf("unexpected URL for root: %v", gotURLs)
 	}
 }
 

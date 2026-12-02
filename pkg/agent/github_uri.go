@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 )
 
 var validGitHubComponent = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
@@ -36,6 +37,16 @@ type GitHubSkillRef struct {
 	SkillPath       string // Full path within repo (default: "skills/{SkillName}")
 	Raw             string // Original URI for error messages
 	TokenSecretName string // Secret name from ?token= param; empty = use default credential
+}
+
+// Source converts r into a githubfetch.Source.
+func (r *GitHubSkillRef) Source() githubfetch.Source {
+	return githubfetch.Source{
+		Owner: r.Owner,
+		Repo:  r.Repo,
+		Ref:   r.Ref,
+		Path:  r.SkillPath,
+	}
 }
 
 // ParseGitHubSkillURI parses a gh:// shorthand or full GitHub URL
@@ -99,7 +110,7 @@ func parseGHShorthand(uri string) (*GitHubSkillRef, error) {
 	if idx := strings.LastIndex(rest, "@"); idx >= 0 {
 		ref = rest[idx+1:]
 		rest = rest[:idx]
-		if ref == "" || ref == "." || ref == ".." {
+		if ref == "" || ref == "." || ref == ".." || strings.Contains(ref, ":") {
 			return nil, fmt.Errorf("invalid gh:// URI %q: invalid ref %q", shown, ref)
 		}
 	}
@@ -196,7 +207,7 @@ func parseGitHubFullURL(uri string) (*GitHubSkillRef, error) {
 		return nil, fmt.Errorf("invalid GitHub URL %q: missing skill path after ref", shown)
 	}
 	ref := refParts[0]
-	if ref == "." || ref == ".." {
+	if ref == "." || ref == ".." || strings.Contains(ref, ":") {
 		return nil, fmt.Errorf("invalid GitHub URL %q: invalid ref %q", shown, ref)
 	}
 	skillFullPath := refParts[1]

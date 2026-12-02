@@ -207,6 +207,11 @@ func TestRelationshipRules_FederatedAgentMatchesNoAgentRow(t *testing.T) {
 			ID: tid("relrule-fedrow-launched"), ProjectID: f.projectBeta.ID,
 			Ancestry: []string{f.projectOwnerID, fed.ID()},
 		}), ActionRead, "agent.read", true},
+		// The creator_label rule applies to local agents only.
+		"creator_label": {RelationshipRuleCreatorLabel, agentLabelsUpdateResource(&store.Agent{
+			ID: tid("relrule-fedrow-label"), ProjectID: f.projectBeta.ID,
+			CreatedBy: fed.ID(), Ancestry: []string{f.projectOwnerID, fed.ID()},
+		}), ActionUpdate, "agent.update", true},
 		"ancestor": {RelationshipRuleAncestor, agentResource(&store.Agent{
 			ID: tid("relrule-fedrow-desc"), ProjectID: f.projectBeta.ID,
 			Ancestry: []string{f.projectOwnerID, fed.ID()},
@@ -221,16 +226,16 @@ func TestRelationshipRules_FederatedAgentMatchesNoAgentRow(t *testing.T) {
 		// Association candidates are built only for the internal delivery
 		// credential (authz_material_association.go), never for a
 		// federated agent, even on a named delivery item.
-		"project_association": {RelationshipRuleProjectAssociation, materialDeliveryResource(MaterialKindSecret, materialRecordSecret,
+		"project_association": {RelationshipRuleProjectAssociation, materialDeliveryResource(MaterialKindSecret, MaterialRecordSecret,
 			f.secretID, "golden-secret", store.ScopeProject, f.projectBeta.ID, fed.ID(), GrantProjectAssociation, PurposeRestart),
 			ActionDeliver, "secret.deliver", true},
-		"hub_association": {RelationshipRuleHubAssociation, materialDeliveryResource(MaterialKindEnvVar, materialRecordEnvVar,
+		"hub_association": {RelationshipRuleHubAssociation, materialDeliveryResource(MaterialKindEnvVar, MaterialRecordEnvVar,
 			f.envVarID, "golden-envvar", store.ScopeHub, tid("relrule-fedrow-hub"), fed.ID(), GrantHubAssociation, PurposeRestart),
 			ActionDeliver, "env_var.deliver", true},
-		"broker_association": {RelationshipRuleBrokerAssociation, materialDeliveryResource(MaterialKindSecret, materialRecordSecret,
+		"broker_association": {RelationshipRuleBrokerAssociation, materialDeliveryResource(MaterialKindSecret, MaterialRecordSecret,
 			f.secretID, "golden-secret", store.ScopeRuntimeBroker, tid("relrule-fedrow-broker"), fed.ID(), GrantBrokerAssociation, PurposeRestart),
 			ActionDeliver, "secret.deliver", true},
-		"agent_association": {RelationshipRuleAgentAssociation, materialDeliveryResource(MaterialKindSecret, materialRecordSecret,
+		"agent_association": {RelationshipRuleAgentAssociation, materialDeliveryResource(MaterialKindSecret, MaterialRecordSecret,
 			f.secretID, "golden-secret", store.ScopeAgent, fed.ID(), fed.ID(), GrantAgentAssociation, PurposeRestart),
 			ActionDeliver, "secret.deliver", true},
 	}
@@ -354,7 +359,7 @@ func TestRelationshipRules_RuleIDsMatchPolicyNames(t *testing.T) {
 	ids := map[string]bool{}
 	for _, id := range []RelationshipRuleID{
 		RelationshipRuleOwner, RelationshipRuleAncestor, RelationshipRuleProgeny,
-		RelationshipRuleHubMemberSAAssign, RelationshipRuleLauncher,
+		RelationshipRuleHubMemberSAAssign, RelationshipRuleLauncher, RelationshipRuleCreatorLabel,
 		RelationshipRuleProjectAssociation, RelationshipRuleHubAssociation, RelationshipRuleBrokerAssociation,
 		RelationshipRuleAgentAssociation,
 	} {
@@ -632,24 +637,29 @@ func TestRelationshipSourceActive_OwnerShapes(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, ownerID, detail string
-		active                bool
+		active, wantErr       bool
 	}{
-		{"active user", activeRoot, "", true},
-		{"suspended user", suspendedRoot, "sharing source owner is not active", false},
-		{"user lookup error", tid("srcact-user-error"), "sharing source owner lookup failed", false},
-		{"unknown owner", tid("srcact-unknown"), "sharing source owner not found", false},
-		{"agent with active root", tid("srcact-agent-ok"), "", true},
-		{"agent with suspended root", tid("srcact-agent-root-susp"), "sharing source owner agent's root user is not active", false},
-		{"deleted agent", tid("srcact-agent-deleted"), "sharing source owner agent is deleted", false},
-		{"agent without ancestry", tid("srcact-agent-no-chain"), "sharing source owner agent has no root user", false},
-		{"agent that is its own root", tid("srcact-agent-self-root"), "sharing source owner agent has no root user", false},
-		{"agent whose root lookup fails", tid("srcact-agent-root-error"), "sharing source owner agent's root user is not active", false},
-		{"no owner", "", "sharing source has no owner", false},
+		{"active user", activeRoot, "", true, false},
+		{"suspended user", suspendedRoot, "sharing source owner is not active", false, false},
+		{"user lookup error", tid("srcact-user-error"), "sharing source owner lookup failed", false, true},
+		{"unknown owner", tid("srcact-unknown"), "sharing source owner not found", false, false},
+		{"agent with active root", tid("srcact-agent-ok"), "", true, false},
+		{"agent with suspended root", tid("srcact-agent-root-susp"), "sharing source owner agent's root user is not active", false, false},
+		{"deleted agent", tid("srcact-agent-deleted"), "sharing source owner agent is deleted", false, false},
+		{"agent without ancestry", tid("srcact-agent-no-chain"), "sharing source owner agent has no root user", false, false},
+		{"agent that is its own root", tid("srcact-agent-self-root"), "sharing source owner agent has no root user", false, false},
+		{"agent whose root lookup fails", tid("srcact-agent-root-error"), "sharing source owner agent's root user is not active", false, true},
+		{"no owner", "", "sharing source has no owner", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			active, detail := authz.relationshipSourceActive(ctx, tc.ownerID)
+			active, detail, err := authz.relationshipSourceActive(ctx, tc.ownerID)
 			assert.Equal(t, tc.active, active)
 			assert.Equal(t, tc.detail, detail)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
 		})
 	}
 }

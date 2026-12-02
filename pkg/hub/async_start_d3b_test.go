@@ -612,9 +612,10 @@ func (h *gateLogRecorder) at(level slog.Level) []map[string]string {
 // TestAsyncStartGate_RefreshPanicFailsClosed pins that a panic in a
 // registry read, on the loop or on a start's background refresh, does not
 // stop the process, turns the answer false and clears inFlight, so the
-// next refresh runs. The panic is logged at error with a stack cut to
-// hubInstancePanicStackBytes, once per hubInstanceWarnEvery, and a read
-// error warned just before does not suppress it (separate rate limits).
+// next refresh runs. The panic is logged at error with its type (redacting
+// the panic value and omitting the stack), once per hubInstanceWarnEvery,
+// and a read error warned just before does not suppress it (separate rate
+// limits).
 func TestAsyncStartGate_RefreshPanicFailsClosed(t *testing.T) {
 	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 	advance := fakeAsyncStartGateClock(t, now)
@@ -646,9 +647,9 @@ func TestAsyncStartGate_RefreshPanicFailsClosed(t *testing.T) {
 	errs := rec.at(slog.LevelError)
 	require.Len(t, errs, 1, "the panic is logged at error, not suppressed by the read-error warning")
 	assert.Contains(t, errs[0]["msg"], "panicked")
-	assert.Equal(t, "registry read exploded", errs[0]["panic"])
-	assert.NotEmpty(t, errs[0]["stack"])
-	assert.LessOrEqual(t, len(errs[0]["stack"]), hubInstancePanicStackBytes)
+	assert.Equal(t, "string", errs[0]["panic_type"])
+	assert.NotContains(t, errs[0], "panic")
+	assert.NotContains(t, errs[0], "stack")
 	assert.Len(t, rec.at(slog.LevelWarn), 1, "the panic is not logged as a read error")
 	advance(asyncStartGateRefreshInterval)
 	srv.asyncStartGateRefreshTick(ctx)
@@ -700,6 +701,113 @@ func TestAsyncStartGate_CancelledRefreshClearsInFlight(t *testing.T) {
 	assert.True(t, g.refreshedAt.IsZero(), "nothing is stored")
 	assert.False(t, g.value)
 	assert.Empty(t, rec.records, "nothing is logged")
+}
+
+// blockingGateLogHandler signals entered on its first Handle call and blocks
+// until release is closed.
+type blockingGateLogHandler struct {
+	enterOnce sync.Once
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (h *blockingGateLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *blockingGateLogHandler) Handle(context.Context, slog.Record) error {
+	h.enterOnce.Do(func() { close(h.entered) })
+	<-h.release
+	return nil
+}
+func (h *blockingGateLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *blockingGateLogHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestAsyncStartGate_StartDoesNotBlockOnSlowLogger pins ptone/scion#7422:
+// refreshAsyncStartGate releases g.mu before writing any log line, so a
+// concurrent start (asyncStartAllowed / allLiveHubsHaveAsyncStart) never
+// blocks behind a slow logger on any gate log path.
+func TestAsyncStartGate_StartDoesNotBlockOnSlowLogger(t *testing.T) {
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	f := api.HubInstanceFeatureAsyncStartV1
+	cases := []struct {
+		name        string
+		rows        []store.HubInstance
+		err         error
+		panicRead   bool
+		wantAllowed bool
+	}{
+		{
+			name:        "enabled change",
+			rows:        []store.HubInstance{hubRow(t, "a", now, time.Second, false, f)},
+			wantAllowed: true,
+		},
+		{
+			name:        "disabled change",
+			rows:        []store.HubInstance{hubRow(t, "old", now, time.Second, false)},
+			wantAllowed: false,
+		},
+		{
+			name:        "read error",
+			err:         errors.New("db down"),
+			wantAllowed: false,
+		},
+		{
+			name:        "refresh panic",
+			panicRead:   true,
+			wantAllowed: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeAsyncStartGateClock(t, now)
+			st := &hubInstanceListStore{now: now, rows: tc.rows, err: tc.err}
+			if tc.panicRead {
+				st.panicNext.Store(true)
+			}
+			h := &blockingGateLogHandler{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			releaseLogger := func() { releaseOnce.Do(func() { close(h.release) }) }
+			t.Cleanup(releaseLogger)
+
+			srv := &Server{store: st, agentLifecycleLog: slog.New(h)}
+			setAsyncStartExperiment(t, srv, true)
+
+			refreshDone := make(chan struct{})
+			go func() {
+				defer close(refreshDone)
+				srv.asyncStartGateRefreshTick(context.Background())
+			}()
+
+			select {
+			case <-h.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("refresh did not reach the logger")
+			}
+
+			startDone := make(chan bool, 1)
+			go func() { startDone <- srv.asyncStartAllowed() }()
+			select {
+			case got := <-startDone:
+				assert.Equal(t, tc.wantAllowed, got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("asyncStartAllowed blocked while refresh was writing a log line")
+			}
+
+			select {
+			case <-refreshDone:
+				t.Fatal("refresh finished before logger was released")
+			default:
+			}
+
+			releaseLogger()
+			select {
+			case <-refreshDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("refresh did not finish after logger was released")
+			}
+		})
+	}
 }
 
 // TestAsyncStartAllowed_DefaultOn pins the default-on of

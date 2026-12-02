@@ -18,7 +18,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -36,6 +35,36 @@ const EnvRequestLogPath = "SCION_SERVER_REQUEST_LOG_PATH"
 
 // RequestLogID is the Cloud Logging log ID used for HTTP request logs.
 const RequestLogID = "scion_request_log"
+
+// HeaderScionClient is the optional client-identification header (for example
+// "mcp") recorded on Hub request and audit logs. It is untrusted client
+// metadata and must be used for logging only.
+const HeaderScionClient = "X-Scion-Client"
+
+// MaxClientTagBytes bounds the sanitised X-Scion-Client value recorded in
+// request logs and audit events.
+const MaxClientTagBytes = 64
+
+// SanitizeClientTag cleans an untrusted X-Scion-Client header value for
+// logging only. It trims whitespace, keeps only printable ASCII token
+// characters ([A-Za-z0-9._/-]) so control characters, newlines, quotes,
+// spaces, ANSI escapes, and non-ASCII bytes cannot inject into logs, and caps
+// the result at MaxClientTagBytes bytes.
+func SanitizeClientTag(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < MaxClientTagBytes; i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == '/' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
 
 // HttpRequest mirrors google.logging.type.HttpRequest for structured JSON output.
 type HttpRequest struct {
@@ -61,6 +90,7 @@ type RequestMeta struct {
 	RequestID string
 	TraceID   string
 	Component string
+	Client    string
 
 	// AuthType and AuthAttrs are set by the auth layer via SetRequestAuth
 	// once it has classified (or rejected) the credential. Auth calls
@@ -258,7 +288,7 @@ func NewRequestLogger(cfg RequestLoggerConfig) (*slog.Logger, func(), error) {
 
 	// If no handlers at all (foreground with no file/cloud), use discard
 	if len(handlers) == 0 {
-		return slog.New(slog.NewJSONHandler(io.Discard, nil)), nil, nil
+		return slog.New(slog.DiscardHandler), nil, nil
 	}
 
 	var handler slog.Handler
@@ -275,6 +305,12 @@ func NewRequestLogger(cfg RequestLoggerConfig) (*slog.Logger, func(), error) {
 	}
 
 	return slog.New(handler), cleanup, nil
+}
+
+// IsRequestLoggerEnabled reports whether l writes HTTP request logs to at
+// least one sink (not nil and not slog.DiscardHandler).
+func IsRequestLoggerEnabled(l *slog.Logger) bool {
+	return l != nil && l.Handler() != slog.DiscardHandler
 }
 
 // PathPattern defines a URL pattern for extracting project/agent IDs.
@@ -378,6 +414,9 @@ func RequestLogMiddleware(logger *slog.Logger, component string, patterns []Path
 			// Best-effort extract project/agent IDs from path
 			projectID, agentID := extractIDsFromPath(r.URL.Path, patterns)
 
+			// Sanitise untrusted X-Scion-Client header for logging only.
+			clientTag := SanitizeClientTag(r.Header.Get(HeaderScionClient))
+
 			// Create request metadata and store in context
 			meta := &RequestMeta{
 				ProjectID: projectID,
@@ -385,6 +424,7 @@ func RequestLogMiddleware(logger *slog.Logger, component string, patterns []Path
 				RequestID: requestID,
 				TraceID:   traceID,
 				Component: component,
+				Client:    clientTag,
 
 				deferToNested: o.deferToNested,
 			}
@@ -496,6 +536,9 @@ func RequestLogMiddleware(logger *slog.Logger, component string, patterns []Path
 
 			if traceID != "" {
 				attrs = append(attrs, slog.String(AttrTraceID, traceID))
+			}
+			if clientTag != "" {
+				attrs = append(attrs, slog.String(AttrClient, clientTag))
 			}
 
 			// E.2a: principal/credential attributes set by auth via

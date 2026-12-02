@@ -38,6 +38,7 @@ type routedInboundRequest struct {
 	ExternalRef  string                      `json:"external_ref,omitempty"`
 	ParentRef    string                      `json:"parent_ref,omitempty"`
 	DisplayName  string                      `json:"display_name,omitempty"`
+	LegacyRef    string                      `json:"legacy_ref,omitempty"`
 	Message      *messages.StructuredMessage `json:"message"`
 
 	// AttachmentIDs is not supported on this route yet; a request naming
@@ -117,8 +118,7 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 
 	// Parse request body.
 	var req routedInboundRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &req) {
 		return
 	}
 
@@ -140,6 +140,16 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 		ValidationError(w, fmt.Sprintf("channel %q is reserved for internal use", req.Message.Channel), nil)
 		return
 	}
+	derivedChannel, ok := s.validateAndBindBrokerInboundSurface(
+		r.Context(), w, broker,
+		req.Surface, req.ExternalRef, req.ParentRef, req.DisplayName, req.LegacyRef,
+		req.Message.Channel,
+	)
+	if !ok {
+		return
+	}
+	// Hub derives channel from the authenticated plugin identity (P5-D3).
+	req.Message.Channel = derivedChannel
 	clearInboundClientEvent(req.Message)
 	// Conversation is hub-populated for hub→plugin outbound delivery only;
 	// inbound broker plugins supply top-level Surface/ExternalRef/ParentRef/DisplayName.
@@ -149,31 +159,15 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 			"sender must use user: prefix for mapped identity", nil)
 		return
 	}
-	// Reject broadcasts and dm:-prefixed thread IDs on this endpoint.
+	// Reject broadcasts on this endpoint.
 	if req.Message.Broadcasted {
 		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
 			"broadcasted messages must use legacy inbound", nil)
 		return
 	}
-	if req.Message.ThreadID != "" && strings.HasPrefix(req.Message.ThreadID, "dm:") {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"dm:-prefixed thread IDs must use legacy inbound", nil)
-		return
-	}
-	// external_ref requires surface; parent_ref requires external_ref.
-	if req.ExternalRef != "" && req.Surface == "" {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"external_ref requires surface to be set", nil)
-		return
-	}
-	if req.ParentRef != "" && req.ExternalRef == "" {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"parent_ref requires external_ref to be set", nil)
-		return
-	}
 
 	// --- Resolve sender identity ---
-	senderIdentity, refusal := s.resolveBrokerInboundSender(r.Context(), req.Message.Sender)
+	senderIdentity, senderRecord, refusal := s.resolveBrokerInboundSender(r.Context(), req.Message.Sender)
 	if refusal != nil {
 		log.Warn("routed inbound sender refused",
 			"sender", req.Message.Sender, "refusal", brokerRefusalLogText(refusal))
@@ -274,6 +268,7 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 		agent:        primaryAgent,
 		isPrimary:    true,
 		sender:       senderIdentity,
+		senderRecord: senderRecord,
 		req:          &req,
 		plan:         &plan,
 		coAddressees: coAddressees,
@@ -346,6 +341,7 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 			agent:            agent,
 			isPrimary:        false,
 			sender:           senderIdentity,
+			senderRecord:     senderRecord,
 			req:              &req,
 			plan:             &plan,
 			coAddressees:     coAddressees,
@@ -373,6 +369,7 @@ type dispatchRoutedParams struct {
 	agent            *store.Agent
 	isPrimary        bool
 	sender           Identity
+	senderRecord     *store.User // loaded once per request; avoids per-recipient GetUser (#7034)
 	req              *routedInboundRequest
 	plan             *RoutingPlan
 	coAddressees     []messaging.Addressee
@@ -466,7 +463,6 @@ func (s *Server) dispatchRoutedRecipient(
 			Type:        messages.TypeInstruction,
 			Urgent:      params.req.Message.Urgent,
 			Channel:     params.req.Message.Channel,
-			ThreadID:    params.req.Message.ThreadID,
 		}
 	} else {
 		msg = messages.NewMention(
@@ -482,7 +478,6 @@ func (s *Server) dispatchRoutedRecipient(
 		msg.RecipientID = agent.ID
 		msg.Urgent = params.req.Message.Urgent
 		msg.Channel = params.req.Message.Channel
-		msg.ThreadID = params.req.Message.ThreadID
 	}
 
 	// Copy visibility, transport flags, and supported attachments.
@@ -508,11 +503,16 @@ func (s *Server) dispatchRoutedRecipient(
 	// offload metadata keys — the switch above doesn't exclude them, so a
 	// plugin could otherwise spoof body_offloaded/body_chars/body_sha256.
 	msg.Metadata = messaging.StripReservedMetadata(msg.Metadata)
-	// A human sender's profile time zone travels with the message.
-	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID)
+	// A human sender's profile time zone travels with the message. Reuse the
+	// already-loaded user record when available (ptone/scion#7034).
+	if params.senderRecord != nil {
+		msg.Metadata = stampSenderTimezoneForUser(msg.Metadata, msg.Sender, params.senderRecord, "")
+	} else {
+		msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID, "")
+	}
 
 	// --- Validate through envelope choke point ---
-	if err := messaging.ValidateLegacyMessage(msg); err != nil {
+	if err := messaging.ValidateStructured(msg); err != nil {
 		result.Status = "error"
 		result.Error = "validation failed: " + err.Error()
 		return result
@@ -536,7 +536,7 @@ func (s *Server) dispatchRoutedRecipient(
 		convResult, convErr := s.resolveBrokerInboundConversation(
 			ctx, s.messageLog, agent.ProjectID,
 			params.req.Surface, params.req.ExternalRef, params.req.ParentRef, params.req.DisplayName, agent.ID,
-			params.req.Message.Channel, params.req.Message.ThreadID,
+			params.req.Message.Channel, params.req.LegacyRef, "",
 		)
 		if convErr != nil {
 			if externalRefOfOtherProject(convErr) {
@@ -558,13 +558,9 @@ func (s *Server) dispatchRoutedRecipient(
 	senderUserID := params.req.Message.SenderID
 	if effectiveConv == nil {
 		convFromPhase5, convErr := s.resolvePhase5Conversation(
-			ctx, params.req.Message.ThreadID, params.req.ProjectID, senderUserID, agent.ID, params.req.Message.Channel)
+			ctx, "", params.req.ProjectID, senderUserID, agent.ID, params.req.Message.Channel)
 		if convErr != nil {
-			metricKey := "broker.routed.dm"
-			if params.req.Message.ThreadID != "" {
-				metricKey = "broker.routed.thread"
-			}
-			messaging.WriteDenialMetrics.Inc(metricKey)
+			messaging.WriteDenialMetrics.Inc("broker.routed.dm")
 			result.Status = "conversation_not_resolved"
 			result.Error = "conversation resolution failed"
 			return result
@@ -585,11 +581,12 @@ func (s *Server) dispatchRoutedRecipient(
 
 	// --- Render delivery envelope ---
 	renderInput := messaging.RenderDeliveryInput{
-		MessageID:  msgID,
-		ConvResult: effectiveConv,
-		Msg:        msg,
-		CreatedAt:  params.now,
-		IsMention:  !params.isPrimary,
+		MessageID:     msgID,
+		ConvResult:    effectiveConv,
+		Msg:           msg,
+		CreatedAt:     params.now,
+		IsMention:     !params.isPrimary,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, msgID),
 	}
 	if len(params.coAddressees) > 0 {
 		renderInput.CoAddressees = params.coAddressees
@@ -601,6 +598,13 @@ func (s *Server) dispatchRoutedRecipient(
 	// and awaiting_session hold/re-drive, while preserving the non-fatal
 	// PersistenceWarning fallback when CreateMessage fails. When hub.conduit_deliver
 	// is off, preserve exact Phase A dispatch-first ordering.
+	storeThreadID := params.req.LegacyRef
+	if storeThreadID == "" {
+		storeThreadID = params.req.ExternalRef
+	}
+	if effectiveConv != nil && strings.HasPrefix(effectiveConv.ExternalRef, "dm:") {
+		storeThreadID = effectiveConv.ExternalRef
+	}
 	storeMsg := &store.Message{
 		ID:            msgID,
 		ProjectID:     params.req.ProjectID,
@@ -613,7 +617,7 @@ func (s *Server) dispatchRoutedRecipient(
 		Urgent:        msg.Urgent,
 		AgentID:       agent.ID,
 		Channel:       msg.Channel,
-		ThreadID:      msg.ThreadID,
+		ThreadID:      storeThreadID,
 		DispatchState: store.MessageDispatchDispatched,
 		CreatedAt:     params.now,
 	}

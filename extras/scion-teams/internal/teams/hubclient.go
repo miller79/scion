@@ -45,7 +45,8 @@ type HubClient struct {
 }
 
 // SetHubInboundConversation toggles whether DeliverInbound emits top-level
-// Phase 11 conversation addressing (surface, external_ref, parent_ref).
+// Phase 11 / P5 conversation addressing (surface, external_ref, parent_ref,
+// legacy_ref).
 func (c *HubClient) SetHubInboundConversation(enabled bool) {
 	c.mu.Lock()
 	c.hubInboundConversation = enabled
@@ -70,37 +71,42 @@ type inboundPayload struct {
 	plugin.InboundConversation
 }
 
-// teamsInboundConversation derives the Phase 11 top-level conversation
-// addressing (surface, external_ref, parent_ref) for an inbound Teams message.
+// teamsInboundConversation derives the Phase 11 / P5 top-level conversation
+// addressing (surface, external_ref, parent_ref, legacy_ref) for an inbound
+// Teams message. Surface is always set to "teams" when msg is non-nil, and
+// LegacyRef carries the exact pre-P4 message.thread_id value.
 func teamsInboundConversation(msg *messages.StructuredMessage) plugin.InboundConversation {
 	if msg == nil {
 		return plugin.InboundConversation{}
 	}
-	var convID string
+	var convID, replyToID, legacyOverride string
 	if msg.Metadata != nil {
 		convID = msg.Metadata["teams_conversation_id"]
+		replyToID = msg.Metadata["teams_reply_to_id"]
+		legacyOverride = msg.Metadata["teams_legacy_ref"]
+	}
+	legacyRef := replyToID
+	if legacyRef == "" {
+		legacyRef = legacyOverride
+	}
+	if legacyRef == "" {
+		legacyRef = convID
+	}
+	ic := plugin.InboundConversation{
+		Surface:   "teams",
+		LegacyRef: legacyRef,
 	}
 	if convID != "" {
-		parentID := stripThreadSuffix(convID)
-		if parentID != "" && parentID != convID {
-			return plugin.InboundConversation{
-				Surface:     "teams",
-				ExternalRef: convID,
-				ParentRef:   parentID,
-			}
+		ic.ExternalRef = convID
+		if parentID := stripThreadSuffix(convID); parentID != "" && parentID != convID {
+			ic.ParentRef = parentID
 		}
-		return plugin.InboundConversation{
-			Surface:     "teams",
-			ExternalRef: convID,
-		}
+		return ic
 	}
-	if msg.ThreadID != "" {
-		return plugin.InboundConversation{
-			Surface:     "teams",
-			ExternalRef: msg.ThreadID,
-		}
+	if replyToID != "" {
+		ic.ExternalRef = replyToID
 	}
-	return plugin.InboundConversation{}
+	return ic
 }
 
 // DeliverInbound sends a structured message to the hub's inbound endpoint.

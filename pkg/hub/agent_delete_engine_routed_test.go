@@ -123,8 +123,7 @@ func TestAgentDeleteRouted_StopAllSkipsDeletingRows(t *testing.T) {
 func TestAgentDeleteRouted_RestoreReturnsEnrichedShape(t *testing.T) {
 	srv, s, _, _ := engineTestServer(t)
 	agent := setupBrokerAgentInPhase(t, s, "restore-enriched", state.PhaseStopped)
-	agent.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 	// An ordinary failure from an earlier attempt, no outstanding intent:
 	// restore is allowed, and the response carries the banner.
 	seedAgentDeletion(t, s, agent.ID, deleteSeed{
@@ -345,8 +344,8 @@ func TestAgentDeleteEngine_TerminalWriteErrorAbandons(t *testing.T) {
 	}
 	t.Run("finalizing", func(t *testing.T) {
 		srv, s, _, disp := engineTestServer(t)
-		hooks := &engineHookStore{Store: s}
-		srv.store = hooks
+		hooks := newEngineHookStore(s)
+		srv.store = hooks.asStore()
 		agent := setupBrokerAgentInPhase(t, s, "abandon-fin", state.PhaseRunning)
 		hooks.setFailDeletionWrite(isState(store.DeletionStateFinalizing))
 
@@ -361,8 +360,8 @@ func TestAgentDeleteEngine_TerminalWriteErrorAbandons(t *testing.T) {
 	})
 	t.Run("rollback", func(t *testing.T) {
 		srv, s, _, disp := engineTestServer(t)
-		hooks := &engineHookStore{Store: s}
-		srv.store = hooks
+		hooks := newEngineHookStore(s)
+		srv.store = hooks.asStore()
 		agent := setupBrokerAgentInPhase(t, s, "abandon-rb", state.PhaseRunning)
 		disp.setFn(func(context.Context, *store.Agent) error { return errors.New("broker boom") })
 		hooks.setFailDeletionWrite(isState(store.DeletionStateFailed))
@@ -378,8 +377,8 @@ func TestAgentDeleteEngine_TerminalWriteErrorAbandons(t *testing.T) {
 	t.Run("finalizing failure", func(t *testing.T) {
 		// Round-2 N1: the revoke_failed write itself errors.
 		srv, s, _, disp := engineTestServer(t)
-		hooks := &engineHookStore{Store: s}
-		srv.store = hooks
+		hooks := newEngineHookStore(s)
+		srv.store = hooks.asStore()
 		agent := setupBrokerAgentInPhase(t, s, "abandon-ff", state.PhaseRunning)
 		hooks.setRevokeErr(errors.New("revoke boom"))
 		hooks.setFailDeletionWrite(func(set store.DeletionFields) bool {
@@ -422,8 +421,8 @@ func TestAgentDeleteEngine_TerminalWriteErrorAbandons(t *testing.T) {
 // at its deadline.
 func TestAgentDeleteEngine_RepeatedClaimMissDoesNotReportOldFailure(t *testing.T) {
 	srv, s, _, disp := engineTestServer(t)
-	hooks := &engineHookStore{Store: s}
-	srv.store = hooks
+	hooks := newEngineHookStore(s)
+	srv.store = hooks.asStore()
 	agent := setupBrokerAgentInPhase(t, s, "claimmiss", state.PhaseRunning)
 	failed, code, msg, claim := store.DeletionStateFailed, store.DeletionCodeRuntimeError, "old failure", int64(3)
 	now := time.Now()

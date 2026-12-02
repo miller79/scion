@@ -243,6 +243,9 @@ type Project func(*sql.Selector)
 // ProjectContributor is the predicate function for projectcontributor builders.
 type ProjectContributor func(*sql.Selector)
 
+// ProjectGitSSHKey is the predicate function for projectgitsshkey builders.
+type ProjectGitSSHKey func(*sql.Selector)
+
 // ProjectPreStartHook is the predicate function for projectprestarthook builders.
 type ProjectPreStartHook func(*sql.Selector)
 
@@ -327,6 +330,9 @@ type ThreadGroup func(*sql.Selector)
 // ThreadGroupMember is the predicate function for threadgroupmember builders.
 type ThreadGroupMember func(*sql.Selector)
 
+// TrajectoryHarvest is the predicate function for trajectoryharvest builders.
+type TrajectoryHarvest func(*sql.Selector)
+
 // TrajectorySegment is the predicate function for trajectorysegment builders.
 type TrajectorySegment func(*sql.Selector)
 
@@ -342,8 +348,20 @@ type TriggerFire func(*sql.Selector)
 // TriggerSubjectClaim is the predicate function for triggersubjectclaim builders.
 type TriggerSubjectClaim func(*sql.Selector)
 
+// UploadSession is the predicate function for uploadsession builders.
+type UploadSession func(*sql.Selector)
+
+// UsageBudgetState is the predicate function for usagebudgetstate builders.
+type UsageBudgetState func(*sql.Selector)
+
 // UsageEvent is the predicate function for usageevent builders.
 type UsageEvent func(*sql.Selector)
+
+// UsageGroupBudgetSeed is the predicate function for usagegroupbudgetseed builders.
+type UsageGroupBudgetSeed func(*sql.Selector)
+
+// UsageGroupRollupDaily is the predicate function for usagegrouprollupdaily builders.
+type UsageGroupRollupDaily func(*sql.Selector)
 
 // UsageReservation is the predicate function for usagereservation builders.
 type UsageReservation func(*sql.Selector)

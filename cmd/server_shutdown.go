@@ -49,7 +49,9 @@ import (
 // With server.hub.conduit.shutdown_grace (G) set, the phases end at fixed
 // shares of the teardown span S (budget.span) after the shutdown began at
 // T0: broker phase at T0+S/2, HTTP drain at T0+3S/4, teardown at T0+S.
-// runServerStart stops waiting for the servers at T0+S and the process
+// runServerStart stops waiting for the servers at exitWaitEnd (after T0+S,
+// giving teardown a bounded window to close remaining conduit streams with
+// 4503 and flush their close frames before exiting 0) and the process
 // exits by T0+G-exitWatchdogMargin in every case. Unset, there is no
 // budget: each phase keeps its own bound (broker 30s, HTTP drain 30s,
 // teardown per-step bounds).
@@ -250,11 +252,16 @@ func (b serverShutdownBudget) httpDrainEnd(t0 time.Time) time.Time {
 	return t0.Add(b.span() * 3 / 4)
 }
 
-// teardownEnd is the deadline of the hub background teardown and of
-// runServerStart's wait for the servers: T0 + S.
+// teardownEnd is the deadline of the hub background teardown context: T0 + S.
 func (b serverShutdownBudget) teardownEnd(t0 time.Time) time.Time {
 	return t0.Add(b.span())
 }
+
+// teardownFlushGrace is the maximum time runServerStart waits after
+// teardownEnd (T0 + S) for the servers to unwind once their teardown context
+// expires (e.g. closing remaining conduit sessions with 4503 relay_restart
+// and flushing those close frames) before abandoning wg.Wait and exiting 1.
+const teardownFlushGrace = time.Second
 
 // exitWatchdogMargin is how long before T0+G the exit watchdog ends the
 // process when the closes after the wait have not finished.
@@ -264,6 +271,20 @@ const exitWatchdogMargin = 250 * time.Millisecond
 // but never before the teardown deadline.
 func (b serverShutdownBudget) exitBy(t0 time.Time) time.Time {
 	return t0.Add(max(b.grace-exitWatchdogMargin, b.span()))
+}
+
+// exitWaitEnd is when runServerStart stops waiting for the servers when the
+// budget is set: teardownEnd + min(teardownFlushGrace, 2/3 of the margin
+// between teardownEnd and exitBy). This gives teardown a bounded unwind/flush
+// window after T0 + S so a clean drain finishes and exits 0, while still
+// leaving room before exitBy for audit/log flush if a server is wedged.
+func (b serverShutdownBudget) exitWaitEnd(t0 time.Time) time.Time {
+	td := b.teardownEnd(t0)
+	margin := b.exitBy(t0).Sub(td)
+	if margin <= 0 {
+		return td
+	}
+	return td.Add(min(teardownFlushGrace, margin*2/3))
 }
 
 // exitCloseBound bounds the audit writer close when a forced shutdown
@@ -339,7 +360,8 @@ func (p serverShutdownPlan) brokerContext() (context.Context, context.CancelFunc
 
 // exitSignal returns a channel closed when runServerStart must stop
 // waiting for the servers: when the shutdown is forced, or, with the
-// budget set, at the teardown deadline. Nothing is closed after done is.
+// budget set, at exitWaitEnd (after teardownEnd's unwind/flush window and
+// before exitBy). Nothing is closed after done is.
 func (p serverShutdownPlan) exitSignal(done <-chan struct{}) <-chan struct{} {
 	out := make(chan struct{})
 	go func() {
@@ -353,7 +375,7 @@ func (p serverShutdownPlan) exitSignal(done <-chan struct{}) <-chan struct{} {
 			case <-began:
 				began = nil
 				if p.budget.set {
-					ch, stop := clock.After(p.q.clk, p.budget.teardownEnd(p.t0()).Sub(p.q.clk.Now()))
+					ch, stop := clock.After(p.q.clk, p.budget.exitWaitEnd(p.t0()).Sub(p.q.clk.Now()))
 					defer stop()
 					deadline = ch
 				}
@@ -464,5 +486,105 @@ func (b *colocatedBrokerStop) beforeHTTPDrain(clk clock.Clock, fallback time.Dur
 		case <-fire:
 			log.Printf("Co-located Runtime Broker still stopping after %s; closing the hub listener", fallback)
 		}
+	}
+}
+
+// mcpStopWaitFallback bounds the hub front's wait for the embedded MCP
+// listener when neither teardown ctx nor httpDrainContext carries a deadline
+// (default config with no server.hub.conduit.shutdown_grace): MCP's 10s
+// default drain timeout plus margin (R3).
+const mcpStopWaitFallback = 15 * time.Second
+
+// embeddedMCPStop tracks the embedded MCP HTTP listener so the Hub front
+// waits for MCP to finish draining (within the HTTP-drain budget) before
+// proceeding to Hub teardown.
+type embeddedMCPStop struct {
+	mu       sync.Mutex
+	started  bool
+	stopped  chan struct{}
+	once     sync.Once
+	fallback time.Duration // optional override for tests; defaults to mcpStopWaitFallback
+}
+
+func newEmbeddedMCPStop() *embeddedMCPStop {
+	return &embeddedMCPStop{stopped: make(chan struct{})}
+}
+
+func (m *embeddedMCPStop) fallbackTimeout() time.Duration {
+	if m.fallback > 0 {
+		return m.fallback
+	}
+	return mcpStopWaitFallback
+}
+
+func (m *embeddedMCPStop) markStarted() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.started = true
+}
+
+func (m *embeddedMCPStop) markStopped() {
+	if m == nil {
+		return
+	}
+	m.once.Do(func() { close(m.stopped) })
+}
+
+// waitBeforeHubTeardown waits for the embedded MCP listener to finish
+// draining, bounded by ctx (teardown context), drainCtx (the HTTP-drain
+// phase of the shutdown plan), and fallbackTimeout when neither carries a
+// deadline (R3). If MCP was not started it returns immediately.
+func (m *embeddedMCPStop) waitBeforeHubTeardown(ctx context.Context, drainCtx func(context.Context) (context.Context, context.CancelFunc)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	started := m.started
+	m.mu.Unlock()
+	if !started {
+		return
+	}
+	dctx := ctx
+	var cancels []context.CancelFunc
+	if drainCtx != nil {
+		var c context.CancelFunc
+		dctx, c = drainCtx(ctx)
+		cancels = append(cancels, c)
+	}
+	if _, hasDeadline := dctx.Deadline(); !hasDeadline {
+		var c context.CancelFunc
+		dctx, c = context.WithTimeout(dctx, m.fallbackTimeout())
+		cancels = append(cancels, c)
+	}
+	defer func() {
+		for i := len(cancels) - 1; i >= 0; i-- {
+			cancels[i]()
+		}
+	}()
+	select {
+	case <-m.stopped:
+	case <-dctx.Done():
+		log.Printf("HTTP drain deadline reached while waiting for embedded MCP server to stop")
+	case <-ctx.Done():
+		log.Printf("Shutdown deadline reached while waiting for embedded MCP server to stop")
+	}
+}
+
+// composeBeforeHTTPDrain builds the Hub front's BeforeHTTPDrain hook so the
+// co-located Runtime Broker and embedded MCP listener both finish draining
+// before the Hub closes its listener and runs background teardown.
+func composeBeforeHTTPDrain(
+	brokerBeforeDrain func(context.Context),
+	mcpStop *embeddedMCPStop,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+) func(context.Context) {
+	return func(drainParent context.Context) {
+		if brokerBeforeDrain != nil {
+			brokerBeforeDrain(drainParent)
+		}
+		mcpStop.waitBeforeHubTeardown(drainParent, httpDrainCtx)
 	}
 }

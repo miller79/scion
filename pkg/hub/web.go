@@ -1075,7 +1075,7 @@ func (ws *WebServer) resaveUnderActiveGeneration(w http.ResponseWriter, r *http.
 // suspended-user checks run first.
 func (ws *WebServer) keyringResaveMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(ws.sessionCodecs) > 1 && !isPublicRoute(r.URL.Path) && getWebSessionUser(r.Context()) != nil {
+		if len(ws.sessionCodecs) > 1 && !isPublicRequest(r) && getWebSessionUser(r.Context()) != nil {
 			if session, err := ws.sessionStore.Get(r, webSessionName); err == nil {
 				ws.resaveUnderActiveGeneration(w, r, session)
 			}
@@ -1312,6 +1312,11 @@ func (ws *WebServer) MountHubAPI(hubHandler http.Handler, hubShutdown func(conte
 	// public URL. The hub mux already has handleReadyz registered, and
 	// /readyz is in isHealthEndpoint() so auth middleware allows it through.
 	ws.mux.Handle("/readyz", hubHandler)
+	// Forward /github-app/setup (exact path) to the hub handler so GitHub's
+	// post-install redirect reaches handleGitHubAppSetup on the combined
+	// web+hub server instead of falling through to the SPA catch-all.
+	// /github-app/installed and any other /github-app/* paths stay on the SPA.
+	ws.mux.Handle("/github-app/setup", hubHandler)
 }
 
 // sessionToBearerMiddleware bridges cookie-based web sessions to the
@@ -1664,6 +1669,7 @@ func (ws *WebServer) registerRoutes() {
 	ws.mux.HandleFunc("/brand/", ws.handleBrandAsset)
 	ws.mux.HandleFunc("/manifest.webmanifest", ws.handleWebManifest)
 	// Auth routes (no session auth required)
+	ws.mux.HandleFunc("/auth/login", ws.handleOAuthLogin)
 	ws.mux.HandleFunc("/auth/login/", ws.handleOAuthLogin)
 	ws.mux.HandleFunc("/auth/callback/", ws.handleOAuthCallback)
 	ws.mux.HandleFunc("/auth/logout", ws.handleLogout)
@@ -2167,29 +2173,41 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 		}
 	}
 
-	// Prefetch API data if Hub is mounted and the route maps to an API path.
-	if apiPath := resolveAPIPath(r.URL.Path); apiPath != "" && ws.hubHandler != nil {
-		if body, ok := ws.prefetchHubGET(r.Context(), apiPath, accessToken); ok {
-			var apiData interface{}
-			if err := json.Unmarshal(body, &apiData); err == nil {
-				envelope.Data = apiData
+	// Prefetch API data and resolved experiments under one shared 2-second
+	// deadline (ptone/scion#5699) so the worst-case shell delay stays bounded
+	// at 2 seconds across both in-process calls.
+	const prefetchBudget = 2 * time.Second
+	apiPath := resolveAPIPath(r.URL.Path)
+	wantPageData := apiPath != "" && ws.hubHandler != nil
+	wantExperiments := envelope.User != nil && accessToken != "" && ws.hubHandler != nil
+	if wantPageData || wantExperiments {
+		prefetchCtx, cancel := context.WithTimeout(r.Context(), prefetchBudget)
+		defer cancel()
+
+		// Prefetch API data if Hub is mounted and the route maps to an API path.
+		if wantPageData {
+			if body, ok := ws.prefetchHubGET(prefetchCtx, apiPath, accessToken); ok {
+				var apiData interface{}
+				if err := json.Unmarshal(body, &apiData); err == nil {
+					envelope.Data = apiData
+				}
 			}
 		}
-	}
 
-	// Embed the resolved experiment map (ptone/scion#2489), so the client
-	// can skip its boot request for GET /api/v1/experiments. Only for a
-	// signed-in shell with a session hub token, and only through that
-	// endpoint itself, called in-process as the session user: the hub's own
-	// route authorization decides, exactly as for the client's request. An
-	// anonymous shell (login, invite, a visitor without a session) never
-	// carries it; any non-200 answer leaves it out and the client falls
-	// back to its own request.
-	if envelope.User != nil && accessToken != "" && ws.hubHandler != nil {
-		if body, ok := ws.prefetchHubGET(r.Context(), "/api/v1/experiments", accessToken); ok {
-			var exp experimentsResponse
-			if err := json.Unmarshal(body, &exp); err == nil && exp.Experiments != nil {
-				envelope.Experiments = exp.Experiments
+		// Embed the resolved experiment map (ptone/scion#2489), so the client
+		// can skip its boot request for GET /api/v1/experiments. Only for a
+		// signed-in shell with a session hub token, and only through that
+		// endpoint itself, called in-process as the session user: the hub's own
+		// route authorization decides, exactly as for the client's request. An
+		// anonymous shell (login, invite, a visitor without a session) never
+		// carries it; any non-200 answer leaves it out and the client falls
+		// back to its own request.
+		if wantExperiments {
+			if body, ok := ws.prefetchHubGET(prefetchCtx, "/api/v1/experiments", accessToken); ok {
+				var exp experimentsResponse
+				if err := json.Unmarshal(body, &exp); err == nil && exp.Experiments != nil {
+					envelope.Experiments = exp.Experiments
+				}
 			}
 		}
 	}
@@ -2205,15 +2223,18 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 
 // prefetchHubGET serves a synthetic GET for apiPath through the mounted Hub
 // API in-process, with accessToken (if any) as the bearer token, and
-// returns the body of a 200 answer. It has a 2-second deadline. The shell
-// head is already sent when this runs (spaHandler), so a panic here must
-// not cut the document short: it degrades to no data, like a timeout or an
-// error status. parent is used for cancellation only: the request's
-// identity comes from the Authorization header alone (the web session user
-// lives under a context key the hub does not read), so the token decides.
-func (ws *WebServer) prefetchHubGET(parent context.Context, apiPath, accessToken string) ([]byte, bool) {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-	defer cancel()
+// returns the body of a 200 answer. Callers supply the deadline on ctx
+// (prefetchPageData shares one 2-second deadline across all prefetches for a
+// shell). The shell head is already sent when this runs (spaHandler), so a
+// panic here must not cut the document short: it degrades to no data, like a
+// timeout or an error status. ctx is used for cancellation and deadline only:
+// the request's identity comes from the Authorization header alone (the web
+// session user lives under a context key the hub does not read), so the token
+// decides.
+func (ws *WebServer) prefetchHubGET(ctx context.Context, apiPath, accessToken string) ([]byte, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 
 	apiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiPath, nil)
 	if err != nil {
@@ -2788,10 +2809,11 @@ func sseUserMessageSubject(subject string) (subjectAgentID string, agentSubject,
 // sseUserMessage holds the UserMessageEvent fields the visibility rules
 // read.
 type sseUserMessage struct {
-	ThreadID    string `json:"threadId"`
-	AgentID     string `json:"agentId"`
-	SenderID    string `json:"senderId"`
-	RecipientID string `json:"recipientId"`
+	ThreadID       string `json:"threadId"`
+	ConversationID string `json:"conversationId"`
+	AgentID        string `json:"agentId"`
+	SenderID       string `json:"senderId"`
+	RecipientID    string `json:"recipientId"`
 }
 
 // decodeSSEUserMessage decodes a user message payload. ok is false when it
@@ -2801,8 +2823,10 @@ func decodeSSEUserMessage(data []byte) (msg sseUserMessage, ok bool) {
 	return msg, json.Unmarshal(data, &msg) == nil
 }
 
-// sseDMRuleAllows applies the DM rule: a "dm:" thread goes only to users
-// named in the DM key; any other thread passes.
+// sseDMRuleAllows applies the DM rule for events without a conversationId:
+// a "dm:" thread goes only to users named in the DM key; any other thread
+// passes. When conversationId is present, sseMessageViewer.dmAllows resolves
+// the conversation and checks its kind and participants instead.
 func sseDMRuleAllows(msg sseUserMessage, userID string) bool {
 	if !strings.HasPrefix(msg.ThreadID, "dm:") {
 		return true
@@ -2832,10 +2856,17 @@ type sseMessageViewer struct {
 	// attach anywhere.
 	decideAttach func(agentID string) (allowed, cacheable bool)
 	attach       map[string]bool
+	// decideDM reports whether the caller passes the DM privacy rule for
+	// conversationID and whether that answer may be cached.
+	decideDM  func(conversationID string) (allowed, cacheable bool)
+	dmAllowed map[string]bool
 }
 
 func (ws *WebServer) newSSEMessageViewer(r *http.Request) *sseMessageViewer {
-	v := &sseMessageViewer{attach: map[string]bool{}}
+	v := &sseMessageViewer{
+		attach:    map[string]bool{},
+		dmAllowed: map[string]bool{},
+	}
 	su := getWebSessionUser(r.Context())
 	if su == nil {
 		return v
@@ -2855,6 +2886,31 @@ func (ws *WebServer) newSSEMessageViewer(r *http.Request) *sseMessageViewer {
 		}
 		return agentFullHistoryDecide(ctx, ws.authzService, identity, agent).Allowed, true
 	}
+	v.decideDM = func(conversationID string) (bool, bool) {
+		conv, err := ws.store.GetConversation(ctx, conversationID)
+		if err != nil || conv == nil {
+			return false, errors.Is(err, store.ErrNotFound)
+		}
+		if conv.Kind != "direct" {
+			return true, true
+		}
+		if v.userID == "" {
+			return false, true
+		}
+		if isDMParticipant(conv.ExternalRef, v.userID) {
+			return true, true
+		}
+		participants, err := ws.store.ListParticipants(ctx, conv.ID)
+		if err != nil {
+			return false, false
+		}
+		for _, p := range participants {
+			if p.PrincipalKind == "user" && p.PrincipalID == v.userID && p.LeftAt == nil {
+				return true, true
+			}
+		}
+		return false, true
+	}
 	return v
 }
 
@@ -2868,7 +2924,7 @@ func (v *sseMessageViewer) visible(evt Event) bool {
 		return true
 	}
 	msg, ok := decodeSSEUserMessage(evt.Data)
-	if !ok || !sseDMRuleAllows(msg, v.userID) {
+	if !ok || !v.dmAllows(msg) {
 		return false
 	}
 	if v.userID != "" && (msg.SenderID == v.userID || msg.RecipientID == v.userID) {
@@ -2883,6 +2939,30 @@ func (v *sseMessageViewer) visible(evt Event) bool {
 		agentID = subjectAgentID
 	}
 	return agentID != "" && v.hasAttach(agentID)
+}
+
+func (v *sseMessageViewer) dmAllows(msg sseUserMessage) bool {
+	// TODO(P5e): remove once messages.thread_id is no longer dual-written.
+	if strings.HasPrefix(msg.ThreadID, "dm:") && !sseDMRuleAllows(msg, v.userID) {
+		return false
+	}
+	if msg.ConversationID == "" {
+		return sseDMRuleAllows(msg, v.userID)
+	}
+	if allowed, ok := v.dmAllowed[msg.ConversationID]; ok {
+		return allowed
+	}
+	if v.decideDM == nil {
+		return false
+	}
+	allowed, cacheable := v.decideDM(msg.ConversationID)
+	if cacheable {
+		if v.dmAllowed == nil {
+			v.dmAllowed = map[string]bool{}
+		}
+		v.dmAllowed[msg.ConversationID] = allowed
+	}
+	return allowed
 }
 
 func (v *sseMessageViewer) hasAttach(agentID string) bool {
@@ -3339,29 +3419,77 @@ func isStaticAssetPath(p string) bool {
 	return strings.HasPrefix(clean, "/assets/") || strings.HasPrefix(clean, "/shoelace/")
 }
 
+// normalizePublicRoutePath validates rawPath (the escaped request path that
+// http.ServeMux routes on) and returns both rawPath and its percent-decoded
+// form. It returns ok == false for empty or non-rooted paths, literal
+// backslashes, NUL bytes (raw or decoded), malformed percent-encoding, or
+// non-clean escaped paths (dot or empty segments that http.ServeMux would
+// redirect rather than dispatch directly).
+func normalizePublicRoutePath(rawPath string) (raw, decoded string, ok bool) {
+	if rawPath == "" || rawPath[0] != '/' || strings.ContainsAny(rawPath, "\\\x00") {
+		return "", "", false
+	}
+	if cleanStaticPath(rawPath) != rawPath {
+		return "", "", false
+	}
+	dec, err := url.PathUnescape(rawPath)
+	if err != nil || dec == "" || dec[0] != '/' || strings.IndexByte(dec, 0) >= 0 {
+		return "", "", false
+	}
+	return rawPath, dec, true
+}
+
+// isPublicRequest reports whether r targets a public web route, checking the
+// escaped request path that http.ServeMux routes on so auth middleware and
+// routing cannot disagree.
+func isPublicRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	return isPublicRoute(r.URL.EscapedPath())
+}
+
 // isPublicRoute returns true for routes that do not require authentication.
+//
+// The path is validated in its escaped form (the form http.ServeMux routes on)
+// before matching. For /api/v1/, any clean rooted escaped path routes to the
+// Hub API handler and its own UnifiedAuth middleware, so encoded characters in
+// sub-path parameters (for example port-proxied app URLs) pass through to Hub
+// auth. For all other public routes, the percent-decoded path must also be
+// clean and free of backslashes.
 func isPublicRoute(path string) bool {
-	switch {
-	case path == "/healthz" || path == "/health" || path == "/readyz":
-		return true
-	case isStaticAssetPath(path):
-		return true
-	case strings.HasPrefix(path, "/brand/"):
-		return true
-	case strings.HasPrefix(path, "/auth/"):
-		return true
-	case strings.HasPrefix(path, "/api/v1/"):
+	raw, decoded, ok := normalizePublicRoutePath(path)
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(raw, "/api/v1/") {
 		// Hub API routes have their own auth (UnifiedAuth middleware).
 		// Let them pass through the Web session auth layer untouched.
 		return true
-	case strings.HasPrefix(path, "/.well-known/"):
+	}
+	if strings.Contains(decoded, "\\") || cleanStaticPath(decoded) != decoded {
+		return false
+	}
+	switch {
+	case raw == "/healthz" || raw == "/health" || raw == "/readyz":
+		return true
+	case isStaticAssetPath(raw) && isStaticAssetPath(decoded):
+		return true
+	case strings.HasPrefix(raw, "/brand/"):
+		return true
+	case strings.HasPrefix(raw, "/auth/"):
+		return true
+	case strings.HasPrefix(raw, "/.well-known/"):
 		// OIDC discovery endpoints must be publicly accessible (unauthenticated).
 		return true
-	case path == "/login":
+	case raw == "/github-app/setup":
+		// GitHub App post-installation callback (public route on the hub).
 		return true
-	case path == "/invite":
+	case raw == "/login":
 		return true
-	case isRootLevelStaticFile(path): // e.g. /favicon.ico, /scion-notification-icon.png
+	case raw == "/invite":
+		return true
+	case isRootLevelStaticFile(raw): // e.g. /favicon.ico, /scion-notification-icon.png
 		return true
 	default:
 		return false
@@ -3526,8 +3654,17 @@ func isCompressBypassPath(path string) bool {
 					return true
 				case "trajectory":
 					// POST /api/v1/agents/{id}/trajectory/segments:prepare
-					// returns a signed or capability upload URL.
+					// returns a signed or capability upload URL;
+					// GET /api/v1/agents/{id}/trajectory/segments/{segmentId}/download
+					// and GET /api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download
+					// return short-lived signed GET download URLs.
 					if i+3 < len(segs) && segs[i+3] == "segments:prepare" {
+						return true
+					}
+					if i+5 < len(segs) && segs[i+3] == "segments" && segs[i+5] == "download" {
+						return true
+					}
+					if i+7 < len(segs) && segs[i+3] == "runs" && segs[i+5] == "sessions" && segs[i+7] == "download" {
 						return true
 					}
 				}
@@ -3686,7 +3823,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip public routes (login page, assets, API, etc.)
-		if isPublicRoute(r.URL.Path) {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -3980,7 +4117,6 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 				} else if user.Role == "admin" {
 					bindingSuperAdmin = "ensure"
 				}
-				ws.logger().Info("invite audit: user_activated", "email", proxyUser.Email, "user_id", user.ID)
 			} else {
 				// Update last login and backfill profile
 				user.LastLogin = time.Now()
@@ -4013,6 +4149,9 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 				ws.logger().Warn("Failed to update user via proxy auth", "email", proxyUser.Email, "error", err)
 				syncGrants = false
 			} else {
+				if activating {
+					LogInviteAudit(ctx, ws.auditLogger(), InviteAuditUserActivated, proxyUser.Email, "", user.ID, proxyUser.Email, nil)
+				}
 				// Apply binding changes only after UpdateUser has succeeded.
 				switch bindingSuperAdmin {
 				case "ensure":
@@ -4097,7 +4236,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 func (ws *WebServer) sessionAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip auth for public routes
-		if isPublicRoute(r.URL.Path) {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -4252,9 +4391,12 @@ func (ws *WebServer) saveReturnTo(w http.ResponseWriter, r *http.Request, sessio
 // Route: GET /auth/login/{provider}
 // Also handles GET /auth/login (redirects to /login page).
 func (ws *WebServer) handleOAuthLogin(w http.ResponseWriter, r *http.Request) {
-	// Extract provider from path: /auth/login/{provider}
-	provider := strings.TrimPrefix(r.URL.Path, "/auth/login/")
-	provider = strings.TrimSuffix(provider, "/")
+	// Extract provider from path: /auth/login/{provider} (or empty for /auth/login)
+	var provider string
+	if p := r.URL.Path; p != "/auth/login" {
+		provider = strings.TrimPrefix(p, "/auth/login/")
+		provider = strings.TrimSuffix(provider, "/")
+	}
 
 	// If no provider specified, redirect to SPA login page
 	if provider == "" {
@@ -4485,9 +4627,6 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			} else if user.Role == "admin" {
 				bindingSuperAdmin = "ensure"
 			}
-			// Log the activation via slog (WebServer does not have a structured
-			// audit logger; the hub.Server audit path covers API/CLI auth).
-			ws.logger().Info("invite audit: user_activated", "email", userInfo.Email, "user_id", user.ID)
 		} else {
 			// Update last login
 			user.LastLogin = time.Now()
@@ -4524,6 +4663,9 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			ws.logger().Warn("Failed to update user on login", "email", userInfo.Email, "error", err)
 			syncGrants = false
 		} else {
+			if activating {
+				LogInviteAudit(ctx, ws.auditLogger(), InviteAuditUserActivated, userInfo.Email, "", user.ID, userInfo.Email, nil)
+			}
 			// Apply binding changes only after UpdateUser has succeeded.
 			switch bindingSuperAdmin {
 			case "ensure":

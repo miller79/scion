@@ -428,8 +428,14 @@ Other behaviour:
     `<ref> sha256:<hex>` line per image in `results.buildStepOutputs`. It
     requires `:<version>` to point to that digest, then runs `gcloud
     artifacts docker tags add <image>@<digest> <image>:<channel>`.
-  - Each `cloudbuild*.yaml` push step runs `scripts/buildx-record-digest.sh`,
-    which writes that line for its `:<version>` ref from `buildx --metadata-file`.
+  - Each `buildx build --push` step in the driver-submitted `cloudbuild*.yaml`
+    configs (and generated single-harness configs) runs
+    `scripts/buildx-record-digest.sh`, which writes that line for its
+    `:<version>` ref from `buildx --metadata-file`. `cloudbuild-omni.yaml`
+    instead pushes `scion-omni` through `images:` (so Cloud Build reports its
+    digest in `results.images`, and the driver narrows the wanted list to the
+    pushed `:$_TAG` refs of the submitted config). `cloudbuild-hub-gke.yaml` is
+    not a `build-images.sh` target and does not record digests.
   - A failed build, a timeout or a missing result stops the run before any
     channel tag moves. A release tree whose `cloudbuild*.yaml` files report
     neither result stops at "no build-result digest".
@@ -568,6 +574,12 @@ is a deliberate subset — see its own header — and is not part of this set).
 Individual harness bundles can also carry their own
 `harnesses/<name>/cloudbuild.yaml` for one-off builds.
 
+**Channel image parser forms (`build-release-images.sh`):** for `--builder cloud-build`, `build-release-images.sh` parses the submitted config with `cloudbuild_pushed_images` to determine which `:$_TAG` images are actually pushed. Supported YAML forms are:
+- a top-level block-style `images:` list (one `- '$_REGISTRY/<name>:$_TAG'` item per line); or
+- steps with `--push` and `-t`/`--tag` `$_REGISTRY/<name>:$_TAG` in either a single-line flow `args: [...]` or a block-style `args:` list.
+
+Avoid flow-style `images: [...]`, multi-line flow `args: [`, `]#` inside a quoted argument on a flow `args: [...]` line, separate `docker push` steps, or `bash -c` push steps: `scripts/test-build-release-images.sh` runs a guard test over every `image-build/cloudbuild*.yaml` config and fails if any unsupported form is detected (including in the exception configs `cloudbuild-omni.yaml` and `cloudbuild-hub-gke.yaml`) or if the parser output disagrees with the `Steps:` banner outside those two exceptions.
+
 ## GKE Hub Image (`cloudbuild-hub-gke.yaml`)
 
 The `deploy/helm/scion-hub` chart runs the hub with `runAsNonRoot` as uid 1000,
@@ -625,6 +637,27 @@ image. With BuildKit (the default `docker build`, and `buildx`), a default
 build skips the unused `hub-gke` stage; the legacy builder
 (`DOCKER_BUILDKIT=0`) runs that stage too but still outputs the runtime image,
 so it only costs build time.
+
+## Optional Build Arguments
+
+Downstream builders can pin base images, core toolchain binaries, and harness
+CLIs via `--build-arg` without forking the Dockerfiles. Every argument below is
+optional; omitting it preserves the existing unpinned default behavior.
+
+| Image | Build Arg | Default | Notes |
+|---|---|---|---|
+| `core-base` | `NODE_IMAGE` | `node:24-trixie-slim` | Base image for `core-base` (and its `git-patched` stage). Can be a digest ref (`node@sha256:...`). |
+| `core-base` | `BUN_IMAGE` | `oven/bun:latest` | Source image for `/usr/local/bin/bun`. Can be a digest ref. |
+| `core-base` | `GIT_IMAGE` | `chainguard/git:latest` | Source image for vendored `git` (>= 2.48.0). |
+| `core-base` | `KUBECTL_VERSION`, `KUBECTL_SHA256_AMD64`, `KUBECTL_SHA256_ARM64` | unset (latest stable) | Optional exact pin (`X.Y.Z`, no leading `v`). Setting any of the three enables fail-closed pin mode: both a concrete semver and the target architecture's 64-hex SHA-256 are required, and `sha256sum` is verified before installation. |
+| `core-base` | `GOLANGCI_LINT_VERSION`, `GOLANGCI_LINT_SHA256_AMD64`, `GOLANGCI_LINT_SHA256_ARM64` | unset (upstream `install.sh` latest) | Same fail-closed pin contract as `kubectl`: requires concrete `X.Y.Z` and target-arch 64-hex SHA-256 of the release tarball, verified before extraction and installation. |
+| `core-base` | `GO_MIN_VERSION`, `GO_VERSION`, `GH_VERSION`, `HELM_VERSION`, `HELM_SHA256_AMD64`, `HELM_SHA256_ARM64` | pinned in Dockerfile | Existing toolchain version/checksum ARGs. |
+| `scion-claude` | `CLAUDE_CLI_VERSION` | `latest` | `@anthropic-ai/claude-code` npm version passed to `npm install -g`. |
+| `scion-opencode` | `OPENCODE_VERSION` | `latest` | `opencode-ai` npm version passed to `npm install -g`. |
+
+Other harness Dockerfiles that install via npm or versioned installers already
+expose version ARGs (`CODEX_CLI_VERSION`, `COPILOT_CLI_VERSION`,
+`GEMINI_CLI_VERSION`, `GROK_VERSION`, `HERMES_VERSION`, `PI_VERSION`).
 
 ## Package Registries
 

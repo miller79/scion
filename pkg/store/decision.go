@@ -614,6 +614,7 @@ type DecisionAnswer struct {
 	ChoiceID     string
 	ChoiceLabel  string
 	OtherText    string // non-empty iff ChoiceID == messages.ChoiceIDOther
+	Comment      string // optional single-line plain text (<= 200 runes)
 
 	// AnsweredByUserID is empty after the user is deleted; the name and
 	// email snapshots stay.
@@ -707,6 +708,7 @@ type RecordAnswerInput struct {
 	DecisionRowID string
 	ChoiceID      string
 	OtherText     string // required iff ChoiceID == messages.ChoiceIDOther; trimmed by store
+	Comment       string // optional single-line plain text (<= 200 runes); trimmed by store
 
 	AnsweredByUserID string
 	AnsweredByName   string
@@ -754,6 +756,7 @@ type RecordAnswerSetInput struct {
 	Surface          string // DecisionSurface*; empty defaults to DecisionSurfaceNative
 
 	Answers []AnswerSetItem
+	Comment string // optional single-line plain text (<= 200 runes); trimmed by store
 
 	// ResponseMessage is the one decision-response message of the set,
 	// stored in the same transaction (ID and ProjectID required; Type is

@@ -207,13 +207,18 @@ func (h *artifactHost) RecordTransfer(ctx context.Context, artifactID, fromOwner
 	}
 	beforeSummary, _ := json.Marshal(map[string]any{"owner": fromOwner})
 	afterSummary, _ := json.Marshal(map[string]any{"owner": toOwner, "authority": authority})
-	h.server.emitMutationAudit(ctx, &store.MutationAuditRecord{
+	rec := &store.MutationAuditRecord{
 		MutationType:  mutationTypeArtifactOwnershipTransfer,
 		TargetType:    "artifact",
 		TargetID:      artifactID,
 		BeforeSummary: string(beforeSummary),
 		AfterSummary:  string(afterSummary),
-	})
+	}
+	if authority == artifacts.AuthorityAncestorSuccession {
+		rec.ActorPrincipalKind = artifacts.ActorKindSystem
+		rec.ActorPrincipalID = authority
+	}
+	h.server.emitMutationAudit(ctx, rec)
 }
 
 // notifyArtifactTransfer delivers best-effort system notices after a committed
@@ -308,7 +313,7 @@ func (s *Server) deliverTransferNoticeToAgent(ctx context.Context, artifactID, a
 
 func (s *Server) artifactTransferAutoWakeItem(artifactID, agentID, text string) autoWakeItem {
 	return autoWakeItem{
-		deliver: func(ctx context.Context, woken *store.Agent) {
+		deliver: func(ctx context.Context, woken *store.Agent, _ bool) {
 			dctx, cancel := context.WithTimeout(ctx, chatWakeDeliveryBudget)
 			defer cancel()
 			if err := s.dispatchTransferNotice(dctx, woken, text); err != nil {
@@ -340,6 +345,10 @@ func (s *Server) dispatchTransferNotice(ctx context.Context, agent *store.Agent,
 	if t, err := time.Parse(time.RFC3339, msg.Timestamp); err == nil {
 		ts = t
 	}
-	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{Msg: msg, CreatedAt: ts})
+	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		Msg:           msg,
+		CreatedAt:     ts,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, ""),
+	})
 	return dispatchWithBrokerRetry(ctx, s.deliveryMarker(), s.recordLog(), dispatcher, agent, text, false, msg)
 }

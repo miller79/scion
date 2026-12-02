@@ -38,6 +38,7 @@ func startTrajectoryRunner(
 	agentHome string,
 	targetUID, targetGID int,
 	newClient func() *hub.Client,
+	harnessVersion func() string,
 ) *trajectory.Runner {
 	if agentHome == "" || newClient == nil {
 		return nil
@@ -73,13 +74,14 @@ func startTrajectoryRunner(
 	}
 
 	runner, err := trajectory.NewRunner(trajectory.Config{
-		HomeDir:          agentHome,
-		RunID:            runID,
-		Harness:          harnessName,
-		Uploader:         hub.NewTrajectoryUploaderWithProvider(newClient),
-		PeriodicInterval: periodicInterval,
-		OwnerUID:         targetUID,
-		OwnerGID:         targetGID,
+		HomeDir:            agentHome,
+		RunID:              runID,
+		Harness:            harnessName,
+		ResolveOriginHubID: newAnalyticsHubIDResolver(newClient),
+		Uploader:           hub.NewTrajectoryUploaderWithProvider(newClient).WithHarnessVersion(harnessVersion),
+		PeriodicInterval:   periodicInterval,
+		OwnerUID:           targetUID,
+		OwnerGID:           targetGID,
 	})
 	if err != nil {
 		log.Warn("Failed to initialize trajectory shipper: %v", err)

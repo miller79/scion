@@ -75,6 +75,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	query := r.URL.Query()
 
 	// A user access token lists users only with user.list at the hub
@@ -182,7 +186,14 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 	case "usage":
 		s.handleUserUsage(w, r, id)
 		return
+	case "usage/budgets":
+		s.handleUserUsageBudgets(w, r, id)
+		return
 	default:
+		if budgetID, ok := parseUsageBudgetOverrideSubpath(action); ok {
+			s.handleUserUsageBudgetOverride(w, r, id, budgetID)
+			return
+		}
 		NotFound(w, "User resource")
 		return
 	}
@@ -227,6 +238,10 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request, id s
 // refused token gets the same 403 whether or not user id exists.
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	token, isToken := GetIdentityFromContext(ctx).(*ScopedUserIdentity)
 	if isToken {
 		decision := s.authzService.Decide(ctx, AuthzRequest{
@@ -1093,6 +1108,11 @@ func (s *Server) checkUserPromotePermission(
 				"super-admin role definition not found", nil)
 			return err
 		}
+		if superAdminRD == nil {
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+				"super-admin role definition not found", nil)
+			return errors.New("super-admin role definition not found")
+		}
 		canDel := s.authzService.CanDelegate(ctx, actor, GrantDescriptor{
 			Type:             GrantTypeRoleBinding,
 			RoleDefinitionID: superAdminRD.ID,
@@ -1273,6 +1293,7 @@ func (s *Server) executeRoleTransition(
 	if err := syncHubRoleGrants(ctx, tx, user.ID, newRole, store.AdminAPICreatedBy); err != nil {
 		return bindingMutationNone, fmt.Errorf("sync hub role grants: %w", err)
 	}
+	s.InvalidatePooledGroupCacheForUser(user.ID)
 
 	user.Role = newRole
 	return mutation, nil

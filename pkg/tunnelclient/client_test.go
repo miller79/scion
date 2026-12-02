@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -181,6 +182,7 @@ func TestExitCodeTableTunnelResponses(t *testing.T) {
 		{name: "1 agent_upgrade_required, no retry", handle: respond(409, "agent_upgrade_required", "stream_renewal_unsupported"), want: ExitError, calls: 1},
 		{name: "10 runtime_broker_unavailable", handle: respond(503, "runtime_broker_unavailable", ""), want: ExitTargetUnavailable, calls: 1},
 		{name: "10 agent_session_unavailable", handle: respond(503, "agent_session_unavailable", ""), want: ExitTargetUnavailable, calls: 1},
+		{name: "10 upstream_unreachable", handle: respond(503, "upstream_unreachable", ""), want: ExitTargetUnavailable, calls: 1},
 		{name: "11 404 without agent_not_found", handle: respond(404, "not_found", ""), want: ExitNoTunnelSupport, calls: 1},
 		{name: "11 405", handle: respond(405, "invalid_request", ""), want: ExitNoTunnelSupport, calls: 1},
 		{name: "11 unknown RPC (no handler)", noRPC: true, want: ExitNoTunnelSupport, calls: 0},
@@ -201,6 +203,34 @@ func TestExitCodeTableTunnelResponses(t *testing.T) {
 				assertOneLine(t, err.Error())
 			}
 		})
+	}
+}
+
+func TestUpstreamUnreachableMessageDistinctFromSessionUnavailable(t *testing.T) {
+	runCode := func(code string) error {
+		t.Helper()
+		h := newFakeHub(t)
+		h.set(func() { h.handle = respond(503, code, "") })
+		return Run(runCtx(t), testConfig(h, newFakeREST(), credSeq(oauth("tok1"))), stdioReq(strings.NewReader("x"), io.Discard))
+	}
+
+	portErr := runCode("upstream_unreachable")
+	if got := CodeOf(portErr); got != ExitTargetUnavailable {
+		t.Fatalf("upstream_unreachable exit %d (%v), want %d", got, portErr, ExitTargetUnavailable)
+	}
+	if !strings.Contains(portErr.Error(), "target port") || !strings.Contains(portErr.Error(), "upstream_unreachable") {
+		t.Fatalf("upstream_unreachable message = %q, want target port wording and error code", portErr.Error())
+	}
+	if strings.Contains(portErr.Error(), "agent_session_unavailable") || strings.Contains(portErr.Error(), "session is not connected") {
+		t.Fatalf("upstream_unreachable message = %q, must not report session unavailable", portErr.Error())
+	}
+
+	sessErr := runCode("agent_session_unavailable")
+	if got := CodeOf(sessErr); got != ExitTargetUnavailable {
+		t.Fatalf("agent_session_unavailable exit %d (%v), want %d", got, sessErr, ExitTargetUnavailable)
+	}
+	if !strings.Contains(sessErr.Error(), "session is not connected") || !strings.Contains(sessErr.Error(), "agent_session_unavailable") {
+		t.Fatalf("agent_session_unavailable message = %q, want session disconnected wording and error code", sessErr.Error())
 	}
 }
 
@@ -868,5 +898,99 @@ func TestAgentUpgradeRequiredLine(t *testing.T) {
 	const want = "the agent must be restarted on an image whose sciontool supports stream renewal (agent_upgrade_required)"
 	if got := err.Error(); got != want {
 		t.Fatalf("error %q, want %q", got, want)
+	}
+}
+
+func TestListenerLocalPortInUseExitsUsageWithHint(t *testing.T) {
+	occ, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy local port: %v", err)
+	}
+	defer func() { _ = occ.Close() }()
+	port := occ.Addr().(*net.TCPAddr).Port
+	portStr := strconv.Itoa(port)
+
+	const secretTok = "super-secret-tunnel-token-do-not-print"
+
+	cases := []struct {
+		name        string
+		req         Request
+		wantExample string
+	}{
+		{
+			name:        "tcp",
+			req:         Request{Agent: "a1", Project: "proj", Port: 5173, LocalPort: port},
+			wantExample: "scion tunnel a1 --port 5173 --local-port <port>",
+		},
+		{
+			name:        "ssh",
+			req:         Request{Agent: "a1", Project: "proj", SSH: true, LocalPort: port},
+			wantExample: "scion tunnel a1 --ssh --local-port <port>",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHub(t)
+			h.set(func() { h.users[secretTok] = "u1" })
+			rest := newFakeREST()
+			rest.users[secretTok] = User{ID: "u1"}
+			err := Run(runCtx(t), testConfig(h, rest, credSeq(oauth(secretTok))), tc.req)
+			if err == nil {
+				t.Fatalf("expected error for occupied local port %d", port)
+			}
+			if got := CodeOf(err); got != ExitUsage {
+				t.Fatalf("exit code = %d (%v), want %d", got, err, ExitUsage)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, "\n") {
+				t.Errorf("error must be one line: %q", msg)
+			}
+			for _, want := range []string{portStr, "already in use", tc.wantExample, "omit --local-port", "random free port"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q missing %q", msg, want)
+				}
+			}
+			if strings.Contains(msg, secretTok) {
+				t.Errorf("error leaked credential token: %q", msg)
+			}
+		})
+	}
+}
+
+func TestAddrInUseErrorZeroLocalPortFallback(t *testing.T) {
+	cases := []struct {
+		name        string
+		req         Request
+		wantExample string
+	}{
+		{
+			name:        "tcp",
+			req:         Request{Agent: "a1", Port: 5173, LocalPort: 0},
+			wantExample: "scion tunnel a1 --port 5173 --local-port <port>",
+		},
+		{
+			name:        "ssh",
+			req:         Request{Agent: "a1", SSH: true, LocalPort: 0},
+			wantExample: "scion tunnel a1 --ssh --local-port <port>",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&client{req: tc.req}).addrInUseError()
+			if got := CodeOf(err); got != ExitUsage {
+				t.Fatalf("exit code = %d (%v), want %d", got, err, ExitUsage)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, "\n") {
+				t.Errorf("error must be one line: %q", msg)
+			}
+			for _, want := range []string{"127.0.0.1:0", "address already in use", tc.wantExample} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q missing %q", msg, want)
+				}
+			}
+		})
 	}
 }

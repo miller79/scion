@@ -25,11 +25,14 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +61,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/hub"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/maintenance"
 	"github.com/GoogleCloudPlatform/scion/pkg/keyring"
+	"github.com/GoogleCloudPlatform/scion/pkg/mcpserver"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/dbmetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/dispatchmetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/hubexport"
@@ -78,12 +82,14 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
+	"github.com/GoogleCloudPlatform/scion/pkg/transportauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth/adcsource"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/asyncwrite"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/cloudrunenv"
 	gcputil "github.com/GoogleCloudPlatform/scion/pkg/util/gcp"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
+	"github.com/GoogleCloudPlatform/scion/pkg/version"
 	"github.com/GoogleCloudPlatform/scion/web"
 	"github.com/knadh/koanf/v2"
 	"github.com/spf13/cobra"
@@ -234,6 +240,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	// handlers built by initServerLogging follow the shared level state, so
 	// this takes effect for every later record.
 	applyServerLogLevelSetting(cfg.LogLevel)
+	logWorkstationRequestLogNotice(slog.Default(), hostedMode, requestLogger)
 	if enableHub {
 		warnRetiredServerSettings(slog.Default(), serverConfigPath)
 		if err := resolveHubProjectStorage(cfg); err != nil {
@@ -326,8 +333,12 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	}
 
 	// 5. Check if at least one server is enabled
-	if !enableHub && !cfg.RuntimeBroker.Enabled && !enableWeb {
-		return fmt.Errorf("no server components enabled; use --enable-hub, --enable-runtime-broker, or --enable-web")
+	if !enableHub && !cfg.RuntimeBroker.Enabled && !enableWeb && !cfg.MCP.Enabled {
+		return fmt.Errorf("no server components enabled; use --enable-hub, --enable-runtime-broker, --enable-web, or --enable-mcp")
+	}
+	standaloneMCPCfg, err := resolveStandaloneMCPStartup(cfg, enableHub)
+	if err != nil {
+		return err
 	}
 
 	validateHostedBasic(cfg)
@@ -418,17 +429,19 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	// With the budget set, the process exits within the grace whatever
 	// close is still running.
 	shutdownPlan.armExitWatchdog(signalsCtx.Done())
-	// The hub front waits for the co-located broker before it closes its
-	// listener (hub.ShutdownHooks.BeforeHTTPDrain).
+	// The hub front waits for the co-located broker and embedded MCP listener
+	// before closing its listener and tearing down the Hub (hub.ShutdownHooks.BeforeHTTPDrain).
 	brokerStop := newColocatedBrokerStop()
+	mcpStop := newEmbeddedMCPStop()
+	brokerBeforeDrain := brokerStop.beforeHTTPDrain(shutdownClock, brokerStopWaitFallback, shutdownPlan.brokerContext)
 	frontShutdownHooks := hub.ShutdownHooks{
 		Context:          shutdownPlan.teardownContext,
 		HTTPDrainContext: shutdownPlan.httpDrainContext,
-		BeforeHTTPDrain:  brokerStop.beforeHTTPDrain(shutdownClock, brokerStopWaitFallback, shutdownPlan.brokerContext),
+		BeforeHTTPDrain:  composeBeforeHTTPDrain(brokerBeforeDrain, mcpStop, shutdownPlan.httpDrainContext),
 	}
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 8)
 
 	// Server boot hook: warn about legacy environment variables scion no
 	// longer reads, before project discovery and storage init. This is the
@@ -548,7 +561,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			gcpBackend.SetHubName(cfg.Hub.ResolveHubName())
 		}
 		if sbErr == nil && entClient != nil {
-			runWithAdvisoryLock(ctx, s, store.LockInlineSecretsMigration, "retire variable secret leftovers", func() {
+			runWithAdvisoryLock(ctx, s, store.LockPluginSecretsMigration, "retire variable secret leftovers", func() {
 				if err := entc.MigrateRetireVariableSecretTypeLeftovers(ctx, entClient, secretBackend); err != nil {
 					log.Printf("Warning: failed to clean up retired variable secrets: %v", err)
 				}
@@ -767,6 +780,18 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			// MountHubAPI); the audit writer closes after every server
 			// has drained (awaitServerExit).
 			log.Printf("Hub API will be mounted on Web server (port %d)", webPort)
+		}
+
+		// 11b. Start embedded MCP server listener if configured (server.mcp.enabled / --enable-mcp).
+		if cfg.MCP.Enabled {
+			if err := startEmbeddedMCPServer(ctx, shutdownSeq, shutdownPlan.httpDrainContext, mcpStop, cfg, hubSrv, &wg, errCh); err != nil {
+				return shutdownSeq.startupErr(ctx, err)
+			}
+		}
+	} else if cfg.MCP.Enabled {
+		// 11c. Start standalone MCP server listener against server.mcp.hub_endpoint.
+		if err := startStandaloneMCPServer(ctx, shutdownSeq, shutdownPlan.httpDrainContext, cfg, standaloneMCPCfg, &wg, errCh); err != nil {
+			return shutdownSeq.startupErr(ctx, err)
 		}
 	}
 
@@ -1055,10 +1080,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 										hubCreds["transport_audience"] = audience
 									}
 								}
-								if cfg.Database.Driver != "" && cfg.Database.Driver != "sqlite" {
-									hubCreds["database_driver"] = cfg.Database.Driver
-									hubCreds["database_url"] = cfg.Database.URL
-								}
+								injectPluginDatabaseCreds(hubCreds, cfg.Database)
 								// Inject chat integration secrets from the secret backend.
 								// Pass the plugin's merged config so secrets are only injected
 								// when not already set by file or inline config.
@@ -1075,10 +1097,11 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 
 					observer := isObserverBroker(pluginMgr, bt)
 					channelID := pluginChannelID(pluginMgr, bt)
+					surface := pluginMgr.GetPluginSurface(scionplugin.PluginTypeBroker, bt)
 					namedBuses = append(namedBuses, eventbus.NamedEventBus{
-						Name: bt, Bus: b, Observer: observer, ChannelID: channelID,
+						Name: bt, Bus: b, Observer: observer, ChannelID: channelID, Surface: surface,
 					})
-					log.Printf("Message broker spoke added: name=%s channel_id=%s observer=%v", bt, channelID, observer)
+					log.Printf("Message broker spoke added: name=%s channel_id=%s surface=%s observer=%v", bt, channelID, surface, observer)
 				}
 
 				// Register the native web channel spoke if web chat store is
@@ -1109,6 +1132,29 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			}
 		} else if err != nil {
 			log.Printf("Warning: failed to load settings; message broker is not started: %v", err)
+		}
+
+		// Prune stale integration records (runtime_brokers rows with
+		// scion.io/plugin) once on startup: any record not reported by a live
+		// hub instance, not loaded locally, not configured in
+		// server.plugins.broker, and without a valid executable binary on disk
+		// is removed so doctor/health summary no longer shows orphaned entries.
+		if vs, vsErr := loadServerVersionedSettings(); vsErr == nil {
+			configuredPlugins := make(map[string]bool)
+			if vs != nil && vs.Server != nil && vs.Server.Plugins != nil {
+				for name := range vs.Server.Plugins.Broker {
+					configuredPlugins[name] = true
+				}
+			}
+			if pluginsDir, dirErr := scionplugin.DefaultPluginsDir(); dirErr != nil {
+				log.Printf("Warning: skipping stale integration record prune: failed to resolve plugins directory: %v", dirErr)
+			} else if pruned, pruneErr := hubSrv.PruneStalePluginRecords(ctx, configuredPlugins, pluginsDir); pruneErr != nil {
+				log.Printf("Warning: stale integration record prune encountered errors: %v", pruneErr)
+			} else if len(pruned) > 0 {
+				log.Printf("Pruned %d stale integration record(s): %v", len(pruned), pruned)
+			}
+		} else {
+			log.Printf("Warning: skipping stale integration record prune: failed to load settings: %v", vsErr)
 		}
 
 		// Watch the broker plugin sessions: a lost session is respawned
@@ -1231,8 +1277,9 @@ func installServerShutdownSignals(ctx context.Context, notify func(chan<- os.Sig
 // the close is bounded by the writer's own drain timeout.
 //
 // exit (may be nil) ends the wait early (ptone/scion#5054): it is closed
-// when a second signal forces the shutdown, or at the teardown deadline
-// of the shutdown budget (server.hub.conduit.shutdown_grace). The servers
+// when a second signal forces the shutdown, or at exitWaitEnd (after the
+// teardown deadline's unwind/flush window) of the shutdown budget
+// (server.hub.conduit.shutdown_grace). The servers
 // are then still running, so the store and the other deferred closes must
 // not run under them: awaitServerExit closes the audit writer, then
 // flushes the logs (flushLogs, may be nil), both within exitClose's bound,
@@ -1403,7 +1450,7 @@ func initServerLogging(cmd *cobra.Command) (cleanups []func(), requestLogger, me
 	requestLogger, reqLogCleanup, reqErr := logging.NewRequestLogger(reqLogCfg)
 	if reqErr != nil {
 		slog.Warn("Failed to initialize request logger", "error", reqErr)
-		requestLogger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+		requestLogger = slog.New(slog.DiscardHandler)
 	}
 	if reqLogCleanup != nil {
 		cleanups = append(cleanups, reqLogCleanup)
@@ -1466,6 +1513,17 @@ func initServerLogging(cmd *cobra.Command) (cleanups []func(), requestLogger, me
 func applyServerLogLevelSetting(level string) {
 	logging.ApplyLogLevelSetting("server.log_level", level)
 	logging.LogResolvedLevel(slog.Default())
+}
+
+// logWorkstationRequestLogNotice emits a single startup notice in workstation
+// mode when HTTP request logging is inactive (neither SCION_SERVER_REQUEST_LOG_PATH
+// nor Cloud Logging is enabled). Hosted hubs are unchanged.
+func logWorkstationRequestLogNotice(logger *slog.Logger, hosted bool, requestLogger *slog.Logger) {
+	if logger == nil || hosted || logging.IsRequestLoggerEnabled(requestLogger) {
+		return
+	}
+	logger.Info("HTTP request logging is off; set SCION_SERVER_REQUEST_LOG_PATH=<path> to write JSON request logs to a file",
+		"env_var", logging.EnvRequestLogPath)
 }
 
 // applyServerListenHosts applies the listen-host rules for the hub/web
@@ -1636,6 +1694,9 @@ func loadAndReconcileConfig(cmd *cobra.Command) (*config.GlobalConfig, error) {
 	}
 	if cmd.Flags().Changed("enable-runtime-broker") {
 		cfg.RuntimeBroker.Enabled = enableRuntimeBroker
+	}
+	if cmd.Flags().Changed("enable-mcp") {
+		cfg.MCP.Enabled = enableMCP
 	}
 	if cmd.Flags().Changed("runtime-broker-port") {
 		cfg.RuntimeBroker.Port = runtimeBrokerPort
@@ -2072,7 +2133,238 @@ func checkServerPorts(cfg *config.GlobalConfig) error {
 			return fmt.Errorf("web frontend port %d is already in use by another process", webPort)
 		}
 	}
+	if cfg.MCP.Enabled {
+		mcpHost := cfg.MCP.Host
+		if mcpHost == "" {
+			mcpHost = cfg.Hub.Host
+		}
+		if mcpHost == "" {
+			mcpHost = "0.0.0.0"
+		}
+		mcpPort := cfg.MCP.Port
+		if mcpPort == 0 {
+			mcpPort = mcpserver.DefaultPort
+		}
+		status := checkPort(mcpHost, mcpPort)
+		if status.inUse {
+			if status.isScionServer {
+				return fmt.Errorf("a scion server is already running on port %d\nUse 'scion server status' to check or 'scion server stop' to stop it", mcpPort)
+			}
+			return fmt.Errorf("MCP server port %d is already in use by another process", mcpPort)
+		}
+	}
 	return nil
+}
+
+// standaloneMCPStartupConfig holds the validated Hub endpoint and the
+// process-level transport auth source resolved once at startup for standalone
+// MCP mode so startStandaloneMCPServer does not re-resolve it.
+type standaloneMCPStartupConfig struct {
+	hubEndpoint       string
+	transportAuthSrc  transportauth.TokenSource
+	transportAuthMode transportauth.HeaderMode
+}
+
+// resolveStandaloneMCPStartup validates MCP listener configuration at startup
+// and, in standalone mode (without --enable-hub), resolves the process-level
+// transport auth source once. In embedded mode (--enable-hub),
+// server.mcp.hub_endpoint is ignored and nil is returned.
+func resolveStandaloneMCPStartup(cfg *config.GlobalConfig, hubEnabled bool) (*standaloneMCPStartupConfig, error) {
+	if cfg == nil || !cfg.MCP.Enabled || hubEnabled {
+		return nil, nil
+	}
+	rawEndpoint := strings.TrimSpace(cfg.MCP.HubEndpoint)
+	if rawEndpoint == "" {
+		return nil, fmt.Errorf("--enable-mcp (server.mcp.enabled) without --enable-hub requires %s", config.MCPHubEndpointKey)
+	}
+	hubEndpoint, err := config.ValidateMCPHubEndpoint(rawEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	taSrc, taMode, err := mcpserver.ResolveStandaloneTransportAuth()
+	if err != nil {
+		return nil, err
+	}
+	return &standaloneMCPStartupConfig{
+		hubEndpoint:       hubEndpoint,
+		transportAuthSrc:  taSrc,
+		transportAuthMode: taMode,
+	}, nil
+}
+
+// validateMCPStartup validates MCP listener configuration at startup.
+func validateMCPStartup(cfg *config.GlobalConfig, hubEnabled bool) error {
+	_, err := resolveStandaloneMCPStartup(cfg, hubEnabled)
+	return err
+}
+
+func mcpListenParams(cfg *config.GlobalConfig) (host string, port int, path string) {
+	host = cfg.MCP.Host
+	if host == "" {
+		host = cfg.Hub.Host
+	}
+	port = cfg.MCP.Port
+	if port == 0 {
+		port = mcpserver.DefaultPort
+	}
+	path = cfg.MCP.Path
+	if path == "" {
+		path = mcpserver.DefaultPath
+	}
+	return host, port, path
+}
+
+func launchMCPServer(
+	ctx context.Context,
+	shutdownSeq *serverShutdownSequence,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+	mcpStop *embeddedMCPStop,
+	cfg *config.GlobalConfig,
+	backend mcpserver.HubBackend,
+	healthProbe func(context.Context) error,
+	hubEndpoint string,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) error {
+	mcpHost, mcpPort, mcpPath := mcpListenParams(cfg)
+	ver := version.Short()
+
+	mcpSrv, err := mcpserver.New(mcpserver.Options{
+		Host:                   mcpHost,
+		Port:                   mcpPort,
+		Path:                   mcpPath,
+		PublicURL:              cfg.MCP.PublicURL,
+		AllowedOrigins:         cfg.MCP.AllowedOrigins,
+		MaxStreamsPerPrincipal: cfg.MCP.MaxStreamsPerPrincipal,
+		StreamWait:             cfg.MCP.StreamWait,
+		ShutdownContext:        httpDrainCtx,
+		Version:                ver,
+		Backend:                backend,
+		HubHealthProbe:         healthProbe,
+		Logger:                 slog.Default().With("component", "mcp"),
+	})
+	if err != nil {
+		return fmt.Errorf("initializing MCP server: %w", err)
+	}
+
+	shutdownSeq.addStep(shutdownPhaseMark, mcpSrv.BeginShutdown)
+
+	modeLabel := "MCP server"
+	extra := ""
+	if hubEndpoint != "" {
+		modeLabel = "standalone MCP server"
+		extra = fmt.Sprintf(", hub_endpoint=%s", hubEndpoint)
+	}
+	if cfg.MCP.PublicURL != "" {
+		log.Printf("Starting %s on %s:%d (path=%s%s, public_url=%s)", modeLabel, mcpHost, mcpPort, mcpPath, extra, cfg.MCP.PublicURL)
+	} else {
+		log.Printf("Starting %s on %s:%d (path=%s%s)", modeLabel, mcpHost, mcpPort, mcpPath, extra)
+	}
+
+	if mcpStop != nil {
+		mcpStop.markStarted()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if mcpStop != nil {
+			defer mcpStop.markStopped()
+		}
+		if err := mcpSrv.Start(ctx); err != nil {
+			errCh <- fmt.Errorf("mcp server error: %w", err)
+		}
+	}()
+	return nil
+}
+
+// startEmbeddedMCPServer builds and starts the embedded MCP HTTP listener
+// backed by an in-process RoundTripper into hubSrv.Handler(), registering its
+// BeginShutdown hook in shutdownPhaseMark and draining within httpDrainCtx
+// before Hub teardown completes.
+func startEmbeddedMCPServer(
+	ctx context.Context,
+	shutdownSeq *serverShutdownSequence,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+	mcpStop *embeddedMCPStop,
+	cfg *config.GlobalConfig,
+	hubSrv *hub.Server,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) error {
+	if cfg == nil || !cfg.MCP.Enabled {
+		return nil
+	}
+	backend := mcpserver.NewBackend(mcpserver.BackendOptions{
+		HubBaseURL: "http://in-process",
+		Transport: &mcpserver.InProcessTransport{
+			Handler: hubSrv.Handler(),
+		},
+		Version: version.Short(),
+		ExperimentChecker: func(_ context.Context, _ mcpserver.Credential, name string) (bool, error) {
+			return hubSrv.ExperimentEnabled(name), nil
+		},
+		DisableTransportAuth: true,
+	})
+	return launchMCPServer(ctx, shutdownSeq, httpDrainCtx, mcpStop, cfg, backend, nil, "", wg, errCh)
+}
+
+// startStandaloneMCPServer builds and starts the standalone MCP HTTP listener
+// backed by a network RoundTripper pointing at server.mcp.hub_endpoint, with
+// a single shared transportauth.TokenSource (for SCION_TRANSPORT_MODE=iap|
+// cloudrun_invoker), cached remote experiment probing, and Hub /healthz
+// readiness monitoring.
+func startStandaloneMCPServer(
+	ctx context.Context,
+	shutdownSeq *serverShutdownSequence,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+	cfg *config.GlobalConfig,
+	startupCfg *standaloneMCPStartupConfig,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) error {
+	if cfg == nil || !cfg.MCP.Enabled {
+		return nil
+	}
+	if startupCfg == nil {
+		var err error
+		startupCfg, err = resolveStandaloneMCPStartup(cfg, false)
+		if err != nil {
+			return err
+		}
+	}
+	warnIfPlaintextNonLoopbackHubEndpoint(startupCfg.hubEndpoint, log.Printf)
+
+	backendOpts := mcpserver.BackendOptions{
+		HubBaseURL:           startupCfg.hubEndpoint,
+		Version:              version.Short(),
+		DisableTransportAuth: false,
+		TransportAuthSource:  startupCfg.transportAuthSrc,
+		TransportAuthMode:    startupCfg.transportAuthMode,
+	}
+	return launchMCPServer(ctx, shutdownSeq, httpDrainCtx, nil, cfg, mcpserver.NewBackend(backendOpts), mcpserver.NewHubHealthProbe(backendOpts), startupCfg.hubEndpoint, wg, errCh)
+}
+
+// isNonLoopbackHTTPURL reports whether rawURL uses plaintext http:// to a
+// non-loopback host.
+func isNonLoopbackHTTPURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
+}
+
+func warnIfPlaintextNonLoopbackHubEndpoint(hubEndpoint string, warnf func(string, ...any)) {
+	if warnf != nil && isNonLoopbackHTTPURL(hubEndpoint) {
+		warnf("WARNING: standalone MCP %s %q uses plaintext http:// to a non-loopback host; caller credentials will be sent unencrypted unless protected by a service mesh or mTLS", config.MCPHubEndpointKey, hubEndpoint)
+	}
 }
 
 // checkBrokerPort checks that the runtime broker's port is free.
@@ -3050,70 +3342,73 @@ func hubInitFirewallSetting(cfg *config.GlobalConfig) firewallpolicy.Policy {
 // silently ignored.
 func buildHubServerConfig(cfg *config.GlobalConfig, hubEndpoint, devAuthToken string, adminEmailList []string, adminMode bool, maintenanceMessage string, secretBackend secret.SecretBackend) hub.ServerConfig {
 	return hub.ServerConfig{
-		StartupServerSettings:        config.ConvertGlobalToV1ServerConfig(cfg),
-		HubID:                        cfg.Hub.ResolveHubID(),
-		HubIDPinned:                  hubIDPinned(cfg),
-		HubName:                      cfg.Hub.ResolveHubName(),
-		DisableLegacyStorageFallback: cfg.Hub.DisableLegacyStorageFallback,
-		Port:                         cfg.Hub.Port,
-		Host:                         cfg.Hub.Host,
-		ReadTimeout:                  cfg.Hub.ReadTimeout,
-		WriteTimeout:                 cfg.Hub.WriteTimeout,
-		CORSEnabled:                  cfg.Hub.CORSEnabled,
-		CORSAllowedOrigins:           cfg.Hub.CORSAllowedOrigins,
-		CORSAllowedMethods:           cfg.Hub.CORSAllowedMethods,
-		CORSAllowedHeaders:           cfg.Hub.CORSAllowedHeaders,
-		CORSMaxAge:                   cfg.Hub.CORSMaxAge,
-		AuthMode:                     cfg.Auth.Mode,
-		DevAuthToken:                 devAuthToken,
-		Debug:                        enableDebug,
-		AuthorizedDomains:            cfg.Auth.AuthorizedDomains,
-		AdminEmails:                  adminEmailList,
-		UserAccessMode:               cfg.Auth.UserAccessMode,
-		DefaultUserRole:              cfg.Auth.DefaultUserRole,
-		HubEndpoint:                  hubEndpoint,
-		AgentEndpoint:                cfg.Hub.AgentEndpoint,
-		InternalURL:                  cfg.Hub.InternalURL,
-		AllowedImportSources:         cfg.Hub.AllowedImportSources,
-		SlowRequestThreshold:         cfg.SlowRequestThreshold,
-		StalledThreshold:             cfg.Hub.StalledThreshold,
-		AutoSuspendIdle:              cfg.Hub.AutoSuspendIdle,
-		IdleSuspendAfter:             cfg.Hub.IdleSuspendAfter,
-		MissingAgentGrace:            cfg.Hub.MissingAgentGrace,
-		SoftDeleteRetention:          cfg.Hub.SoftDeleteRetention,
-		SoftDeleteRetainFiles:        cfg.Hub.SoftDeleteRetainFiles,
-		AuditRetentionDays:           cfg.Hub.AuditRetentionDays,
-		ChatSearchTimeout:            chatSearchTimeout(cfg),
-		ChatSearchMaxConcurrent:      cfg.Hub.Chat.Search.MaxConcurrent,
-		Uploads:                      cfg.Hub.Uploads,
-		DatabaseMaxOpenConns:         cfg.Database.MaxOpenConns,
-		PerfTrace:                    cfg.Hub.PerfTrace,
-		CSPReportRawSamples:          cfg.Hub.CSPReportRawSamples,
-		MembershipSweepReportOnly:    cfg.Hub.MembershipSweepReportOnly,
-		ScheduleMinInterval:          scheduleMinIntervalSetting(cfg),
-		ScheduleMaxActivePerProject:  scheduleMaxActivePerProjectSetting(cfg),
-		DefaultMessageMode:           cfg.Hub.DefaultMessageMode,
-		LaunchTimeout:                cfg.Hub.LaunchTimeout,
-		LaunchKeepaliveSeconds:       cfg.Hub.LaunchKeepaliveSeconds,
-		ConduitTCPAllowedPorts:       append([]int(nil), cfg.Hub.Conduit.TCPAllowedPorts...),
-		ConduitPolicy:                conduitPolicySetting(cfg),
-		TrustedProxies:               append([]string(nil), cfg.TrustedProxies...),
-		TransportTrustedProxies:      append([]string(nil), cfg.TrustedProxies...),
-		TransportTrustedProxiesSet:   cfg.TrustedProxiesSet,
-		ConduitGrantKeyActivation:    conduitGrantKeyActivationSetting(cfg),
-		ConduitAuthzRecheckInterval:  conduitAuthzRecheckIntervalSetting(cfg),
-		ConduitUserStreamAuthzMax:    conduitUserStreamAuthzMaxSetting(cfg),
-		ConduitProxySessionMaxAge:    conduitProxySessionMaxAgeSetting(cfg),
-		ConduitTargetStreamDeadlines: cfg.Hub.Conduit.TargetStreamDeadlinesValue(),
-		AgentRunScope:                agentRunScopeSetting(cfg),
-		InitFirewall:                 hubInitFirewallSetting(cfg),
-		AdminMode:                    adminMode,
-		MaintenanceMessage:           maintenanceMessage,
-		SchedulerIntervalSeconds:     cfg.Scheduler.IntervalSeconds,
-		SchedulerMaxConcurrency:      cfg.Scheduler.MaxConcurrency, // *int: nil = use default, *0 = unlimited
-		MoveBundle:                   cfg.Reincarnate.MoveBundle,
-		Workstation:                  !hostedMode,
-		ConfigPath:                   serverConfigPath,
+		StartupServerSettings:         config.ConvertGlobalToV1ServerConfig(cfg),
+		HubID:                         cfg.Hub.ResolveHubID(),
+		HubIDPinned:                   hubIDPinned(cfg),
+		HubName:                       cfg.Hub.ResolveHubName(),
+		DisableLegacyStorageFallback:  cfg.Hub.DisableLegacyStorageFallback,
+		Port:                          cfg.Hub.Port,
+		Host:                          cfg.Hub.Host,
+		ReadTimeout:                   cfg.Hub.ReadTimeout,
+		WriteTimeout:                  cfg.Hub.WriteTimeout,
+		CORSEnabled:                   cfg.Hub.CORSEnabled,
+		CORSAllowedOrigins:            cfg.Hub.CORSAllowedOrigins,
+		CORSAllowedMethods:            cfg.Hub.CORSAllowedMethods,
+		CORSAllowedHeaders:            cfg.Hub.CORSAllowedHeaders,
+		CORSMaxAge:                    cfg.Hub.CORSMaxAge,
+		AuthMode:                      cfg.Auth.Mode,
+		DevAuthToken:                  devAuthToken,
+		Debug:                         enableDebug,
+		AuthorizedDomains:             cfg.Auth.AuthorizedDomains,
+		AdminEmails:                   adminEmailList,
+		UserAccessMode:                cfg.Auth.UserAccessMode,
+		DefaultUserRole:               cfg.Auth.DefaultUserRole,
+		HubEndpoint:                   hubEndpoint,
+		AgentEndpoint:                 cfg.Hub.AgentEndpoint,
+		InternalURL:                   cfg.Hub.InternalURL,
+		AllowedImportSources:          cfg.Hub.AllowedImportSources,
+		SlowRequestThreshold:          cfg.SlowRequestThreshold,
+		StalledThreshold:              cfg.Hub.StalledThreshold,
+		AutoSuspendIdle:               cfg.Hub.AutoSuspendIdle,
+		IdleSuspendAfter:              cfg.Hub.IdleSuspendAfter,
+		BackgroundLivenessCapLocal:    cfg.Hub.BackgroundLivenessCapLocal,
+		BackgroundLivenessCapReserved: cfg.Hub.BackgroundLivenessCapReserved,
+		MissingAgentGrace:             cfg.Hub.MissingAgentGrace,
+		MessageReadyHold:              cfg.Hub.MessageReadyHold,
+		SoftDeleteRetention:           cfg.Hub.SoftDeleteRetention,
+		SoftDeleteRetainFiles:         cfg.Hub.SoftDeleteRetainFiles,
+		AuditRetentionDays:            cfg.Hub.AuditRetentionDays,
+		ChatSearchTimeout:             chatSearchTimeout(cfg),
+		ChatSearchMaxConcurrent:       cfg.Hub.Chat.Search.MaxConcurrent,
+		Uploads:                       cfg.Hub.Uploads,
+		DatabaseMaxOpenConns:          cfg.Database.MaxOpenConns,
+		PerfTrace:                     cfg.Hub.PerfTrace,
+		CSPReportRawSamples:           cfg.Hub.CSPReportRawSamples,
+		MembershipSweepReportOnly:     cfg.Hub.MembershipSweepReportOnly,
+		ScheduleMinInterval:           scheduleMinIntervalSetting(cfg),
+		ScheduleMaxActivePerProject:   scheduleMaxActivePerProjectSetting(cfg),
+		DefaultMessageMode:            cfg.Hub.DefaultMessageMode,
+		LaunchTimeout:                 cfg.Hub.LaunchTimeout,
+		LaunchKeepaliveSeconds:        cfg.Hub.LaunchKeepaliveSeconds,
+		ConduitTCPAllowedPorts:        append([]int(nil), cfg.Hub.Conduit.TCPAllowedPorts...),
+		ConduitPolicy:                 conduitPolicySetting(cfg),
+		TrustedProxies:                append([]string(nil), cfg.TrustedProxies...),
+		TransportTrustedProxies:       append([]string(nil), cfg.TrustedProxies...),
+		TransportTrustedProxiesSet:    cfg.TrustedProxiesSet,
+		ConduitGrantKeyActivation:     conduitGrantKeyActivationSetting(cfg),
+		ConduitAuthzRecheckInterval:   conduitAuthzRecheckIntervalSetting(cfg),
+		ConduitUserStreamAuthzMax:     conduitUserStreamAuthzMaxSetting(cfg),
+		ConduitProxySessionMaxAge:     conduitProxySessionMaxAgeSetting(cfg),
+		ConduitTargetStreamDeadlines:  cfg.Hub.Conduit.TargetStreamDeadlinesValue(),
+		AgentRunScope:                 agentRunScopeSetting(cfg),
+		InitFirewall:                  hubInitFirewallSetting(cfg),
+		AdminMode:                     adminMode,
+		MaintenanceMessage:            maintenanceMessage,
+		SchedulerIntervalSeconds:      cfg.Scheduler.IntervalSeconds,
+		SchedulerMaxConcurrency:       cfg.Scheduler.MaxConcurrency, // *int: nil = use default, *0 = unlimited
+		MoveBundle:                    cfg.Reincarnate.MoveBundle,
+		Workstation:                   !hostedMode,
+		ConfigPath:                    serverConfigPath,
 		StartClaim: hub.StartClaimSettings{
 			LeaseTTL:              cfg.Hub.StartClaimLeaseTTL,
 			MaxDuration:           cfg.Hub.StartMaxDuration,
@@ -3305,6 +3600,9 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 	if err := hubSrv.RegisterConversionPlanMetrics(mp); err != nil {
 		log.Printf("WARNING: hub conversion plan metrics disabled: %v", err)
 	}
+	if err := hubSrv.RegisterTriggerInstallationRoleFallbackMetrics(mp); err != nil {
+		log.Printf("WARNING: hub trigger installation role fallback metrics disabled: %v", err)
+	}
 	if err := hubSrv.RegisterRuntimeOrphanMetrics(mp); err != nil {
 		log.Printf("WARNING: hub runtime orphan metrics disabled: %v", err)
 	}
@@ -3329,6 +3627,12 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 		log.Printf("WARNING: hub chat search metrics disabled: %v", err)
 	} else {
 		hubSrv.SetChatSearchMetrics(searchRec)
+	}
+
+	if evalRec, err := hub.NewOTelSystemOneEvaluateMetrics(mp); err != nil {
+		log.Printf("WARNING: hub system one evaluate metrics disabled: %v", err)
+	} else {
+		hubSrv.SetSystemOneEvaluateMetrics(evalRec)
 	}
 
 	if refreshRec, err := hub.NewOTelConduitAgentRefreshMetrics(mp); err != nil {
@@ -3359,6 +3663,12 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 		log.Printf("WARNING: hub quota capacity metrics disabled: %v", err)
 	} else {
 		hubSrv.SetQuotaCapacityMetrics(capacityRec)
+	}
+
+	if budgetRec, err := hub.NewOTelTokenBudgetMetrics(mp); err != nil {
+		log.Printf("WARNING: hub token budget metrics disabled: %v", err)
+	} else {
+		hubSrv.SetTokenBudgetMetrics(budgetRec)
 	}
 
 	if portProxyRec, err := hub.NewOTelPortProxyMetrics(mp); err != nil {
@@ -3609,6 +3919,7 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 	hubSrv.SetRequestLogger(requestLogger)
 	hubSrv.SetPluginManager(pluginMgr)
 	hubSrv.SetIntegrationHA(cfg.Database.Driver, entClient, cfg.Database.URL)
+	hubSrv.SetPluginDBMaxOpenConns(cfg.Database.PluginMaxOpenConns)
 	if messageLogger != nil {
 		hubSrv.SetMessageLogger(messageLogger)
 	}
@@ -3758,6 +4069,10 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 		return nil, fmt.Errorf("operational settings init failed after retries (driver=%s): %w",
 			cfg.Database.Driver, err)
 	}
+	// One-time audited startup backfill for pre-existing installation-token
+	// dispatch_agent triggers with empty agentRole and legacy explicit roles
+	// with empty agentRoleSource (ptone/scion#9837 §4.1, R1, N1).
+	runTriggerInstallationRoleBackfill(ctx, s, hubSrv)
 	// Test admin tier G8, second half: no federation in the stored
 	// operational settings either.
 	if err := hubSrv.VerifyTestAdminFederationOff(); err != nil {
@@ -4300,7 +4615,7 @@ func newEventPublisher(ctx context.Context, cfg *config.GlobalConfig, dbRec dbme
 		if dbRec == nil {
 			dbRec = dbmetrics.NewDisabled()
 		}
-		pub, err := hub.NewPostgresEventPublisher(ctx, cfg.Database.URL, dbRec, logging.Subsystem("hub.events"))
+		pub, err := startPostgresEventPublisher(ctx, cfg.Database.URL, dbRec, logging.Subsystem("hub.events"), hub.WithEventPoolMaxConns(cfg.Database.EventPoolMaxConns))
 		if err != nil {
 			if hostedHAGuardsRequired(cfg) {
 				return nil, fmt.Errorf("failed to start required Postgres event publisher: %w", err)
@@ -4335,7 +4650,7 @@ func newCommandBus(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 		}
 		return mgr.IsConnected(brokerID)
 	}
-	bus, err := startPostgresCommandBus(ctx, cfg.Database.URL, ownsLocally, hubSrv.ReconcileBroker, logging.Subsystem("hub.commandbus"))
+	bus, err := startPostgresCommandBus(ctx, cfg.Database.URL, ownsLocally, hubSrv.EnqueueReconcileBroker, logging.Subsystem("hub.commandbus"), hub.WithCommandBusMaxConns(cfg.Database.CommandBusMaxConns))
 	if err != nil {
 		overrideVal, explicit, _ := hubSrv.ConduitOverrideState()
 		if explicit && overrideVal && hostedHAGuardsRequired(cfg) {
@@ -4348,9 +4663,26 @@ func newCommandBus(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 	return bus, nil
 }
 
+// startPostgresEventPublisher starts the Postgres event publisher (a test seam).
+var startPostgresEventPublisher = func(ctx context.Context, dsn string, metrics dbmetrics.Recorder, logger *slog.Logger, opts ...hub.PostgresEventPublisherOption) (hub.EventPublisher, error) {
+	return hub.NewPostgresEventPublisher(ctx, dsn, metrics, logger, opts...)
+}
+
+// injectPluginDatabaseCreds adds Postgres database wiring keys to hubCreds for
+// hub-managed broker plugins. It is a no-op for SQLite.
+func injectPluginDatabaseCreds(hubCreds map[string]string, db config.DatabaseConfig) {
+	if db.Driver != "" && db.Driver != "sqlite" {
+		hubCreds["database_driver"] = db.Driver
+		hubCreds["database_url"] = db.URL
+		if db.PluginMaxOpenConns > 0 {
+			hubCreds["database_max_open_conns"] = strconv.Itoa(db.PluginMaxOpenConns)
+		}
+	}
+}
+
 // startPostgresCommandBus starts the Postgres command bus (a test seam).
-var startPostgresCommandBus = func(ctx context.Context, dsn string, ownsLocally func(string) bool, reconcile func(context.Context, string), logger *slog.Logger) (hub.CommandBus, error) {
-	return hub.NewPostgresCommandBus(ctx, dsn, ownsLocally, reconcile, logger)
+var startPostgresCommandBus = func(ctx context.Context, dsn string, ownsLocally func(string) bool, reconcile func(context.Context, string), logger *slog.Logger, opts ...hub.PostgresCommandBusOption) (hub.CommandBus, error) {
+	return hub.NewPostgresCommandBus(ctx, dsn, ownsLocally, reconcile, logger, opts...)
 }
 
 // hubNewFn constructs the hub.Server inside initHubServer (a test seam so
@@ -5204,10 +5536,10 @@ func isObserverBroker(pluginMgr *scionplugin.Manager, name string) bool {
 }
 
 // initPluginManager creates and loads a plugin manager from versioned settings.
-// The secretBackend parameter (may be nil) enables one-shot migration of inline
+// The secretBackend parameter (may be nil) enables one-shot migration of plugin
 // secrets to the backend before ResolvePluginConfig strips them.
 // The dataStore parameter (may be nil) is used to acquire an advisory lock
-// around the inline secrets migration to prevent races across replicas.
+// around the plugin secrets migration to prevent races across replicas.
 func initPluginManager(ctx context.Context, secretBackend secret.SecretBackend, dataStore store.Store) *scionplugin.Manager {
 	logger := logging.Subsystem("plugin")
 	mgr := scionplugin.NewManager(logger)
@@ -5234,11 +5566,11 @@ func initPluginManager(ctx context.Context, secretBackend secret.SecretBackend, 
 		Broker: make(map[string]scionplugin.PluginEntry),
 	}
 	// Migrate plugin secrets under advisory lock to prevent concurrent replicas
-	// from racing the one-shot migration (audit finding C6). The lock key stays
-	// LockInlineSecretsMigration: it is a persisted name, and renaming it would
-	// stop replicas on different versions from excluding each other.
+	// from racing the one-shot migration (audit finding C6). The numeric value of
+	// LockPluginSecretsMigration (0x5C100011) is a persisted advisory-lock key and
+	// must not change, or replicas on different versions will not exclude each other.
 	if secretBackend != nil {
-		runWithAdvisoryLock(ctx, dataStore, store.LockInlineSecretsMigration, "plugin secrets migration", func() {
+		runWithAdvisoryLock(ctx, dataStore, store.LockPluginSecretsMigration, "plugin secrets migration", func() {
 			for name, entry := range vs.Server.Plugins.Broker {
 				secretmigration.MigratePluginSecrets(ctx, secretBackend, name, entry.Config, entry.ConfigFile)
 			}
@@ -5273,6 +5605,7 @@ func initPluginManager(ctx context.Context, secretBackend secret.SecretBackend, 
 			TLSSkipVerify: entry.TLSSkipVerify,
 			AuthType:      entry.AuthType,
 			AuthAudience:  entry.AuthAudience,
+			Surface:       entry.Surface,
 		}
 	}
 

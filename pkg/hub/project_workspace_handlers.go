@@ -57,6 +57,13 @@ const maxUploadTotalSize = 100 * 1024 * 1024
 // use server.hub.uploads.max_workspace_file_size instead.
 const maxUploadFileSize = 50 * 1024 * 1024
 
+// WorkspaceUploadMaxFileBytes returns the effective per-file size limit for
+// workspace and shared-dir uploads, backed by live Layer-1 opsettings
+// (server.hub.uploads.max_workspace_file_size, ptone/scion#9619).
+func (s *Server) WorkspaceUploadMaxFileBytes(_ context.Context) int64 {
+	return s.ResolvedUploads().EffectiveMaxWorkspaceFileSize()
+}
+
 // maxEditableFileSize is the maximum file size the editor will serve for inline editing (1MB).
 const maxEditableFileSize = 1 * 1024 * 1024
 
@@ -318,6 +325,9 @@ func (walkDirSearcher) Search(root *os.Root, query string, limit int) (FileSearc
 			return err
 		}
 		if path == "." || d.IsDir() {
+			return nil
+		}
+		if isUploadPartialName(d.Name()) {
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -730,7 +740,10 @@ func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Req
 
 	// Validate every file (the field name is its relative path) before
 	// writing any, so a refused file leaves the workspace unchanged.
-	maxFile := s.ResolvedUploads().EffectiveMaxWorkspaceFileSize()
+	// Legacy single-request multipart uploads remain clamped to 100 MiB
+	// (config.MaxUploadFileSize) regardless of max_workspace_file_size; larger
+	// files use resumable chunked uploads.
+	maxFile := min(s.ResolvedUploads().EffectiveMaxWorkspaceFileSize(), config.MaxUploadFileSize)
 	for relPath, fileHeaders := range r.MultipartForm.File {
 		if err := validateWorkspaceWritePath(relPath); err != nil {
 			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", relPath, err.Error()))
@@ -919,6 +932,9 @@ func writeDirectoryToZip(zw *zip.Writer, root *os.Root) error {
 		}
 
 		if path == "." || d.IsDir() {
+			return nil
+		}
+		if isUploadPartialName(d.Name()) {
 			return nil
 		}
 
@@ -1388,6 +1404,10 @@ func (s *Server) projectStorageLayout() (projectfs.Layout, error) {
 // declare (projectfs.ErrNoMount). Its message is fixed and carries no path.
 var errSharedDirNotDeclared = errors.New("shared directory is not declared on this project")
 
+// errSharedDirRequiresColocatedBroker is returned on the local layout for a
+// git-backed project that has no co-located runtime broker provider.
+var errSharedDirRequiresColocatedBroker = errors.New("shared directory file browsing requires a co-located runtime broker")
+
 // resolveSharedDirPath resolves where a project's shared directory lives,
 // through the layout authority (pkg/projectfs) on the Layout from
 // sharedDirLayout.
@@ -1476,7 +1496,7 @@ func (s *Server) resolveSharedDirMount(ctx context.Context, project *store.Proje
 		return localSharedDirResolution(sdPath, providerCount, mount), nil
 	}
 
-	return nil, fmt.Errorf("shared directory file browsing requires a co-located runtime broker")
+	return nil, errSharedDirRequiresColocatedBroker
 }
 
 // localSharedDirResolution wraps a local-layout shared dir path, already
@@ -1757,8 +1777,8 @@ func writeWorkspaceFileError(w http.ResponseWriter, kind, relPath string, err er
 	}
 }
 
-// workspaceBodyLimit returns the request body cap for workspace file writes
-// and uploads: maxUploadTotalSize, unless a test lowered it through
+// workspaceBodyLimit returns the request body cap for file writes and uploads:
+// maxUploadTotalSize, unless a test lowered it through
 // workspaceBodyLimitForTest.
 func (s *Server) workspaceBodyLimit() int64 {
 	if s.workspaceBodyLimitForTest > 0 {
@@ -1768,15 +1788,14 @@ func (s *Server) workspaceBodyLimit() int64 {
 }
 
 // writeWorkspaceBodyTooLarge answers 413 when err is, or wraps, the error
-// http.MaxBytesReader returns past the workspace body limit, and reports
-// whether it did.
+// http.MaxBytesReader returns past the body limit, and reports whether it did.
 func writeWorkspaceBodyTooLarge(w http.ResponseWriter, err error) bool {
 	var tooLarge *http.MaxBytesError
 	if !errors.As(err, &tooLarge) {
 		return false
 	}
 	writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
-		fmt.Sprintf("Request body exceeds the %d byte limit", tooLarge.Limit), nil)
+		fmt.Sprintf("Request body exceeds the %s limit", formatByteSize(tooLarge.Limit)), nil)
 	return true
 }
 
@@ -1850,10 +1869,22 @@ func (s *Server) handleProjectWorkspacePull(w http.ResponseWriter, r *http.Reque
 		pullResult, err = util.PullSharedWorkspace(workspacePath, cloneURL, "")
 	} else {
 		if refuseErr := s.refuseSSHCloneURL(ctx, project, cloneURL); refuseErr != nil {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, refuseErr.Error(), nil)
+			if !writeSharedCloneSourceRefused(w, refuseErr) {
+				slog.Warn("shared workspace pull: failed to check ssh clone URL",
+					"project_id", project.ID, "error", refuseErr.Error())
+				InternalError(w)
+			}
 			return
 		}
-		token, hardening := s.hostGitAccess(ctx, project, cloneURL)
+		token, hardening, accessErr := s.resolveHostGitAccess(ctx, project, cloneURL)
+		if accessErr != nil {
+			if !writeSharedCloneSourceRefused(w, accessErr) {
+				slog.Warn("shared workspace pull: failed to resolve git access",
+					"project_id", project.ID, "error", accessErr.Error())
+				InternalError(w)
+			}
+			return
+		}
 		pullResult, err = util.PullSharedWorkspaceHardened(workspacePath, cloneURL, token, hardening)
 	}
 	if err != nil {
@@ -1991,6 +2022,11 @@ func (s *Server) handleProjectWorkspaceRoutes(w http.ResponseWriter, r *http.Req
 		filePath := strings.TrimPrefix(subPath, "workspace/files")
 		filePath = strings.TrimPrefix(filePath, "/")
 		s.handleProjectWorkspace(w, r, project, filePath)
+
+	case subPath == "workspace/uploads" || strings.HasPrefix(subPath, "workspace/uploads/"):
+		uploadSubPath := strings.TrimPrefix(subPath, "workspace/uploads")
+		uploadSubPath = strings.TrimPrefix(uploadSubPath, "/")
+		s.handleProjectWorkspaceUploads(w, r, project, uploadSubPath)
 
 	default:
 		// Reached only for a workspace subpath with no handler, e.g.

@@ -42,16 +42,14 @@ const permissionAgentRead = "agent.read"
 // routes. It carries the agent record the handler read from the store so
 // the launcher rule decides from that record.
 func agentStatusReadResource(a *store.Agent) Resource {
-	r := agentResource(a)
-	r.launchedTarget = a
-	return r
+	return agentResource(a).WithLaunchedTarget(a)
 }
 
 // descendantStatusReadHolds reports whether caller launched the target agent
 // of resource, directly or through its descendants, in caller's project,
 // for a single-agent read.
 //
-// Every fact about the target comes from resource.launchedTarget, the
+// Every fact about the target comes from resource.LaunchedTarget(), the
 // handler's store record: the caller is an entry of its stored Ancestry
 // (written at create from the creator's authenticated identity and its
 // own stored Ancestry, and never rewritten), and its stored ProjectID must
@@ -65,7 +63,7 @@ func descendantStatusReadHolds(caller AgentIdentity, resource Resource, action A
 	if _, ok := caller.(*hubDeliveryIdentity); ok {
 		return false
 	}
-	target := resource.launchedTarget
+	target := resource.LaunchedTarget()
 	if target == nil || resource.Type != "agent" || target.ID == "" || target.ID != resource.ID {
 		return false
 	}

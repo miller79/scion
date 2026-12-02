@@ -23,9 +23,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -573,6 +576,45 @@ func TestAgentSecretsP2_CreateAgent_CanaryNoLeak(t *testing.T) {
 	assert.Contains(t, logCapture.String(), "[REDACTED]")
 }
 
+// TestAgentSecretsP2_CreateAgent_CanaryNoLeak_RestoresStderrSlog is a
+// regression test for ptone/scion#10424: after a slog.SetDefault(capture) ->
+// slog.SetDefault(orig) cycle under hubtestutil.RunTestMain, subsequent
+// slog.Info and stdlib log.Print calls must still write to os.Stderr rather
+// than being swallowed by the finished test's capture handler.
+func TestAgentSecretsP2_CreateAgent_CanaryNoLeak_RestoresStderrSlog(t *testing.T) {
+	logCapture := newRecordingSlogHandler()
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(logCapture))
+	slog.Info("canary-capture-only")
+	slog.SetDefault(origLogger)
+
+	require.Contains(t, logCapture.String(), "canary-capture-only")
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	defer func() { os.Stderr = origStderr }()
+
+	slog.Info("post-restore-slog-info")
+	log.Print("post-restore-stdlib-log")
+
+	_ = w.Close()
+	os.Stderr = origStderr
+	stderrBytes, err := io.ReadAll(r)
+	_ = r.Close()
+	require.NoError(t, err)
+	stderrText := string(stderrBytes)
+
+	assert.NotContains(t, logCapture.String(), "post-restore-slog-info",
+		"slog.Info after restore must not leak into finished capture handler")
+	assert.NotContains(t, logCapture.String(), "post-restore-stdlib-log",
+		"log.Print after restore must not leak into finished capture handler")
+	assert.Contains(t, stderrText, "INFO", "expected INFO level in stderr slog output")
+	assert.Contains(t, stderrText, "post-restore-slog-info", "expected slog.Info output on stderr after restore")
+	assert.Contains(t, stderrText, "post-restore-stdlib-log", "expected stdlib log.Print output on stderr after restore")
+}
+
 func TestAgentSecretsP2_CreateAgent_Headless(t *testing.T) {
 	srv, s, owner, _, project, _, _ := setupAgentSecretsTestFixture(t, true)
 	attachOnlineBrokerForP2Test(t, srv, s, project)
@@ -737,8 +779,7 @@ func TestAgentSecretsP2_L1_SoftDeleteRaceAndRetryCleanup(t *testing.T) {
 		require.NoError(t, err)
 
 		// Soft-delete agentX.
-		agentX.DeletedAt = time.Now().UTC()
-		require.NoError(t, s.UpdateAgent(ctx, agentX))
+		markAgentSoftDeletedAt(t, ctx, s, agentX.ID, time.Now().UTC())
 
 		// PUT returns 404.
 		rec := doRequestAsUser(t, srv, owner, http.MethodPut, "/api/v1/secrets/LATE", SetSecretRequest{

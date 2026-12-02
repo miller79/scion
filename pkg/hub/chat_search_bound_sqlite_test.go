@@ -227,9 +227,17 @@ func newReaderBackedSearchStore(t *testing.T) (WebChatStore, *sql.DB) {
 	t.Cleanup(func() { _ = reader.Close() })
 	wcs := NewWebChatStore(main, "sqlite", WithSearchDB(reader))
 	require.NoError(t, wcs.Init())
+	_, err = main.Exec(`CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY, project_id TEXT, kind TEXT NOT NULL DEFAULT 'group',
+    surface TEXT NOT NULL DEFAULT 'native', external_ref TEXT NOT NULL DEFAULT '',
+    parent_ref TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '',
+    default_agent_id TEXT, drift_state TEXT NOT NULL DEFAULT 'active',
+    last_activity_at DATETIME, last_message_seq INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME, deleted_at DATETIME)`)
+	require.NoError(t, err)
 	_, err = main.Exec(`CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '',
-    msg TEXT NOT NULL DEFAULT '', channel TEXT, thread_id TEXT, created DATETIME NOT NULL)`)
+    msg TEXT NOT NULL DEFAULT '', channel TEXT, thread_id TEXT, conversation_id TEXT, created DATETIME NOT NULL)`)
 	require.NoError(t, err)
 	return wcs, main
 }
@@ -246,7 +254,7 @@ func TestSearchChatMessages_ReadOnlyHandle(t *testing.T) {
 	insertTestMessage(t, main, "dm", "proj-1", "dm:agent:x:user:other", "user:a", "needle in a dm", now.Add(2*time.Second))
 
 	sq := wcs.(*sqliteWebChatStore)
-	require.NotNil(t, sq.searchDB, "the store must search on the reader")
+	require.NotNil(t, sq.SearchDB(), "the store must search on the reader")
 	assert.Equal(t, []string{"p1"}, searchIDs(t, wcs, ChatSearchFilter{Query: "needle", ProjectID: "proj-1", DMParticipantUserID: "me"}))
 	assert.Equal(t, []string{"p2", "p1"}, searchIDs(t, wcs, ChatSearchFilter{Query: "needle", ProjectIDs: []string{"proj-1", "proj-2"}, DMParticipantUserID: "me"}))
 
@@ -624,7 +632,7 @@ func TestChatSearch_ScopeLookupDeadlineKeepsScope(t *testing.T) {
 // rows that share a timestamp, newest first.
 func TestSearchChatMessages_ReaderPagesWithCursor(t *testing.T) {
 	wcs, main := newReaderBackedSearchStore(t)
-	require.NotNil(t, wcs.(*sqliteWebChatStore).searchDB, "the store must search on the reader")
+	require.NotNil(t, wcs.(*sqliteWebChatStore).SearchDB(), "the store must search on the reader")
 	base := time.Date(2026, 11, 9, 12, 0, 0, 123456789, time.UTC)
 	for i := 0; i < 7; i++ {
 		insertTestMessage(t, main, fmt.Sprintf("m%d", i), "proj-1", "topic-1", "user:a", "needle", base.Add(time.Duration(i)*time.Second))

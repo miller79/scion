@@ -17,16 +17,27 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts/remotefetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 )
 
 // fakeSkillTransport serves the GitHub git trees and raw endpoints in
@@ -465,6 +476,176 @@ func TestGitHubSkillResolver_Parallel_RecoversPanic(t *testing.T) {
 	}
 }
 
+// panicFromSentinelFrame is intentionally non-inlined so its function name
+// appears verbatim in runtime/debug.Stack() if a recovery handler logs a raw
+// stack trace.
+//
+//go:noinline
+func panicFromSentinelFrame(panicVal any) {
+	panic(panicVal)
+}
+
+type sentinelPanicTransport struct {
+	fakeSkillTransport
+	panicVal any
+}
+
+func (p *sentinelPanicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, ":skills/boom") {
+		panicFromSentinelFrame(p.panicVal)
+	}
+	return p.fakeSkillTransport.RoundTrip(req)
+}
+
+// assertNoForbiddenInRecords fails if any captured slog record contains a
+// forbidden substring or includes raw "panic" / "stack" attributes.
+func assertNoForbiddenInRecords(t *testing.T, records []slog.Record, forbidden []string) {
+	t.Helper()
+	for _, rec := range records {
+		line, attrs := refLogRender(t, rec)
+		if _, hasPanic := attrs["panic"]; hasPanic {
+			t.Errorf("log record must not include raw panic attribute: %s", line)
+		}
+		if _, hasStack := attrs["stack"]; hasStack {
+			t.Errorf("log record must not include raw stack attribute: %s", line)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(line, secret) {
+				t.Errorf("log record %q contains forbidden material %q: %s", rec.Message, secret, line)
+			}
+		}
+	}
+}
+
+// TestGitHubSkillResolver_PanicOutcome_NoSecretOrStackInLogs verifies that
+// panicOutcome logs only the redacted skill ref and the panic type — never the
+// panic value and never a raw stack trace (checked via the non-inlined
+// panicFromSentinelFrame frame name and absence of "panic"/"stack" attributes)
+// across all captured slog records.
+func TestGitHubSkillResolver_PanicOutcome_NoSecretOrStackInLogs(t *testing.T) {
+	const tokenSecret = "ghp_secretTokenValueMustNotLeak12345"
+
+	cases := []struct {
+		name          string
+		panicVal      any
+		wantPanicType string
+		forbidden     []string
+	}{
+		{
+			name:          "string panic value",
+			panicVal:      "auth failed with " + tokenSecret,
+			wantPanicType: "string",
+			forbidden:     []string{tokenSecret, "panicFromSentinelFrame", "test-token"},
+		},
+		{
+			name:          "error panic value",
+			panicVal:      errors.New("Bearer " + tokenSecret),
+			wantPanicType: "*errors.errorString",
+			forbidden:     []string{tokenSecret, "panicFromSentinelFrame", "test-token"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureSlog(t)
+			pt := &sentinelPanicTransport{
+				panicVal: tc.panicVal,
+			}
+			r := &GitHubSkillResolver{
+				httpClient: &http.Client{Transport: pt},
+				token:      "test-token",
+				apiBase:    "http://github.invalid",
+				rawBase:    "http://github.invalid/raw",
+			}
+
+			refs := []api.SkillReference{skillRef("skill-0"), skillRef("boom")}
+			res, err := r.Resolve(context.Background(), refs, ResolveOpts{})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if got, want := resolvedNames(res), []string{"skill-0"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("resolved = %v, want %v", got, want)
+			}
+			if len(res.Errors) != 1 {
+				t.Fatalf("got %d errors, want 1: %+v", len(res.Errors), res.Errors)
+			}
+			e := res.Errors[0]
+			if e.URI != refs[1].URI || e.Code != SkillErrCodeResolveFailed {
+				t.Errorf("error = %+v, want %s for %s", e, SkillErrCodeResolveFailed, refs[1].URI)
+			}
+			if e.Message != "internal error during GitHub skill resolution" {
+				t.Errorf("error message = %q, want generic message", e.Message)
+			}
+
+			_, attrs := refLogFind(t, *records, "github: panic during skill resolution")
+			refLogAssertAttr(t, attrs, "uri", refs[1].URI)
+			refLogAssertAttr(t, attrs, "panic_type", tc.wantPanicType)
+			assertNoForbiddenInRecords(t, *records, tc.forbidden)
+			for _, secret := range tc.forbidden {
+				if strings.Contains(e.Message, secret) {
+					t.Errorf("returned error contains forbidden material %q: %q", secret, e.Message)
+				}
+			}
+		})
+	}
+}
+
+// TestGitHubSkillResolver_CachedFlightPanic_NoSecretInLogsOrError verifies
+// that a panic recovered inside GitHubResolutionCache's singleflight goroutine
+// (the default production path when resolutionCache != nil) logs only the
+// redacted ref and panic type and returns a generic error without the panic
+// value or raw stack trace across all captured slog records.
+func TestGitHubSkillResolver_CachedFlightPanic_NoSecretInLogsOrError(t *testing.T) {
+	const tokenSecret = "ghp_cachedFlightSecretMustNotLeak67890"
+
+	cache, err := newTestResolutionCache(t.TempDir(), 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NewGitHubResolutionCache: %v", err)
+	}
+
+	records := captureSlog(t)
+	pt := &sentinelPanicTransport{
+		panicVal: "cached fetch failed with " + tokenSecret,
+	}
+	r := &GitHubSkillResolver{
+		httpClient:      &http.Client{Transport: pt},
+		token:           "test-token",
+		apiBase:         "http://github.invalid",
+		rawBase:         "http://github.invalid/raw",
+		resolutionCache: cache,
+	}
+
+	refs := []api.SkillReference{skillRef("skill-0"), skillRef("boom")}
+	res, err := r.Resolve(context.Background(), refs, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got, want := resolvedNames(res), []string{"skill-0"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resolved = %v, want %v", got, want)
+	}
+	if len(res.Errors) != 1 {
+		t.Fatalf("got %d errors, want 1: %+v", len(res.Errors), res.Errors)
+	}
+	e := res.Errors[0]
+	if e.URI != refs[1].URI || e.Code != SkillErrCodeResolveFailed {
+		t.Errorf("error = %+v, want %s for %s", e, SkillErrCodeResolveFailed, refs[1].URI)
+	}
+	if e.Message != "internal error during GitHub skill resolution" {
+		t.Errorf("error message = %q, want generic message", e.Message)
+	}
+
+	_, attrs := refLogFind(t, *records, "github: panic during skill resolution")
+	refLogAssertAttr(t, attrs, "uri", refs[1].URI+" (default)")
+	refLogAssertAttr(t, attrs, "panic_type", "string")
+	forbidden := []string{tokenSecret, "panicFromSentinelFrame", "test-token"}
+	assertNoForbiddenInRecords(t, *records, forbidden)
+	for _, secret := range forbidden {
+		if strings.Contains(e.Message, secret) {
+			t.Errorf("returned error contains forbidden material %q: %q", secret, e.Message)
+		}
+	}
+}
+
 // TestGitHubSkillResolver_Parallel_SharedCacheSingleFlight checks that
 // duplicate refs resolved in parallel through the resolution cache still
 // share one fetch.
@@ -490,4 +671,554 @@ func TestGitHubSkillResolver_Parallel_SharedCacheSingleFlight(t *testing.T) {
 	if len(ft.listed) != 1 {
 		t.Errorf("listed %d times, want 1 shared fetch", len(ft.listed))
 	}
+}
+
+func testGitBlobSHA1(content []byte) string {
+	h := sha1.New()
+	_, _ = fmt.Fprintf(h, "blob %d\x00", len(content))
+	_, _ = h.Write(content)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// parallelFileDoer is a githubfetch.Doer that serves multi-file skill trees
+// and tracks concurrent raw-file downloads without network I/O.
+type parallelFileDoer struct {
+	fileCount int
+	onRaw     func(ctx context.Context, skillName, fileName string) (*githubfetch.Response, error)
+
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	rawStarts   atomic.Int32
+}
+
+func (d *parallelFileDoer) fileContent(skillName, fileName string) []byte {
+	return []byte(fmt.Sprintf("content of %s/%s\n", skillName, fileName))
+}
+
+func (d *parallelFileDoer) fileNames() []string {
+	names := make([]string, d.fileCount)
+	for i := range names {
+		names[i] = fmt.Sprintf("file-%02d.txt", i)
+	}
+	return names
+}
+
+func (d *parallelFileDoer) Open(ctx context.Context, req githubfetch.Request) (*githubfetch.Response, error) {
+	u, err := url.Parse(req.URL)
+	if err != nil {
+		return nil, err
+	}
+	const listPrefix = "/repos/owner/repo/git/trees/" + testCommitSHA + ":skills/"
+	const rawPrefix = "/raw/owner/repo/" + testCommitSHA + "/skills/"
+
+	switch {
+	case strings.HasPrefix(u.Path, listPrefix):
+		skillName := strings.TrimPrefix(u.Path, listPrefix)
+		files := make([]fakeTreeFile, 0, d.fileCount)
+		for _, name := range d.fileNames() {
+			content := d.fileContent(skillName, name)
+			files = append(files, fakeTreeFile{
+				Name: name,
+				Path: "skills/" + skillName + "/" + name,
+				Type: "file",
+				Size: len(content),
+				SHA:  testGitBlobSHA1(content),
+			})
+		}
+		body, err := testTreeJSON(files)
+		if err != nil {
+			return nil, err
+		}
+		return &githubfetch.Response{
+			Status: http.StatusOK,
+			Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body:   io.NopCloser(bytes.NewReader(body)),
+		}, nil
+
+	case strings.HasPrefix(u.Path, rawPrefix):
+		rest := strings.TrimPrefix(u.Path, rawPrefix)
+		skillName, fileName, ok := strings.Cut(rest, "/")
+		if !ok {
+			return nil, &remotefetch.Error{Reason: remotefetch.ReasonStatus, Status: http.StatusNotFound}
+		}
+
+		d.rawStarts.Add(1)
+		cur := d.inFlight.Add(1)
+		for {
+			prev := d.maxInFlight.Load()
+			if cur <= prev || d.maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer d.inFlight.Add(-1)
+
+		if d.onRaw != nil {
+			resp, err := d.onRaw(ctx, skillName, fileName)
+			if resp != nil || err != nil {
+				return resp, err
+			}
+		}
+		content := d.fileContent(skillName, fileName)
+		return &githubfetch.Response{
+			Status: http.StatusOK,
+			Header: http.Header{"Content-Type": []string{"text/plain"}},
+			Body:   io.NopCloser(bytes.NewReader(content)),
+		}, nil
+	}
+	return nil, &remotefetch.Error{Reason: remotefetch.ReasonStatus, Status: http.StatusNotFound}
+}
+
+func TestGitHubSkillResolver_ParallelFileFetch_BoundedAndDeterministic(t *testing.T) {
+	const fileCount = 30
+	const expectedCap = 8
+
+	var wantInfos []transfer.FileInfo
+	for i := 0; i < fileCount; i++ {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		content := []byte(fmt.Sprintf("content of big-skill/%s\n", name))
+		hash := fmt.Sprintf("sha256:%x", sha256.Sum256(content))
+		wantInfos = append(wantInfos, transfer.FileInfo{Path: name, Hash: hash})
+	}
+	wantBundleHash := transfer.ComputeContentHashV1(wantInfos)
+
+	var firstRunHash string
+	for run := 0; run < 3; run++ {
+		// Barrier: release once at least 2 downloads are concurrently in flight,
+		// so parallelism is proved deterministically without relying on sleep ratios.
+		parallelSeen := make(chan struct{})
+		var closeOnce sync.Once
+
+		d := &parallelFileDoer{fileCount: fileCount}
+		d.onRaw = func(ctx context.Context, _, fileName string) (*githubfetch.Response, error) {
+			if d.inFlight.Load() >= 2 {
+				closeOnce.Do(func() { close(parallelSeen) })
+			}
+			// Hold briefly until parallel execution is observed (or safety timeout).
+			select {
+			case <-parallelSeen:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+			// Slightly delay even-indexed files so completions happen out of order.
+			if strings.HasSuffix(fileName, "0.txt") || strings.HasSuffix(fileName, "2.txt") {
+				select {
+				case <-time.After(5 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return nil, nil
+		}
+
+		r := &GitHubSkillResolver{
+			doer:    d,
+			token:   "test-token",
+			apiBase: "http://github.invalid",
+			rawBase: "http://github.invalid/raw",
+		}
+
+		res, err := r.Resolve(context.Background(), []api.SkillReference{skillRef("big-skill")}, ResolveOpts{})
+		if err != nil {
+			t.Fatalf("run %d: Resolve: %v", run, err)
+		}
+		if len(res.Errors) != 0 {
+			t.Fatalf("run %d: unexpected errors: %+v", run, res.Errors)
+		}
+		if len(res.Resolved) != 1 {
+			t.Fatalf("run %d: resolved %d skills, want 1", run, len(res.Resolved))
+		}
+
+		maxInFlight := d.maxInFlight.Load()
+		if maxInFlight <= 1 {
+			t.Fatalf("run %d: maxInFlight = %d, want > 1 (files must download in parallel)", run, maxInFlight)
+		}
+		if maxInFlight > expectedCap {
+			t.Fatalf("run %d: maxInFlight = %d, exceeds cap %d", run, maxInFlight, expectedCap)
+		}
+
+		skill := res.Resolved[0]
+		if len(skill.Files) != fileCount {
+			t.Fatalf("run %d: got %d files, want %d", run, len(skill.Files), fileCount)
+		}
+		for i, f := range skill.Files {
+			if f.Path != wantInfos[i].Path {
+				t.Fatalf("run %d: file[%d].Path = %q, want %q (must preserve tree.Files order)", run, i, f.Path, wantInfos[i].Path)
+			}
+			if f.Hash != wantInfos[i].Hash {
+				t.Fatalf("run %d: file[%d].Hash = %q, want %q", run, i, f.Hash, wantInfos[i].Hash)
+			}
+		}
+		if skill.Hash != wantBundleHash {
+			t.Fatalf("run %d: bundle hash = %q, want %q", run, skill.Hash, wantBundleHash)
+		}
+		if run == 0 {
+			firstRunHash = skill.Hash
+		} else if skill.Hash != firstRunHash {
+			t.Fatalf("run %d: bundle hash %q != run 0 hash %q", run, skill.Hash, firstRunHash)
+		}
+	}
+}
+
+func TestGitHubSkillResolver_ParallelFileFetch_ResolverWideCap(t *testing.T) {
+	const skillsCount = 4
+	const filesPerSkill = 8
+
+	for _, bound := range []int{0, 5} {
+		wantCap := bound
+		if wantCap == 0 {
+			wantCap = githubFileFetchConcurrency
+		}
+		t.Run(fmt.Sprintf("cap=%d", wantCap), func(t *testing.T) {
+			capReached := make(chan struct{})
+			var closeOnce sync.Once
+
+			d := &parallelFileDoer{fileCount: filesPerSkill}
+			d.onRaw = func(ctx context.Context, _, _ string) (*githubfetch.Response, error) {
+				if int(d.inFlight.Load()) >= wantCap {
+					closeOnce.Do(func() { close(capReached) })
+				}
+				select {
+				case <-capReached:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
+				return nil, nil
+			}
+
+			r := &GitHubSkillResolver{
+				doer:              d,
+				token:             "test-token",
+				apiBase:           "http://github.invalid",
+				rawBase:           "http://github.invalid/raw",
+				maxConcurrent:     skillsCount,
+				maxFileConcurrent: bound,
+			}
+
+			refs := make([]api.SkillReference, skillsCount)
+			for i := range refs {
+				refs[i] = skillRef(fmt.Sprintf("skill-%d", i))
+			}
+			res, err := r.Resolve(context.Background(), refs, ResolveOpts{})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if len(res.Errors) != 0 {
+				t.Fatalf("unexpected errors: %+v", res.Errors)
+			}
+			if len(res.Resolved) != skillsCount {
+				t.Fatalf("resolved %d skills, want %d", len(res.Resolved), skillsCount)
+			}
+			got := int(d.maxInFlight.Load())
+			if got != wantCap {
+				t.Fatalf("maxInFlight = %d across %d concurrent skills, want %d (resolver-wide cap)", got, skillsCount, wantCap)
+			}
+		})
+	}
+}
+
+func TestGitHubSkillResolver_ParallelFileFetch_CancelsOnFirstError(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         int
+		headers        http.Header
+		wantCode       string
+		wantRetryAfter string
+	}{
+		{
+			name:     "not found",
+			status:   http.StatusNotFound,
+			wantCode: SkillErrCodeNotFound,
+		},
+		{
+			name:           "rate limited",
+			status:         http.StatusTooManyRequests,
+			headers:        http.Header{"Retry-After": []string{"42"}},
+			wantCode:       SkillErrCodeRateLimited,
+			wantRetryAfter: "42",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var canceledSiblings atomic.Int32
+			siblingEntered := make(chan struct{})
+			var enteredOnce sync.Once
+
+			d := &parallelFileDoer{fileCount: 20}
+			d.onRaw = func(ctx context.Context, _, fileName string) (*githubfetch.Response, error) {
+				if fileName == "file-05.txt" {
+					// Wait until at least one sibling is in flight so cancellation is exercised.
+					select {
+					case <-siblingEntered:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(2 * time.Second):
+					}
+					return nil, &remotefetch.Error{
+						Reason: remotefetch.ReasonStatus,
+						Status: tc.status,
+						Header: tc.headers,
+						Detail: fmt.Sprintf("HTTP %d", tc.status),
+					}
+				}
+				enteredOnce.Do(func() { close(siblingEntered) })
+				<-ctx.Done()
+				if errors.Is(ctx.Err(), context.Canceled) {
+					canceledSiblings.Add(1)
+				}
+				return nil, ctx.Err()
+			}
+
+			r := &GitHubSkillResolver{
+				doer:            d,
+				token:           "test-token",
+				apiBase:         "http://github.invalid",
+				rawBase:         "http://github.invalid/raw",
+				resolveBudget:   5 * time.Second,
+				downloadTimeout: 5 * time.Second,
+			}
+
+			res, err := r.Resolve(context.Background(), []api.SkillReference{skillRef("err-skill")}, ResolveOpts{})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if len(res.Resolved) != 0 {
+				t.Fatalf("expected 0 resolved skills, got %d", len(res.Resolved))
+			}
+			if len(res.Errors) != 1 {
+				t.Fatalf("got %d errors, want 1: %+v", len(res.Errors), res.Errors)
+			}
+			re := res.Errors[0]
+			if re.Code != tc.wantCode {
+				t.Errorf("error code = %q, want %q (message: %s)", re.Code, tc.wantCode, re.Message)
+			}
+			if tc.wantRetryAfter != "" && re.RetryAfter != tc.wantRetryAfter {
+				t.Errorf("RetryAfter = %q, want %q", re.RetryAfter, tc.wantRetryAfter)
+			}
+			if canceledSiblings.Load() == 0 {
+				t.Errorf("expected sibling downloads to observe ctx cancellation, got 0")
+			}
+			if got := d.inFlight.Load(); got != 0 {
+				t.Errorf("inFlight = %d after Resolve returned, want 0 (goroutine leak)", got)
+			}
+		})
+	}
+}
+
+// TestGitHubSkillResolver_ParallelFileFetch_RecoversPanic checks that a panic
+// inside a parallel raw-file download worker is recovered per ref, returns a
+// generic resolve_failed error without leaking the panic value or credentials,
+// cancels sibling workers, leaks no goroutines, and lets other refs resolve.
+func TestGitHubSkillResolver_ParallelFileFetch_RecoversPanic(t *testing.T) {
+	var canceledSiblings atomic.Int32
+	siblingEntered := make(chan struct{})
+	var enteredOnce sync.Once
+
+	d := &parallelFileDoer{fileCount: 20}
+	d.onRaw = func(ctx context.Context, skillName, fileName string) (*githubfetch.Response, error) {
+		if skillName != "boom" {
+			return nil, nil
+		}
+		if fileName == "file-05.txt" {
+			select {
+			case <-siblingEntered:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+			panic("raw-download-secret-must-not-leak")
+		}
+		enteredOnce.Do(func() { close(siblingEntered) })
+		<-ctx.Done()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			canceledSiblings.Add(1)
+		}
+		return nil, ctx.Err()
+	}
+
+	r := &GitHubSkillResolver{
+		doer:            d,
+		token:           "test-token",
+		apiBase:         "http://github.invalid",
+		rawBase:         "http://github.invalid/raw",
+		resolveBudget:   5 * time.Second,
+		downloadTimeout: 5 * time.Second,
+	}
+
+	refs := []api.SkillReference{skillRef("skill-0"), skillRef("boom")}
+	res, err := r.Resolve(context.Background(), refs, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got, want := resolvedNames(res), []string{"skill-0"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resolved = %v, want %v", got, want)
+	}
+	if len(res.Errors) != 1 {
+		t.Fatalf("got %d errors, want 1: %+v", len(res.Errors), res.Errors)
+	}
+	e := res.Errors[0]
+	if e.URI != refs[1].URI || e.Code != SkillErrCodeResolveFailed {
+		t.Errorf("error = %+v, want %s for %s", e, SkillErrCodeResolveFailed, refs[1].URI)
+	}
+	if strings.Contains(e.Message, "raw-download-secret") || strings.Contains(e.Message, "test-token") {
+		t.Errorf("error message carries panic or credential material: %q", e.Message)
+	}
+	if canceledSiblings.Load() == 0 {
+		t.Errorf("expected sibling downloads to observe ctx cancellation, got 0")
+	}
+	if got := d.inFlight.Load(); got != 0 {
+		t.Errorf("inFlight = %d after Resolve returned, want 0 (goroutine leak)", got)
+	}
+}
+
+// httpCloseableDoer wraps an *http.Client backed by an *http.Transport and
+// implements CloseIdleConnections so tests can verify whether Resolve closes
+// idle keep-alive connections on its own defaultDoer vs an externally shared
+// doer.
+type httpCloseableDoer struct {
+	client          *http.Client
+	closeIdleCalled atomic.Int32
+}
+
+func (d *httpCloseableDoer) Open(ctx context.Context, req githubfetch.Request) (*githubfetch.Response, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if req.Authorization != "" {
+		httpReq.Header.Set("Authorization", req.Authorization)
+	}
+	for k, vals := range req.Header {
+		for _, v := range vals {
+			httpReq.Header.Add(k, v)
+		}
+	}
+	resp, err := d.client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	return &githubfetch.Response{
+		Status: resp.StatusCode,
+		Header: resp.Header,
+		Body:   resp.Body,
+	}, nil
+}
+
+func (d *httpCloseableDoer) CloseIdleConnections() {
+	d.closeIdleCalled.Add(1)
+	d.client.CloseIdleConnections()
+}
+
+func newSkillHTTPTestServer(t *testing.T) (*httptest.Server, *atomic.Int64, <-chan struct{}) {
+	t.Helper()
+	var newConns atomic.Int64
+	closedCh := make(chan struct{}, 8)
+
+	content := []byte("# hello skill\n")
+	treeBody, err := testTreeJSON([]fakeTreeFile{{
+		Name: "SKILL.md",
+		Path: "skills/demo/SKILL.md",
+		Type: "file",
+		Size: len(content),
+		SHA:  testGitBlobSHA1(content),
+	}})
+	if err != nil {
+		t.Fatalf("testTreeJSON: %v", err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/git/trees/" + testCommitSHA + ":skills/demo":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(treeBody)
+		case "/raw/owner/repo/" + testCommitSHA + "/skills/demo/SKILL.md":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(content)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			newConns.Add(1)
+		case http.StateClosed:
+			select {
+			case closedCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, &newConns, closedCh
+}
+
+func TestGitHubSkillResolver_Resolve_ClosesOwnIdleConnectionsOnly(t *testing.T) {
+	t.Run("closes owned defaultDoer idle connections on Resolve return", func(t *testing.T) {
+		srv, newConns, closedCh := newSkillHTTPTestServer(t)
+		client := srv.Client()
+		t.Cleanup(client.CloseIdleConnections)
+		doer := &httpCloseableDoer{client: client}
+
+		r := &GitHubSkillResolver{
+			defaultDoer: doer,
+			token:       "test-token",
+			apiBase:     srv.URL,
+			rawBase:     srv.URL + "/raw",
+		}
+
+		res, err := r.Resolve(context.Background(), []api.SkillReference{skillRef("demo")}, ResolveOpts{})
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if len(res.Errors) != 0 || len(res.Resolved) != 1 {
+			t.Fatalf("unexpected result: resolved=%d errors=%+v", len(res.Resolved), res.Errors)
+		}
+		if got := newConns.Load(); got != 1 {
+			t.Fatalf("newConns = %d, want 1 (connection reused across tree + raw)", got)
+		}
+		if got := doer.closeIdleCalled.Load(); got != 1 {
+			t.Fatalf("CloseIdleConnections calls = %d, want 1", got)
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for server to observe StateClosed after Resolve returned")
+		}
+	})
+
+	t.Run("does not close externally injected shared doer", func(t *testing.T) {
+		srv, newConns, _ := newSkillHTTPTestServer(t)
+		client := srv.Client()
+		t.Cleanup(client.CloseIdleConnections)
+		sharedDoer := &httpCloseableDoer{client: client}
+
+		r := &GitHubSkillResolver{
+			doer:    sharedDoer,
+			token:   "test-token",
+			apiBase: srv.URL,
+			rawBase: srv.URL + "/raw",
+		}
+
+		for i := 0; i < 2; i++ {
+			res, err := r.Resolve(context.Background(), []api.SkillReference{skillRef("demo")}, ResolveOpts{})
+			if err != nil {
+				t.Fatalf("Resolve #%d: %v", i, err)
+			}
+			if len(res.Errors) != 0 || len(res.Resolved) != 1 {
+				t.Fatalf("Resolve #%d unexpected result: resolved=%d errors=%+v", i, len(res.Resolved), res.Errors)
+			}
+		}
+		if got := sharedDoer.closeIdleCalled.Load(); got != 0 {
+			t.Fatalf("CloseIdleConnections called %d times on externally injected shared doer, want 0", got)
+		}
+		if got := newConns.Load(); got != 1 {
+			t.Fatalf("newConns = %d across two Resolve calls on shared doer, want 1 (connection remained pooled)", got)
+		}
+	})
 }

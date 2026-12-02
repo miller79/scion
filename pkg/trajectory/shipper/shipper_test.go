@@ -278,6 +278,216 @@ func TestValidateNativeRelativePath(t *testing.T) {
 			}
 		})
 	}
+
+	museSpec, ok := shipper.HarnessSpecFor("muse-code")
+	if !ok {
+		t.Fatal("HarnessSpecFor(muse-code) = false, want true")
+	}
+	museTests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{
+			name: "valid muse-code root session",
+			path: ".local/share/muse/sessions/2026/11/29/00000001-0000-4000-8000-000000000001/session.jsonl",
+		},
+		{
+			name: "valid muse-code nested subagent session",
+			path: ".local/share/muse/sessions/2026/11/29/00000001-0000-4000-8000-000000000001/subagents/00000002-0000-4000-8000-000000000002/session.jsonl",
+		},
+		{
+			name: "valid muse-code nested observer session",
+			path: ".local/share/muse/sessions/2026/11/29/00000001-0000-4000-8000-000000000001/observers/00000003-0000-4000-8000-000000000003/session.jsonl",
+		},
+		{
+			name:    "muse-code wrong root",
+			path:    ".config/muse/settings.jsonl",
+			wantErr: true,
+		},
+		{
+			name:    "muse-code wrong suffix",
+			path:    ".local/share/muse/sessions/2026/11/29/sid/session.json",
+			wantErr: true,
+		},
+		{
+			name:    "muse-code traversal",
+			path:    ".local/share/muse/sessions/../../etc/passwd.jsonl",
+			wantErr: true,
+		},
+	}
+	for _, tc := range museTests {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, err := shipper.ValidateNativeRelativePath(tc.path, museSpec)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got kind=%q", tc.path, kind)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.path, err)
+			}
+			if kind != shipper.ArtifactKindJSONLAppend {
+				t.Fatalf("got kind=%q, want %q", kind, shipper.ArtifactKindJSONLAppend)
+			}
+		})
+	}
+
+	geminiSpec, ok := shipper.HarnessSpecFor("gemini-cli")
+	if !ok {
+		t.Fatal("HarnessSpecFor(gemini-cli) = false, want true")
+	}
+	geminiTests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{
+			name: "valid gemini-cli session path",
+			path: ".gemini/tmp/workspace/chats/session-2026-11-29T18-18-1c1f772f.jsonl",
+		},
+		{
+			name:    "gemini-cli nested project dir rejected",
+			path:    ".gemini/tmp/a/b/chats/session-001.jsonl",
+			wantErr: true,
+		},
+		{
+			name:    "gemini-cli non-session jsonl rejected",
+			path:    ".gemini/tmp/workspace/chats/notes.jsonl",
+			wantErr: true,
+		},
+		{
+			name:    "gemini-cli legacy json rejected",
+			path:    ".gemini/tmp/workspace/chats/session-001.json",
+			wantErr: true,
+		},
+		{
+			name:    "gemini-cli wrong root",
+			path:    ".claude/projects/-workspace/sess-001.jsonl",
+			wantErr: true,
+		},
+		{
+			name:    "gemini-cli traversal",
+			path:    ".gemini/tmp/workspace/chats/../../etc/session-x.jsonl",
+			wantErr: true,
+		},
+	}
+	for _, tc := range geminiTests {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, err := shipper.ValidateNativeRelativePath(tc.path, geminiSpec)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got kind=%q", tc.path, kind)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.path, err)
+			}
+			if kind != shipper.ArtifactKindJSONLAppend {
+				t.Fatalf("got kind=%q, want %q", kind, shipper.ArtifactKindJSONLAppend)
+			}
+		})
+	}
+
+	codexSpec, ok := shipper.HarnessSpecFor("codex")
+	if !ok {
+		t.Fatal("HarnessSpecFor(codex) = false, want true")
+	}
+	codexTests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{
+			name: "valid codex nested rollout",
+			path: ".codex/sessions/2026/11/29/rollout-2026-11-29T18-17-56-01a22887-29eb-7a42-8f7d-5c4ed483a532.jsonl",
+		},
+		{
+			name:    "codex wrong root",
+			path:    ".claude/projects/-workspace/sess-001.jsonl",
+			wantErr: true,
+		},
+		{
+			name:    "codex wrong suffix",
+			path:    ".codex/sessions/2026/11/29/rollout.json",
+			wantErr: true,
+		},
+		{
+			name:    "codex traversal",
+			path:    ".codex/sessions/../../etc/passwd.jsonl",
+			wantErr: true,
+		},
+	}
+	for _, tc := range codexTests {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, err := shipper.ValidateNativeRelativePath(tc.path, codexSpec)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got kind=%q", tc.path, kind)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.path, err)
+			}
+			if kind != shipper.ArtifactKindJSONLAppend {
+				t.Fatalf("got kind=%q, want %q", kind, shipper.ArtifactKindJSONLAppend)
+			}
+		})
+	}
+
+	piSpec, ok := shipper.HarnessSpecFor("pi")
+	if !ok {
+		t.Fatal("HarnessSpecFor(pi) = false, want true")
+	}
+	piTests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{
+			name: "valid pi nested session",
+			path: ".pi/agent/sessions/--workspace--/2026-11-29T18-00-00Z_abc123.jsonl",
+		},
+		{
+			name: "valid pi flat session",
+			path: ".pi/agent/sessions/sess-001.jsonl",
+		},
+		{
+			name:    "pi wrong root",
+			path:    ".claude/projects/-workspace/sess-001.jsonl",
+			wantErr: true,
+		},
+		{
+			name:    "pi wrong suffix",
+			path:    ".pi/agent/sessions/--workspace--/sess-001.json",
+			wantErr: true,
+		},
+		{
+			name:    "pi traversal",
+			path:    ".pi/agent/sessions/../../etc/passwd.jsonl",
+			wantErr: true,
+		},
+	}
+	for _, tc := range piTests {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, err := shipper.ValidateNativeRelativePath(tc.path, piSpec)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got kind=%q", tc.path, kind)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.path, err)
+			}
+			if kind != shipper.ArtifactKindJSONLAppend {
+				t.Fatalf("got kind=%q, want %q", kind, shipper.ArtifactKindJSONLAppend)
+			}
+		})
+	}
 }
 
 func TestBaselineSkipsPreExistingAndBackfillOption(t *testing.T) {

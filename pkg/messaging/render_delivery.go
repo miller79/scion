@@ -72,6 +72,13 @@ type RenderDeliveryInput struct {
 	// each entry the recipient's runtime cannot receive gets a
 	// not-delivered line in the body. Withheld entries are not mentioned.
 	Plan []messages.AttachmentPlanEntry
+
+	// FirstDelivery, when true, indicates this is the first message ever
+	// delivered to the recipient agent record. The renderer prepends a
+	// short preamble before DeliveryIntro stating that the scion-messaging
+	// skill is required for operating in this environment and must be read
+	// before replying.
+	FirstDelivery bool
 }
 
 // RenderDeliveryText is the single shared rendering entry point for all hub
@@ -80,7 +87,7 @@ type RenderDeliveryInput struct {
 //
 // Invariants:
 //   - Never fabricates an identifier. PersistedIdentity carries the real
-//     message ID into MapLegacyEnvelope so that both the Message and its
+//     message ID into EnvelopeFromStructured so that both the Message and its
 //     Addressees share the same genuine identity from the persisted row.
 //   - reply_to is omitted when PersistedIdentity.ReplyToID is empty. In
 //     this phase no genuine reply target exists yet; absent is correct.
@@ -97,16 +104,16 @@ func RenderDeliveryText(in RenderDeliveryInput) string {
 		return appendPlanLines(AppendArtifactFetchHints(in.Msg.Msg, in.Msg.Metadata), in.Plan, true)
 	}
 
-	// Pass the real persisted identity into MapLegacyEnvelope so the
+	// Pass the real persisted identity into EnvelopeFromStructured so the
 	// message ID reaches both the Message and its Addressees structurally,
 	// rather than overriding after the fact (which left addressees carrying
 	// the fabricated ID while the message carried the real one).
-	msg, addrs, err := MapLegacyEnvelope(in.Msg, PersistedIdentity{
+	msg, addrs, err := EnvelopeFromStructured(in.Msg, PersistedIdentity{
 		MessageID: in.MessageID,
 		ReplyToID: in.ReplyToID,
 	})
 	if err != nil {
-		// MapLegacyEnvelope only fails on nil input, which we checked.
+		// EnvelopeFromStructured only fails on nil input, which we checked.
 		return in.Msg.Msg
 	}
 
@@ -120,15 +127,8 @@ func RenderDeliveryText(in RenderDeliveryInput) string {
 		}
 	}
 	for _, e := range in.Plan {
-		// The inbox path comes first: it is valid on every runtime. The
-		// projection follows, tagged with its shared dir, so a recipient
-		// whose runtime does not mount that dir is never left with only a
-		// dangling path.
 		if e.State == messages.AttachmentDeliverable {
 			msg.Attachments = append(msg.Attachments, AttachmentRef{Path: e.InboxPath, Name: e.Name})
-		}
-		if e.State != messages.AttachmentWithheld && e.ProjectedPath != "" {
-			msg.Attachments = append(msg.Attachments, AttachmentRef{Path: e.ProjectedPath, Name: e.Name, Mount: e.ProjectedMount})
 		}
 	}
 
@@ -150,14 +150,15 @@ func RenderDeliveryText(in RenderDeliveryInput) string {
 	}
 
 	// If caller supplied explicit CoAddressees (mention routing), use
-	// those instead of the legacy-inferred addrs from MapLegacyEnvelope.
+	// those instead of the legacy-inferred addrs from EnvelopeFromStructured.
 	if len(in.CoAddressees) > 0 {
 		addrs = in.CoAddressees
 	}
 
 	// FormatNewDelivery handles the envelope framing.
 	opts := DeliveryOptions{
-		Plain: in.Msg.Plain,
+		Plain:         in.Msg.Plain,
+		FirstDelivery: in.FirstDelivery,
 	}
 	return FormatNewDelivery(msg, addrs, convInfo, opts, in.IsMention, in.ReplyToID != "")
 }
@@ -257,9 +258,8 @@ func RenderDeliveryTextWithLookup(
 // appendPlanLines appends to body, after a blank line, one line per
 // attachment of plan the recipient's runtime cannot receive and, with
 // paths, one "Attachment: <path>" line per deliverable attachment (the
-// plain form, which has no envelope to list them in), plus one line per
-// non-withheld attachment that is also projected into a shared dir
-// (AttachmentProjectedLine). Withheld entries are not mentioned. body is returned unchanged when there is nothing to add.
+// plain form, which has no envelope to list them in). Withheld entries are
+// not mentioned. body is returned unchanged when there is nothing to add.
 func appendPlanLines(body string, plan []messages.AttachmentPlanEntry, paths bool) string {
 	var lines []string
 	for _, e := range plan {
@@ -272,23 +272,11 @@ func appendPlanLines(body string, plan []messages.AttachmentPlanEntry, paths boo
 			lines = append(lines, AttachmentNotDeliveredLine(e.Name, e.Delivery.Size,
 				"the recipient's runtime cannot receive attachments"))
 		}
-		if e.State != messages.AttachmentWithheld && e.ProjectedPath != "" {
-			lines = append(lines, AttachmentProjectedLine(e.Name, e.ProjectedPath, e.ProjectedMount))
-		}
 	}
 	if len(lines) == 0 {
 		return body
 	}
 	return body + "\n\n" + strings.Join(lines, "\n")
-}
-
-// AttachmentProjectedLine is the line a recipient reads for an attachment
-// that is also projected into a shared dir (ptone/scion#5827): the
-// inbox path stays the one to use; the projection is where sibling agents
-// that mount the shared dir find the same file.
-func AttachmentProjectedLine(name, path, mount string) string {
-	return "Attachment " + name + " is also visible to sibling agents at " + path +
-		" (shared dir " + mount + ", only in containers that mount it)."
 }
 
 // Reasons a broker gives for an attachment that did not land in the
@@ -323,9 +311,7 @@ func FormatAttachmentSize(n int64) string {
 // ApplyAttachmentPlanLegacy applies plan to msg for the legacy envelope,
 // which the broker formats itself when the hub renders no delivery text:
 // deliverable inbox paths are appended to msg.Attachments, and not-delivered
-// and projection lines to msg.Msg (the legacy attachment list carries no
-// mount, so a projection is described in the body only). msg must be the
-// per-recipient message being dispatched.
+// lines to msg.Msg. msg must be the per-recipient message being dispatched.
 func ApplyAttachmentPlanLegacy(msg *messages.StructuredMessage, plan []messages.AttachmentPlanEntry) {
 	if msg == nil {
 		return

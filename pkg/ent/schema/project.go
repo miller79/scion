@@ -89,6 +89,8 @@ func (Project) Fields() []ent.Field {
 			Optional(),
 		field.String("github_app_status").
 			Optional(),
+		field.String("github_extra_repos").
+			Optional(),
 		field.String("git_identity").
 			Optional(),
 
@@ -100,6 +102,10 @@ func (Project) Fields() []ent.Field {
 			Default("none"),
 		// Revision counter for optimistic concurrency on policy mutations.
 		field.Int64("cross_project_inbound_revision").
+			Default(1),
+
+		// Revision counter for optimistic concurrency on project settings mutations.
+		field.Int64("settings_revision").
 			Default(1),
 
 		// Per-project System One hub instance allowlist (ptone/scion#8045, D1).
@@ -114,6 +120,9 @@ func (Project) Fields() []ent.Field {
 func (Project) Edges() []ent.Edge {
 	return []ent.Edge{
 		edge.To("agents", Agent.Type),
+		edge.To("git_ssh_key", ProjectGitSSHKey.Type).
+			Unique().
+			Annotations(entsql.OnDelete(entsql.Cascade)),
 	}
 }
 

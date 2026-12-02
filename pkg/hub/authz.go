@@ -302,16 +302,18 @@ const (
 	DenyCauseCeilingError DenyCause = "ceiling_error"
 
 	// DenyCauseResolutionError marks a deny caused by a store or resolution
-	// fault rather than a policy fact. decide() sets it on four paths:
-	// principal resolution (Step 2), role-binding resolution (Step 3),
-	// role-definition resolution (Step 4), and access-constraint load
-	// failure (Step 7c, detected after Step 9 because the failure there
-	// is folded into a deny-all restriction rather than an early return).
-	// The bearer gate (evaluateBearerGate) also sets it when the live
-	// project access lookup for a user access token fails on a store fault,
-	// and the delegation-ceiling walk sets it when the project-access stage
-	// on a user delegator's relationship authority (the ceiling hop) cannot
-	// evaluate the delegator's admission.
+	// fault rather than a policy fact. decide() sets it on: step 0c
+	// (test-admin principal kind read), principal resolution (Step 2),
+	// role-binding resolution (Step 3), role-definition resolution (Step 4),
+	// access-constraint load failure (Step 7c, detected after Step 9 because
+	// the failure there is folded into a deny-all restriction rather than an
+	// early return), and tagged relationship-candidate lookup faults in
+	// Step 9 (project access, isCurrentHubMember, progenySourceFor,
+	// relationshipSourceActive, and relationshipSourceDelegationHolds). The
+	// bearer gate (evaluateBearerGate) also sets it when the live project
+	// access lookup for a user access token fails on a store fault, and the
+	// delegation-ceiling walk sets it when a user delegator's relationship
+	// authority (the ceiling hop) fails on a tagged lookup fault.
 	DenyCauseResolutionError DenyCause = "resolution_error"
 
 	// DenyCauseCeilingUnrecorded marks a deny where the source credential's
@@ -355,14 +357,19 @@ const (
 
 // IsIndeterminate reports whether this deny was caused by a store or
 // resolution fault on the tagged paths, rather than a policy fact — the
-// access check could not be decided. Tagged: principal, role-binding,
-// role-definition and access-constraint resolution in decide(), the
-// user-access-token live project access lookup (evaluateBearerGate), the
-// project-access lookup on the delegation-ceiling user hop, and the
-// delegation-ceiling error. Not yet tagged: relationship-fact and
-// source-active lookup failures (isCurrentHubMember, relationshipSourceActive,
-// progenySourceFor). A false result for those candidates does not prove a
-// policy deny.
+// access check could not be decided. Tagged: the step-0c test-admin
+// principal kind read, principal, role-binding, role-definition and
+// access-constraint resolution in decide(), relationship-candidate lookup
+// failures (project access, isCurrentHubMember, progenySourceFor,
+// relationshipSourceActive, relationshipSourceDelegationHolds), the
+// user-access-token live project access lookup (evaluateBearerGate),
+// relationship lookup faults on the delegation-ceiling user hop, and the
+// delegation-ceiling error. Not yet tagged: execution-project admission
+// (executionProjectAdmission, stage 2b), creator-label and
+// material-association relationship facts (creatorLabelCandidate,
+// materialAssociationCandidate, stage 3), and hub-delivery source checks
+// (hubDeliverySourceHolds, stage 4). An empty DenyCause from those
+// candidates does not prove a policy deny.
 func (d Decision) IsIndeterminate() bool {
 	return !d.Allowed && (d.DenyCause == DenyCauseResolutionError || d.DenyCause == DenyCauseCeilingError)
 }
@@ -521,7 +528,7 @@ func (a *AuthzService) CheckAccessWithEvidence(ctx context.Context, identity Ide
 // emits — only this wrapper does, once, after decide returns.
 func (a *AuthzService) Decide(ctx context.Context, request AuthzRequest) Decision {
 	decision := a.decide(ctx, request)
-	if a.decisionAuditEmitter != nil {
+	if a.decisionAuditEmitter != nil && !isDryRunPreview(ctx) {
 		a.emitDecisionAudit(ctx, request, decision)
 	}
 	return decision
@@ -777,11 +784,13 @@ func (a *AuthzService) decide(ctx context.Context, request AuthzRequest) Decisio
 	if principal.Kind == PrincipalKindUser && testAdminPermissionDenied(permissionID) {
 		if caged, kerr := a.principalIsCagedTestAdmin(ctx, principal.ID); caged {
 			reason := testAdminPolicyDenyReason
+			var denyCause DenyCause
 			if kerr != nil {
 				reason = testAdminPolicyKindErrorReason
+				denyCause = DenyCauseResolutionError
 			}
 			a.reportTestAdminPolicyDenial(ctx, principal.ID, "permission", permissionID)
-			d := Decision{Allowed: false, Reason: reason, DeniedBy: DeniedByTestAdminPolicy, AlwaysAudit: true}
+			d := Decision{Allowed: false, Reason: reason, DeniedBy: DeniedByTestAdminPolicy, DenyCause: denyCause, AlwaysAudit: true}
 			if request.Explain {
 				d.Provenance = &DecisionProvenance{
 					Permission:      permissionID,
@@ -1008,14 +1017,17 @@ func (a *AuthzService) decide(ctx context.Context, request AuthzRequest) Decisio
 	}
 
 	// ── Step 5c/5d/5e: Hub-wide catalog scope containment (ptone/scion#1901,
-	// #1916) ───────────────────────────────────────────────────────────
-	// The curated hub-member/hub-viewer roles carry skill/template/
-	// harness_config read/list at system scope purely so every hub member
-	// can browse the hub-wide (global) catalog. That grant must not
-	// leak into user- or project-scoped records. applyHubWideScopeFilters
-	// (authz_boundary.go) is the single shared dispatcher for this rule —
-	// ptone/scion#2117's SystemAuthorityProof/MintTimeSystemGrant call the
-	// exact same function, so the two paths cannot drift apart.
+	// #1916, #10374) ────────────────────────────────────────────────────
+	// Non-admin system-scope roles (built-in hub-member/hub-viewer, synthetic
+	// agent-skill-catalog, and custom system-scope roles) may hold
+	// skill/template/harness_config permissions at system scope so callers can
+	// browse the hub-wide (global) catalog. Those grants must not leak into
+	// user- or project-scoped records; only built-in hub-admin and super-admin
+	// (catalogCrossScopeRoles) retain cross-scope catalog visibility.
+	// applyHubWideScopeFilters (authz_boundary.go) is the single shared
+	// dispatcher for this rule — ptone/scion#2117's SystemAuthorityProof /
+	// MintTimeSystemGrant call the exact same function, so the two paths
+	// cannot drift apart.
 	candidates = applyHubWideScopeFilters(candidates, roleDefs, ProjectTargetClass{ResourceType: request.Resource.Type, ScopeKind: request.Resource.ScopeKind})
 
 	// ── Step 6: Build resource context ────────────────────────────────
@@ -1119,9 +1131,12 @@ func (a *AuthzService) decide(ctx context.Context, request AuthzRequest) Decisio
 	if !kernelAdmits || request.Explain {
 		rel := a.evaluateRelationshipCandidates(maskAllAuthzMemo(ctx), principal, request.Resource, request.Action, permissionID, restrictions, !request.Explain,
 			&relationshipProjectAccess{memo: admissionMemo, requestCtx: ctx})
-		// A project-access lookup fault (stage 2c) that leaves the request
-		// denied is a resolution error, not a policy fact.
-		if !kernelAdmits && rel.accepted == nil && rel.projectAccessFault {
+		// A project-access (stage 2c), tagged relationship-fact (stage 3:
+		// isCurrentHubMember, progenySourceFor), or tagged source check
+		// (stage 4: relationshipSourceActive, relationshipSourceDelegationHolds)
+		// lookup fault that leaves the request denied is a resolution error,
+		// not a policy fact.
+		if !kernelAdmits && rel.accepted == nil && (rel.projectAccessFault || rel.lookupFault) {
 			relationshipFault = true
 		}
 		if !kernelAdmits {
@@ -1830,6 +1845,12 @@ func agentScopeRestriction(agent AgentIdentity, resource Resource) Restriction {
 			if permissionID == permissionAgentRead && descendantStatusReadHolds(agent, resource, ActionRead, permissionID) {
 				return true
 			}
+			// agent.update has no agent scope. The creator_label rule
+			// (authz_agent_labels.go) admits it for a direct child target on
+			// the merge label PATCH routes only.
+			if permissionID == permissionAgentUpdate && creatorLabelEditHolds(agent, resource, ActionUpdate, permissionID) {
+				return true
+			}
 			_, ok := allowed[permissionID]
 			return ok
 		},
@@ -2122,27 +2143,6 @@ func (a *AuthzService) loadAllAccessConstraintsUncached(ctx context.Context) ([]
 		offset += len(page)
 	}
 	return all, nil
-}
-
-// normalizeClosureTypes normalizes the principal types in a typed closure map.
-// It maps dev/federated variants to their canonical types (user/agent) so
-// constraint subjects using "user" or "agent" match all equivalent types.
-//
-// Keys are expected in "type:id" format. Keys without a colon are passed
-// through unchanged.
-func normalizeClosureTypes(closure map[string]struct{}) map[string]struct{} {
-	normalized := make(map[string]struct{}, len(closure))
-	for key := range closure {
-		if idx := strings.IndexByte(key, ':'); idx >= 0 {
-			keyType := key[:idx]
-			keyID := key[idx+1:]
-			normType := NormalizePrincipalType(keyType)
-			normalized[normType+":"+keyID] = struct{}{}
-		} else {
-			normalized[key] = struct{}{}
-		}
-	}
-	return normalized
 }
 
 // =============================================================================
@@ -2573,23 +2573,40 @@ func isBindingActive(b *store.RoleBinding, now time.Time) bool {
 const hubMembersSlug = "hub-members"
 
 // isCurrentHubMember reports whether the user is a current member of the
-// hub-members group.
-func (a *AuthzService) isCurrentHubMember(ctx context.Context, userID string) bool {
+// hub-members group. A non-ErrNotFound store failure is returned as an error
+// so callers can distinguish a lookup fault from non-membership.
+func (a *AuthzService) isCurrentHubMember(ctx context.Context, userID string) (bool, error) {
 	if userID == "" {
-		return false
+		return false, nil
+	}
+	if a.store == nil {
+		return false, errors.New("store not available")
 	}
 	// An admin-kind test identity counts only while its kind is enabled
 	// and it has not expired (the same decide-time rule as the admin
-	// clamp); a kind read error denies.
-	if live, err := a.testAdminPrincipalLive(ctx, userID); err != nil || !live {
-		return false
+	// clamp); a kind read error denies and is returned as a lookup fault.
+	live, err := a.testAdminPrincipalLive(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	if !live {
+		return false, nil
 	}
 	group, err := a.store.GetGroupBySlug(ctx, hubMembersSlug)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	_, err = a.store.GetGroupMembership(ctx, group.ID, store.GroupMemberTypeUser, userID)
-	return err == nil
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // testAdminPrincipalLive reports whether userID may hold authority under
@@ -2611,71 +2628,6 @@ func (a *AuthzService) testAdminPrincipalLive(ctx context.Context, userID string
 		return false, nil
 	}
 	return c.adminTierEnabled(k.Kind) && k.ExpiresAt != nil && c.clock().Before(*k.ExpiresAt), nil
-}
-
-// storeToHubAccessConstraint converts a store AccessConstraint to a hub
-// AccessConstraint. Returns nil if the store constraint is nil.
-// Runs Validate() on subject and scope and marks the constraint as degraded
-// (with a warning log) if validation fails on stored records, rather than
-// silently discarding them.
-func storeToHubAccessConstraint(sc *store.AccessConstraint) *AccessConstraint {
-	if sc == nil {
-		return nil
-	}
-	hc := &AccessConstraint{
-		ID:                 sc.ID,
-		Name:               sc.Name,
-		MaximumPermissions: sc.MaximumPermissions,
-		Disabled:           sc.Disabled,
-		Revision:           sc.Revision,
-		Purpose:            sc.Purpose,
-		UpdatedBy:          sc.UpdatedBy,
-		CreatedBy:          sc.CreatedBy,
-		CreatedAt:          sc.CreatedAt,
-		UpdatedAt:          sc.UpdatedAt,
-	}
-	// Map subject.
-	hc.Subject = SubjectSelector{
-		Kind: SubjectKind(sc.SubjectKind),
-	}
-	if sc.SubjectPrincipalType != nil {
-		hc.Subject.PrincipalType = *sc.SubjectPrincipalType
-	}
-	if sc.SubjectPrincipalID != nil {
-		hc.Subject.PrincipalID = *sc.SubjectPrincipalID
-	}
-	if sc.SubjectGroupID != nil {
-		hc.Subject.GroupID = *sc.SubjectGroupID
-	}
-	// Map scope.
-	hc.Scope = ConstraintScopeRef{
-		Type: sc.ScopeType,
-		ID:   sc.ScopeID,
-	}
-	// Map condition/time window.
-	if sc.NotBefore != nil {
-		hc.Condition.NotBefore = *sc.NotBefore
-	}
-	if sc.ExpiresAt != nil {
-		hc.Condition.ExpiresAt = *sc.ExpiresAt
-	}
-
-	// Validate converted subject and scope. Invalid stored records are
-	// marked as degraded for B7's ResolutionHealth, not dropped — this
-	// preserves record inclusion (does not silently drop) while surfacing
-	// data quality issues via the Degraded flag.
-	if err := hc.Subject.Validate(); err != nil {
-		slog.Warn("degraded access constraint: invalid stored subject",
-			"constraint_id", sc.ID, "constraint_name", sc.Name, "error", err)
-		hc.Degraded = true
-	}
-	if err := hc.Scope.Validate(); err != nil {
-		slog.Warn("degraded access constraint: invalid stored scope",
-			"constraint_id", sc.ID, "constraint_name", sc.Name, "error", err)
-		hc.Degraded = true
-	}
-
-	return hc
 }
 
 // isProjectOwner checks whether the user has an active, direct project-owner

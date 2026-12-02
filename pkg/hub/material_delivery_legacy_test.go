@@ -89,8 +89,7 @@ func lgSoftDelete(t *testing.T, m *ldFixture, id string) {
 	t.Helper()
 	ag, err := m.store.GetAgent(context.Background(), id)
 	require.NoError(t, err)
-	ag.DeletedAt = time.Now()
-	require.NoError(t, m.store.UpdateAgent(context.Background(), ag))
+	markAgentSoftDeletedAt(t, context.Background(), m.store, ag.ID, time.Now())
 }
 
 // lgV1Row is the compatibility policy V1 row of role (no assigned service
@@ -252,7 +251,7 @@ func TestDispatchDelivery_LegacyCohortsDeliveredWithWarn(t *testing.T) {
 			// Outside launch selection the walk is still strict: the same
 			// item is refused to a credential without the fallback.
 			sm := m.secret(t, "LG_STRICT", "v", store.SecretTypeEnvironment, store.ScopeProject, m.agent.ProjectID)
-			d := m.decideItem(t, m.authz, hdIdentity(t, m.authz, m.agent.ID), MaterialKindSecret, materialRecordSecret, sm.ID, sm.Name, store.ScopeProject, m.agent.ProjectID)
+			d := m.decideItem(t, m.authz, hdIdentity(t, m.authz, m.agent.ID), MaterialKindSecret, MaterialRecordSecret, sm.ID, sm.Name, store.ScopeProject, m.agent.ProjectID)
 			assert.False(t, d.Allowed, "strict decision: %s", d.Reason)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy)
 		})
@@ -521,7 +520,7 @@ func TestDispatchDelivery_LegacyFallbackKeepsEarlierDenials(t *testing.T) {
 	m := newLDFixture(t, "lg-earlier", ldOptions{noEdge: true})
 	m.env(t, "LG_PROJECT_ENV", "p", store.ScopeProject, m.agent.ProjectID, false)
 	m.env(t, "LG_HUB_ENV", "h", store.ScopeHub, m.hubID, false)
-	hdWithStore(t, m.authz, &ldProjectEnvHiddenStore{Store: m.store})
+	hdWithStore(t, m.authz, newLDProjectEnvHiddenStore(m.store))
 
 	sel := newDeliverySelector(m.authz, m.agent, PurposeRestart)
 	env, _, err := m.d.selectDeliveryEnv(context.Background(), sel, m.agent, nil)

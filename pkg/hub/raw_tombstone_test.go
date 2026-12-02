@@ -284,9 +284,8 @@ func TestMessageRoutes_PlainNormalInterruptUnaffected(t *testing.T) {
 		wantInterrupt bool
 	}{
 		{"normal", `{"message":"hello there"}`, false, false},
-		{"plain", `{"plain":true,"message":"hello there"}`, true, false},
 		{"interrupt", `{"interrupt":true,"message":"hello there"}`, false, true},
-		{"structured plain", `{"structured_message":{"plain":true,"msg":"hello there","type":"instruction"}}`, true, false},
+		{"plain false", `{"plain":false,"message":"hello there"}`, false, false},
 		{"raw only as text", `{"message":"send raw:true please"}`, false, false},
 		{"raw deeper than probed", `{"structured_message":{"msg":"hi","type":"instruction","metadata":{"raw":"x"}}}`, false, false},
 	}
@@ -496,7 +495,7 @@ func (f *brokerInboundFixture) post(t *testing.T, path string, body []byte) *htt
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentityForJSON(t, f.srv, body)))
 	rec := httptest.NewRecorder()
 	f.srv.mux.ServeHTTP(rec, req)
 	return rec
@@ -551,7 +550,8 @@ func TestBrokerInbound_RetiredRawRejectedBeforeSenderSynthesis(t *testing.T) {
 			ingress: rawIngressBrokerInbound,
 			body: func(f *brokerInboundFixture) []byte {
 				b, _ := json.Marshal(inboundMessageRequest{
-					Topic: "scion.project." + f.project.ID + ".agent." + f.agent.Slug + ".messages",
+					Surface: "slack",
+					Topic:   "scion.project." + f.project.ID + ".agent." + f.agent.Slug + ".messages",
 					Message: &messages.StructuredMessage{
 						Version:   messages.Version,
 						Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -570,6 +570,7 @@ func TestBrokerInbound_RetiredRawRejectedBeforeSenderSynthesis(t *testing.T) {
 			ingress: rawIngressBrokerInboundRouted,
 			body: func(f *brokerInboundFixture) []byte {
 				b, _ := json.Marshal(routedInboundRequest{
+					Surface:      "slack",
 					ProjectID:    f.project.ID,
 					DefaultAgent: f.agent.Slug,
 					Message: &messages.StructuredMessage{
@@ -640,10 +641,10 @@ func TestBrokerInbound_RetiredRawLogsAreContentFree(t *testing.T) {
 	assert.NotContains(t, buf.String(), rawTombstoneSecret)
 }
 
-// TestRetiredRawIngress_BodyCap pins the 2 MiB bound on the buffered body
-// read of project broadcast and both plugin inbound routes: an oversized
-// body is refused with a generic 413 (no operation ID, not a keys outcome)
-// before any decode, sender synthesis or dispatch.
+// TestRetiredRawIngress_BodyCap pins the buffered body-read cap on project
+// broadcast (1 MiB default) and both plugin inbound routes (2 MiB): an
+// oversized body is refused with a generic 413 (no operation ID, not a keys
+// outcome) before any decode, sender synthesis or dispatch.
 func TestRetiredRawIngress_BodyCap(t *testing.T) {
 	oversizedMsg := strings.Repeat("x", rawTombstonePreAuthMaxBodyBytes)
 	cases := []struct {

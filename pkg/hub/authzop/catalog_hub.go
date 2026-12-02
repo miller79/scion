@@ -175,6 +175,35 @@ var hubOperations = []OperationSpec{
 		Bearer:           AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
 	},
 	{
+		ID:          "hub.federatedworkloads.register",
+		Domain:      "hub",
+		Description: "Register a federated workload (trusted issuer, subject) as an active local federated workload account (no grants; project owners grant access separately). Gated by federation.project_visitors. Requires hub.config.update on system scope with an interactive session, dev credential, or hub-bounded UAT carrying hub_config:update",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/federated-workloads", Method: "POST"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
+		ResourceResolver: "hub-scoped",
+		BasePermission:   "hub.config.update",
+		Effects:          []SecurityEffect{EffectCreateResource, EffectChangePrincipalStatus},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		AuditObligation: &AuditObligation{
+			EventType:     "federated_workload_registered",
+			ContextFields: []string{"actor_id"},
+			BeforeFields:  []string{"link_state"},
+			AfterFields:   []string{"user_id", "issuer", "subject", "display_name", "class"},
+			Atomic:        true,
+		},
+		DenialCodes: []DenialCode{DenialForbidden, DenialResourceNotFound},
+		TestRefs: []TestRef{
+			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
+			{Package: "pkg/hub", Function: "TestRegisterFederatedWorkload_ValidationAndAuthz"},
+			{Package: "pkg/hub", Function: "TestBearerDispositionMatrix_CatalogEntryPoints"},
+		},
+		Bearer: AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
+	},
+	{
 		ID:          "hub.messaging.update",
 		Domain:      "hub",
 		Description: "Read and update messaging configuration switches",
@@ -846,6 +875,64 @@ var hubOperations = []OperationSpec{
 	},
 
 	// =====================================================================
+	// Domain: hub — Jira Cloud integration (ptone/scion#10054, Phase A1)
+	// =====================================================================
+	{
+		ID:          "hub.jira.read",
+		Domain:      "hub",
+		Description: "Read Jira Cloud site configuration and readiness (404 when hub.jira_integration is off)",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/jira", Method: "GET"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
+		ResourceResolver: "hub-scoped",
+		BasePermission:   "hub.jira.read",
+		Effects:          []SecurityEffect{EffectReadOne},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestBearerDispositionMatrix_CatalogEntryPoints"}},
+		Bearer:           AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
+	},
+	{
+		ID:          "hub.jira.update",
+		Domain:      "hub",
+		Description: "Update Jira Cloud site configuration (interactive session only; 404 when hub.jira_integration is off)",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/jira", Method: "PUT"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT},
+		ResourceResolver: "hub-scoped",
+		BasePermission:   "hub.jira.update",
+		Effects:          []SecurityEffect{EffectUpdateResource},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestJiraAPI_MutatingRoutesSessionOnly"}},
+		Bearer:           SessionOnly(ReasonCredentialManagement),
+	},
+	{
+		ID:          "hub.jira.webhook.rotate",
+		Domain:      "hub",
+		Description: "Rotate the Jira Cloud webhook signing secret (returns the new secret once; interactive session only; 404 when hub.jira_integration is off)",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/jira/webhook-secret/rotate", Method: "POST"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT},
+		ResourceResolver: "hub-scoped",
+		BasePermission:   "hub.jira.update",
+		Effects:          []SecurityEffect{EffectUpdateResource},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestJiraAPI_MutatingRoutesSessionOnly"}, {Package: "pkg/hub", Function: "TestJiraAPI_RotateWebhookSecret"}},
+		Bearer:           SessionOnly(ReasonCredentialManagement),
+	},
+
+	// =====================================================================
 	// Domain: quota — quota/limits management
 	// =====================================================================
 	{
@@ -1014,14 +1101,39 @@ var hubOperations = []OperationSpec{
 		Bearer: BearerDisposition{Kind: BearerAdmitSelf, SelfFilter: BearerSelfFilterBoundaryProject, Pin: "TestMeUsageRead_SelfTokenReadsOwn"},
 	},
 	{
+		ID:          "hub.usage.budgets.self.read",
+		Domain:      "hub",
+		Description: "Read the caller's own raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets). A project-boundary user access token restricts user_project rows to its boundary project",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/me/usage/budgets", Method: "GET"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
+		ResourceResolver: "self-principal",
+		Effects:          []SecurityEffect{EffectReadOne},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs: []TestRef{
+			{Package: "pkg/hub", Function: "TestMeUsageBudgetsRead_SelfTokenReadsOwn"},
+		},
+		Exemptions: []Exemption{{
+			Kind:   ExemptionAuthenticationOnly,
+			Reason: "Returns only the caller's own raw-token budgets; carries no other user's records",
+			Scope:  "caller's own raw-token budgets only",
+			Waives: []WaivedObligation{WaiveBasePermission},
+		}},
+		Bearer: BearerDisposition{Kind: BearerAdmitSelf, SelfFilter: BearerSelfFilterBoundaryProject, Pin: "TestMeUsageBudgetsRead_SelfTokenReadsOwn"},
+	},
+	{
 		ID:          "hub.experiments.read",
 		Domain:      "hub",
-		Description: "Read the resolved experiment flags. Any signed-in identity (user, agent or broker) reads them, and any user access token reads them",
+		Description: "Read the resolved experiment flags. Any signed-in user, agent or broker reads the web-layer map (and any user access token reads it). Project visitors are admitted only for allowlisted named flag probes (?name=hub.mcp_server) and refused on the bare map",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/experiments", Method: "GET"},
 		},
 		Principals:       []PrincipalKind{PrincipalUser, PrincipalAgent, PrincipalBroker},
-		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT, CredentialAgentJWT, CredentialBrokerToken},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT, CredentialAgentJWT, CredentialBrokerToken, CredentialFederatedUser},
 		ResourceResolver: "none",
 		Effects:          []SecurityEffect{EffectReadOne},
 		DelegationKind:   DelegationNone,
@@ -1031,6 +1143,7 @@ var hubOperations = []OperationSpec{
 			{Package: "pkg/hub", Function: "TestExperimentsRead_AnyTokenReads"},
 			{Package: "pkg/hub", Function: "TestAuthenticatedReads_AgentTokenReads"},
 			{Package: "pkg/hub", Function: "TestAuthenticatedReads_BrokerReads"},
+			{Package: "pkg/hub", Function: "TestHandleExperiments_NamedProbe_VisitorUserAgent"},
 		},
 		Exemptions: []Exemption{{
 			Kind:   ExemptionAuthenticationOnly,
@@ -1233,6 +1346,7 @@ var hubOperations = []OperationSpec{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/system-one/adapters", Method: "GET"},
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/system-one/instances", Method: "GET"},
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/system-one/instances/{name}", Method: "GET"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/system-one/instances/{name}/projects", Method: "GET"},
 		},
 		Principals:       []PrincipalKind{PrincipalUser},
 		Credentials:      []CredentialKind{CredentialSessionJWT},

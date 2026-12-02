@@ -294,6 +294,17 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 					return &a, nil
 				}
 			}
+			// A no-task resume of an entry its runtime suspended natively keeps
+			// it — provided its agent_id label does not belong to a different
+			// agent (ptone/scion#8080): Run's resume branch restores it in place,
+			// with its checkpointed memory and workspace. Only runtimes that
+			// implement the optional Suspender capability report the phase this
+			// way, so every other runtime keeps the delete.
+			if opts.Resume && opts.Task == "" && a.Phase == string(state.PhaseSuspended) && runningContainerMatchesAgent(a, hubDispatchedAgentID) {
+				if _, ok := runtime.AsSuspender(m.Runtime); ok {
+					continue
+				}
+			}
 			// If it exists but not running (or we have a new task, or it is a
 			// stale container for another agent ID), we delete it so we can
 			// recreate it.
@@ -766,6 +777,9 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 	if finalScionCfg != nil {
 		finalScionCfg = withLimits(finalScionCfg, ownLimits)
 		clampedLimits = applyDefaultLimits(ctx, finalScionCfg, settings)
+		if _, err := finalScionCfg.ParseMaxDuration(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMaxDuration, err)
+		}
 	}
 
 	// Telemetry tiers applied per start: broker settings telemetry < hub
@@ -1311,16 +1325,17 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		// unchanged since its last render is left alone.
 		if len(opts.RerenderKeys) > 0 {
 			rerenderWarns, err := rerenderProvisionedFiles(ctx, rerenderInputs{
-				Keys:       opts.RerenderKeys,
-				AgentName:  opts.Name,
-				AgentDir:   agentDir,
-				AgentHome:  agentHome,
-				ProjectDir: projectDir,
-				Harness:    h,
-				Chain:      envChain,
-				Config:     finalScionCfg,
-				Inline:     opts.InlineConfig,
-				WriteHome:  func(f func() error) error { return writeAgentHome(ctx, f) },
+				Keys:         opts.RerenderKeys,
+				AgentName:    opts.Name,
+				AgentDir:     agentDir,
+				AgentHome:    agentHome,
+				ProjectDir:   projectDir,
+				Harness:      h,
+				Chain:        envChain,
+				Config:       finalScionCfg,
+				Inline:       opts.InlineConfig,
+				WriteHome:    func(f func() error) error { return writeAgentHome(ctx, f) },
+				ExperimentOn: experimentOn(ctx, settings),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("re-render provision-time files: %w", err)
@@ -1637,6 +1652,18 @@ authDone:
 		opts.HarnessAuth = ""
 	}
 
+	// Drop a system-generated prior-completion notice when the harness cannot
+	// accept a task on argv (for example hermes without command.task_flag,
+	// ptone/scion#10085): a user-taskless start/restart of a completed agent
+	// should start promptless rather than fail validation.
+	if priorStatusNotice && h != nil {
+		preTask, preCmdArgs := resolveBaseCommandInputs(finalScionCfg, resolvedHarnessArgs, task)
+		if err := harness.ValidateCommand(h, preTask, harnessResume(opts), preCmdArgs); errors.Is(err, harness.ErrHermesTaskStartUnsupported) || errors.Is(err, harness.ErrHermesResumeWithTaskUnsupported) {
+			task = ""
+			priorStatusNotice = false
+		}
+	}
+
 	// Reject a generic harness start whose command would be empty before
 	// pulling images, writing credentials, or creating any runtime resource
 	// (ptone/scion#5082). Checked before modelCommandArgs so --model alone
@@ -1734,7 +1761,9 @@ authDone:
 			opts.Env["SCION_CREATOR"] = u.Username
 		}
 	}
-	opts.Env["SCION_CLI_MODE"] = "agent"
+	if !isShell {
+		opts.Env["SCION_CLI_MODE"] = "agent"
+	}
 
 	// Determine whether hub is explicitly disabled in project settings.
 	// When disabled, we suppress hub env var injection from agent config
@@ -1760,6 +1789,13 @@ authDone:
 		if !hubDisabled && finalScionCfg.Hub != nil && finalScionCfg.Hub.Endpoint != "" {
 			opts.Env["SCION_HUB_ENDPOINT"] = finalScionCfg.Hub.Endpoint
 			opts.Env["SCION_HUB_URL"] = finalScionCfg.Hub.Endpoint
+		}
+	}
+	// Config-derived max_duration is already checked above; this also guards
+	// a direct SCION_MAX_DURATION override supplied via opts.Env.
+	if rawDur, ok := opts.Env["SCION_MAX_DURATION"]; ok {
+		if _, err := api.ParseDuration(rawDur); err != nil {
+			return nil, fmt.Errorf("%w (SCION_MAX_DURATION): %w", ErrInvalidMaxDuration, err)
 		}
 	}
 
@@ -2889,11 +2925,37 @@ authDone:
 	//
 	// On a message-triggered wake, hold the instruction back via
 	// OnDeferredResume so the harness starts promptless and the broker appends
-	// the wake instruction to the waking message(s) in one buffered delivery.
+	// the wake instruction to the waking message(s) in one buffered delivery —
+	// skipped when a native-suspending runtime restores guest memory in place
+	// without restarting the harness process (runCfg.OnMemoryRestored).
+	var (
+		deferredWake       string
+		deferredStandalone string
+		hasDeferredResume  bool
+		deferredArmed      bool
+		deferredCancelled  bool
+		memoryRestored     bool
+	)
+	cancelDeferredResume := func() {
+		if hasDeferredResume && !deferredCancelled && opts.OnDeferredResumeCancel != nil {
+			deferredCancelled = true
+			opts.OnDeferredResumeCancel()
+		}
+	}
 	if opts.Resume && task == "" && harnessUsesTaskFlag(h, finalScionCfg) {
 		standalone := harness.ResumePromptForPriorStatus(opts.PriorStatus)
 		if opts.WakeForMessage && opts.OnDeferredResume != nil {
-			opts.OnDeferredResume(harness.WakeResumeInstruction(opts.PriorStatus), standalone)
+			deferredWake = harness.WakeResumeInstruction(opts.PriorStatus)
+			deferredStandalone = standalone
+			hasDeferredResume = true
+			if opts.OnDeferredResumePrepare != nil {
+				opts.OnDeferredResumePrepare(deferredWake, deferredStandalone, h.ReadySpec())
+			}
+			defer func() {
+				if !deferredArmed {
+					cancelDeferredResume()
+				}
+			}()
 		} else {
 			task = standalone
 			priorStatusNotice = true
@@ -3060,6 +3122,9 @@ authDone:
 		}(),
 		CommandArgs: func() []string {
 			_, baseArgs := resolveBaseCommandInputs(finalScionCfg, resolvedHarnessArgs, task)
+			if !harness.SupportsModelFlag(h) {
+				return baseArgs
+			}
 			// The model flag comes before user args, from the same
 			// effective model as SCION_MODEL.
 			return modelCommandArgs(effectiveModel, baseArgs)
@@ -3191,8 +3256,12 @@ authDone:
 			}
 			return ""
 		}(),
-		Debug:                util.DebugEnabled(),
-		Resume:               harnessResume(opts),
+		Debug:  util.DebugEnabled(),
+		Resume: harnessResume(opts),
+		OnMemoryRestored: func() {
+			memoryRestored = true
+			cancelDeferredResume()
+		},
 		Persistence:          opts.Persistence,
 		MetadataInterception: metadataInterceptionGranted(m.Runtime.Name(), networkMode, finalAgentEnv),
 		ExtraHosts:           runExtraHosts,
@@ -3241,7 +3310,13 @@ authDone:
 	runCfg.Sandbox = sandbox
 	var runDeadlineStr string
 	if api.HubAgentDefaultsFromContext(ctx).ExperimentEnabled(experiments.AgentPolicyDurationBackstop) {
-		if effDur := finalScionCfg.ParseMaxDuration(); effDur > 0 {
+		// Defense-in-depth: the earlier ParseMaxDuration check after
+		// applyDefaultLimits is the authoritative guard for config-derived values.
+		effDur, err := finalScionCfg.ParseMaxDuration()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMaxDuration, err)
+		}
+		if effDur > 0 {
 			totalBudget := effDur + api.DurationBackstopTotalGrace
 			deadline := time.Now().UTC().Add(totalBudget)
 			runCfg.RunDeadline = deadline
@@ -3361,6 +3436,10 @@ authDone:
 	}
 	slog.Info("agent start: runtime.Run complete", "agent", opts.Name,
 		"total_elapsed_ms", time.Since(startEntry).Milliseconds())
+	if hasDeferredResume && !memoryRestored {
+		deferredArmed = true
+		opts.OnDeferredResume(deferredWake, deferredStandalone)
+	}
 	if copiedHome {
 		// Run has returned, so the harness may now start. On this runtime
 		// the host's agent-info.json is a host-only copy, not shared with
@@ -3434,6 +3513,7 @@ authDone:
 				if updateErr := UpdateAgentConfig(opts.Name, opts.ProjectPath, string(state.PhaseError), m.Runtime.Name(), profileName); updateErr != nil {
 					util.Debugf("Start: failed to mark agent error in local config: %v", updateErr)
 				}
+				cancelDeferredResume()
 				return nil, fmt.Errorf("container started but exited immediately (status: %s). Container logs:\n%s", a.ContainerStatus, logs)
 			}
 			a.Detached = detached
@@ -4765,18 +4845,6 @@ func refusedHostEnvWarning(name string) string {
 // envLaunchID is the container env variable carrying the run ID, which
 // sciontool presents to the hub's conduit endpoint as its launch id.
 const envLaunchID = "SCION_LAUNCH_ID"
-
-// withLaunchIDEnv returns env with every SCION_LAUNCH_ID entry replaced by
-// a single one set to runID.
-func withLaunchIDEnv(env []string, runID string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, envLaunchID+"=") {
-			out = append(out, kv)
-		}
-	}
-	return append(out, envLaunchID+"="+runID)
-}
 
 // isPriorStatusCompleted reports whether prior records a completed previous run.
 func isPriorStatusCompleted(prior *api.PriorStatus) bool {

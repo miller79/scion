@@ -737,6 +737,13 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'hub_jira:read',
+    label: 'hub_jira:read',
+    description: 'Read Jira Cloud site configuration and readiness',
+    resource: 'hub',
+    isAlias: false,
+  },
+  {
     value: 'inbox:read',
     label: 'inbox:read',
     description: 'Read your own inbox, notifications and direct messages',
@@ -878,6 +885,22 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     label: 'project:manage_system_one_instances',
     description:
       "Manage a project's System One provider instance allowlist (project owner/admin or hub admin)",
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project_trajectory:read',
+    label: 'project_trajectory:read',
+    description:
+      'List and download unredacted Track 2 agent trajectory segments and converted ATIF sessions for a project (audit-logged; project owner/admin or hub admin)',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'system_one:evaluate',
+    label: 'system_one:evaluate',
+    description:
+      "Run standalone System One evaluations against an opted-in project's hub-credentialed instances",
     resource: 'project',
     isAlias: false,
   },

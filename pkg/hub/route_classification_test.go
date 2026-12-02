@@ -41,7 +41,7 @@ var routePermissionClassifications = map[string]string{
 	"/api/v1/experiments":                                   "authenticated:experiments",
 	"/api/v1/profiling":                                     "authenticated:profiling",
 	"/api/v1/auth/admin-status":                             "authenticated:user",
-	"/api/v1/auth/logout":                                   "authenticated:user",
+	"/api/v1/auth/logout":                                   "public:auth",
 	"/api/v1/auth/me":                                       "authenticated:user",
 	"/api/v1/auth/tokens":                                   "authenticated:user-token",
 	"/api/v1/auth/tokens/":                                  "authenticated:user-token",
@@ -57,6 +57,7 @@ var routePermissionClassifications = map[string]string{
 	"/api/v1/conversations":                                 "authenticated:conversation",
 	"/api/v1/conversations/":                                "authenticated:conversation",
 	"/api/v1/conversations/resolve":                         "authenticated:conversation",
+	"/api/v1/conversations/bulk":                            "authenticated:conversation",
 	"/api/v1/thread-groups":                                 "authenticated:thread-group",
 	"/api/v1/thread-groups/":                                "authenticated:thread-group",
 	"/api/v1/agents":                                        "policy:agent",
@@ -112,7 +113,9 @@ var routePermissionClassifications = map[string]string{
 	"/api/v1/users/me/decisions":                            "authenticated:user-decisions",
 	"/api/v1/users/me/decisions/suggestions":                "authenticated:user-decisions",
 	"/api/v1/users/me/secret-requests":                      "authenticated:user-secret-requests",
+	"/api/v1/users/me/command-requests":                     "authenticated:user-command-requests",
 	"/api/v1/users/me/inbox/summary":                        "authenticated:user-inbox-summary",
+	"/api/v1/users/me/messages/stream":                      "authenticated:user-messages-stream",
 	"/api/v1/users/me/delegations":                          "authenticated:agent-delegations",
 	"/api/v1/users/me/delegations/revoke-all":               "authenticated:agent-delegations",
 	"/api/v1/hub/settings/injected-skills":                  "authenticated:injected-skills",
@@ -138,6 +141,7 @@ var routePermissionClassifications = map[string]string{
 	"/api/v1/admin/scheduler":                               "hub-admin:scheduler",
 	"/api/v1/admin/allow-list":                              "hub-admin:allow-list",
 	"/api/v1/admin/allow-list/":                             "hub-admin:allow-list",
+	"/api/v1/admin/federated-workloads":                     "hub-admin:server-config",
 	"/api/v1/admin/users/invite/bulk":                       "hub-admin:invite",
 	"/api/v1/admin/users/invite":                            "hub-admin:invite",
 	"/api/v1/admin/invites":                                 "hub-admin:invite",
@@ -219,6 +223,9 @@ var routePermissionClassifications = map[string]string{
 	"GET /api/v1/github-app/repo-routing":                   "hub-admin:github-app",
 	"PUT /api/v1/github-app/repo-routing/{owner}/{repo}":    "hub-admin:github-app",
 	"DELETE /api/v1/github-app/repo-routing/{owner}/{repo}": "hub-admin:github-app",
+	"GET /api/v1/jira":                                      "hub-admin:jira",
+	"PUT /api/v1/jira":                                      "hub-admin:jira",
+	"POST /api/v1/jira/webhook-secret/rotate":               "hub-admin:jira",
 	"GET /api/v1/trigger-presets":                           "authenticated:trigger-presets",
 	"POST /api/v1/trigger-presets/compile":                  "authenticated:trigger-presets",
 	"POST /api/v1/test-identities":                          "hub-admin:test-identity",
@@ -242,6 +249,9 @@ var routePermissionClassifications = map[string]string{
 	"/api/v1/teams/link":                                    "authenticated:account-link",
 	"/api/v1/teams/link/verify":                             "authenticated:account-link",
 	"/api/v1/teams/link/status":                             "authenticated:account-link",
+	"/api/v1/slack/link":                                    "authenticated:account-link",
+	"/api/v1/slack/link/verify":                             "authenticated:account-link",
+	"/api/v1/slack/link/status":                             "authenticated:account-link",
 	"/api/v1/resources/import":                              "policy:resource-import",
 	"/api/v1/resources/discover":                            "policy:resource-import",
 	"/api/v1/skills/discover-directory":                     "policy:skill",
@@ -284,15 +294,17 @@ var routePermissionClassifications = map[string]string{
 	"/api/v1/admin/usage/":                                  "hub-admin:quota",
 	"/api/v1/usage/me":                                      "authenticated:quota-usage",
 	"/api/v1/me/usage":                                      "authenticated:token-usage",
+	"/api/v1/me/usage/budgets":                              "authenticated:token-budgets",
 	"/api/v1/usage":                                         "hub-admin:token-usage",
 	"/api/v1/pending-secrets":                               "authenticated:user-secret",
 	"/api/v1/pending-secrets/":                              "authenticated:user-secret",
 	// Role management (PR-C1)
-	"/api/v1/admin/roles":          "hub-admin:role",
-	"/api/v1/admin/roles/":         "hub-admin:role",
-	"/api/v1/admin/role-bindings":  "hub-admin:role_binding",
-	"/api/v1/admin/role-bindings/": "authenticated:role_binding",
-	"/api/v1/admin/permissions":    "hub-admin:role",
+	"/api/v1/admin/roles":                 "hub-admin:role",
+	"/api/v1/admin/roles/":                "hub-admin:role",
+	"/api/v1/admin/role-bindings":         "hub-admin:role_binding",
+	"/api/v1/admin/role-bindings/replace": "authenticated:role_binding",
+	"/api/v1/admin/role-bindings/":        "authenticated:role_binding",
+	"/api/v1/admin/permissions":           "hub-admin:role",
 
 	// Access Constraints (AC1)
 	"/api/v1/admin/access-constraints":                "hub-admin:access_constraint",
@@ -329,6 +341,78 @@ func TestConstraintAuditRoutePermissionClassification(t *testing.T) {
 	if meta.Classification != RoutePolicy || meta.Permission != "hub.audit.read" {
 		t.Fatalf("route metadata for %s = classification %q, permission %q; want %q and %q",
 			pattern, meta.Classification, meta.Permission, RoutePolicy, "hub.audit.read")
+	}
+}
+
+// TestRouteMetadataAgreesWithAuthzManifest ensures that:
+//  1. No route in routeMetadataTable sets a Permission under a classification
+//     that ignores Permission (such as RouteAuthenticated).
+//  2. Every route classified as "admin" in routeAuthzManifest is classified as
+//     RouteHubAdmin in routeMetadataTable, except for explicitly documented
+//     inline-authorization routes.
+func TestRouteMetadataAgreesWithAuthzManifest(t *testing.T) {
+	// Routes intentionally listed as "admin" in routeAuthzManifest whose
+	// routeMetadataTable classification is not RouteHubAdmin because
+	// authorization is method-aware or returns a custom status (e.g. 404)
+	// in the handler.
+	adminManifestExemptions := map[string]RouteClassification{
+		"/api/v1/admin/role-bindings":                     RouteAuthenticated,
+		"/api/v1/admin/role-bindings/replace":             RouteAuthenticated,
+		"/api/v1/admin/role-bindings/":                    RouteAuthenticated,
+		"GET /api/v1/admin/access-constraints/{id}/audit": RoutePolicy,
+	}
+
+	var deadPerms []string
+	for pattern, meta := range routeMetadataTable {
+		if meta.Permission == "" {
+			continue
+		}
+		switch meta.Classification {
+		case RouteHubAdmin, RoutePolicy, RouteWorkstation:
+			// Classification honors Permission.
+		default:
+			deadPerms = append(deadPerms, pattern+" (classification="+string(meta.Classification)+", permission="+meta.Permission+")")
+		}
+	}
+	sort.Strings(deadPerms)
+	if len(deadPerms) > 0 {
+		t.Errorf("routes declare Permission under a classification that ignores it:\n%s", strings.Join(deadPerms, "\n"))
+	}
+
+	var mismatches []string
+	for pattern, posture := range routeAuthzManifest {
+		if posture != "admin" {
+			continue
+		}
+		meta, ok := routeMetadataTable[pattern]
+		if !ok {
+			mismatches = append(mismatches, pattern+" (manifest=admin, missing from routeMetadataTable)")
+			continue
+		}
+		if wantClass, exempt := adminManifestExemptions[pattern]; exempt {
+			if meta.Classification != wantClass {
+				mismatches = append(mismatches, pattern+" (exempted as "+string(wantClass)+", got "+string(meta.Classification)+")")
+			}
+			continue
+		}
+		if meta.Classification != RouteHubAdmin {
+			mismatches = append(mismatches, pattern+" (manifest=admin, routeMetadataTable="+string(meta.Classification)+")")
+		}
+	}
+	sort.Strings(mismatches)
+	if len(mismatches) > 0 {
+		t.Errorf("routeAuthzManifest \"admin\" routes disagree with routeMetadataTable:\n%s", strings.Join(mismatches, "\n"))
+	}
+
+	var staleExemptions []string
+	for pattern := range adminManifestExemptions {
+		if routeAuthzManifest[pattern] != "admin" {
+			staleExemptions = append(staleExemptions, pattern+" (manifest="+routeAuthzManifest[pattern]+")")
+		}
+	}
+	sort.Strings(staleExemptions)
+	if len(staleExemptions) > 0 {
+		t.Errorf("stale adminManifestExemptions entries:\n%s", strings.Join(staleExemptions, "\n"))
 	}
 }
 
@@ -420,6 +504,33 @@ func TestRegisteredRoutesHaveRouteMetadata(t *testing.T) {
 	}
 }
 
+// TestUnauthenticatedEndpointsAgreeWithRouteMetadata guards against the
+// middleware/route-guard contradiction where isUnauthenticatedEndpoint skips
+// UnifiedAuthMiddleware (leaving no identity in context) while routeMetadataTable
+// classifies the same route as requiring an identity attached by middleware.
+func TestUnauthenticatedEndpointsAgreeWithRouteMetadata(t *testing.T) {
+	var conflicts []string
+	for pattern, meta := range routeMetadataTable {
+		path := pattern
+		if _, p, ok := strings.Cut(pattern, " "); ok {
+			path = p
+		}
+		if !isUnauthenticatedEndpoint(path) {
+			continue
+		}
+		switch meta.Classification {
+		case RoutePublic, RouteBrokerHMAC, RouteWebhook:
+			// Pass-through in routeGuard; handler performs its own auth or none.
+		default:
+			conflicts = append(conflicts, pattern+" (isUnauthenticatedEndpoint=true, routeMetadataTable="+string(meta.Classification)+")")
+		}
+	}
+	sort.Strings(conflicts)
+	if len(conflicts) > 0 {
+		t.Fatalf("routes skipped by UnifiedAuthMiddleware disagree with routeMetadataTable:\n%s", strings.Join(conflicts, "\n"))
+	}
+}
+
 func TestRouteMetadataPermissionsAreValid(t *testing.T) {
 	// Build set of valid permission IDs from the registry.
 	validPermissions := make(map[string]bool)
@@ -467,7 +578,7 @@ func TestRouteGuardsDenyUnauthorized(t *testing.T) {
 		// RouteAuthenticated: no identity → 401
 		{
 			name:           "authenticated route denies unauthenticated",
-			route:          "/api/v1/auth/logout",
+			route:          "/api/v1/auth/me",
 			classification: RouteAuthenticated,
 			identity:       nil,
 			wantStatus:     http.StatusUnauthorized,
@@ -593,7 +704,9 @@ func TestHubAdminRoutesRejectScopedAdminUAT(t *testing.T) {
 
 // hubAdminRouteCatalogOperations returns the catalog operations with an
 // HTTP, SSE or WebSocket entry point on route; a route ending in "/" also
-// matches every entry point below it.
+// matches every entry point below it, except entry points dispatched to a more
+// specific registered mux route in routePermissionClassifications (for example
+// /api/v1/metrics/session/ under /api/v1/metrics/).
 func hubAdminRouteCatalogOperations(route string) []authzop.OperationSpec {
 	var out []authzop.OperationSpec
 	for _, spec := range authzop.Catalog {
@@ -603,13 +716,32 @@ func hubAdminRouteCatalogOperations(route string) []authzop.OperationSpec {
 			default:
 				continue
 			}
-			if ep.Pattern == route || (strings.HasSuffix(route, "/") && strings.HasPrefix(ep.Pattern, route)) {
+			if ep.Pattern == route || (strings.HasSuffix(route, "/") && strings.HasPrefix(ep.Pattern, route) && !entryPointClaimedByMoreSpecificRoute(route, ep.Pattern)) {
 				out = append(out, spec)
 				break
 			}
 		}
 	}
 	return out
+}
+
+// entryPointClaimedByMoreSpecificRoute reports whether pattern matches a
+// longer registered mux route in routePermissionClassifications than route,
+// mirroring http.ServeMux longest-prefix dispatch.
+func entryPointClaimedByMoreSpecificRoute(route, pattern string) bool {
+	for registered := range routePermissionClassifications {
+		path := registered
+		if i := strings.Index(path, " /"); i >= 0 {
+			path = path[i+1:]
+		}
+		if len(path) <= len(route) {
+			continue
+		}
+		if pattern == path || (strings.HasSuffix(path, "/") && strings.HasPrefix(pattern, path)) {
+			return true
+		}
+	}
+	return false
 }
 
 func scopedAdminUATRouteRequest(route string) (string, string, *bytes.Reader) {

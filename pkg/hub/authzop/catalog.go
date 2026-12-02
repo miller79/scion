@@ -86,6 +86,12 @@ var SecurityMutationSymbols = map[string]string{
 	// LinkPendingFederatedUser links an issuer subject to a pending
 	// federated account and activates it: first contact (ptone/scion#4603).
 	"LinkPendingFederatedUser": "change-principal-status",
+	// CreateFederatedUser creates a local federated account (person visitor or
+	// registered workload, ptone/scion#10377).
+	"CreateFederatedUser": "create-resource",
+	// LinkFederatedIdentity links an issuer subject to a federated account;
+	// called only by admin workload registration (ptone/scion#10377).
+	"LinkFederatedIdentity": "change-principal-status",
 	// Project visitor rules (ptone/scion#4603): a rule gives visitor
 	// access by email domain through the bindings it creates; changing its
 	// window changes theirs, removing it deletes them, and an exclusion
@@ -283,7 +289,6 @@ var EntryPointExemptions = []EntryPointExemption{
 	// Conversation management API — inline authorization via participant checks.
 	{Pattern: "/api/v1/gcp-service-accounts/mint", Kind: ExemptionAuthenticationOnly, Reason: "Hub-scope GCP SA minting, inline policy check in handler", Owner: "route_metadata.go"},
 	// Cross-project messaging — inline authorization.
-	{Pattern: "/api/v1/metrics/session/", Kind: ExemptionAuthenticationOnly, Reason: "Session metrics, self-service", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/users/me/visitor-grants", Kind: ExemptionAuthenticationOnly, Reason: "List a project visitor's own visitor grants, self-service; any other caller gets 404", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/users/me/visitor-dms", Kind: ExemptionAuthenticationOnly, Reason: "List a project visitor's own DMs with agents it may message, self-service; any other caller gets 404", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/principals/", Kind: ExemptionAuthenticationOnly, Reason: "Resolve principal display name, self-service", Owner: "route_metadata.go"},
@@ -308,6 +313,8 @@ var EntryPointExemptions = []EntryPointExemption{
 	{Pattern: "/api/v1/discord/link/status", Kind: ExemptionInternalOnly, Reason: "Chat account link status, broker-authenticated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/teams/link", Kind: ExemptionInternalOnly, Reason: "Chat account link registration, broker-authenticated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/teams/link/status", Kind: ExemptionInternalOnly, Reason: "Chat account link status, broker-authenticated", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/slack/link", Kind: ExemptionInternalOnly, Reason: "Chat account link registration, broker-authenticated", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/slack/link/status", Kind: ExemptionInternalOnly, Reason: "Chat account link status, broker-authenticated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/pre-start-hooks/", Kind: ExemptionHubAdmin, Reason: "Hub pre-start hooks by ID; GET is open to any user with scripts redacted for non-admins and every token; PUT, DELETE and activate are the hub.lifecyclehooks.update operation (requireHubAdmin).", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/admin/delegation-adoption", Kind: ExemptionHubAdmin, Reason: "Delegation-provenance adoption status; hub system admin on a session or local development credential only (route guard plus handler check). No registered permission, so it cannot be delegated.", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/admin/delegation-adoption/previews", Kind: ExemptionHubAdmin, Reason: "Delegation-provenance adoption preview; read-only planning, hub system admin on a session or local development credential only.", Owner: "route_metadata.go"},
@@ -394,8 +401,13 @@ var MutationClassifications = []MutationClassification{
 	// delete, and its exclusion of a visitor from the rule that bound them,
 	// are in the membership service (RemoveVisitor), below.
 	// -----------------------------------------------------------------------
+	{File: "pkg/hub/handlers_project_visitors.go", Function: "grantProjectVisitor", Symbol: "CreateFederatedUser", OperationID: "project.visitors.add"},
 	{File: "pkg/hub/handlers_project_visitors.go", Function: "grantProjectVisitor", Symbol: "CreateVisitorRoleBinding", OperationID: "project.visitors.add"},
+	{File: "pkg/hub/handlers_project_visitors.go", Function: "grantProjectWorkloadVisitor", Symbol: "CreateVisitorRoleBinding", OperationID: "project.visitors.add"},
 	{File: "pkg/hub/handlers_project_visitors.go", Function: "handleUpdateProjectVisitor", Symbol: "UpdateVisitorRoleBindingWindow", OperationID: "project.visitors.update"},
+	{File: "pkg/hub/handlers_federated_workloads.go", Function: "registerFederatedWorkload", Symbol: "CreateFederatedUser", OperationID: "hub.federatedworkloads.register"},
+	{File: "pkg/hub/handlers_federated_workloads.go", Function: "registerFederatedWorkload", Symbol: "LinkFederatedIdentity", OperationID: "hub.federatedworkloads.register"},
+	{File: "pkg/hub/federation_visitor.go", Function: "linkPendingVisitor", Symbol: "CreateFederatedUser", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "First contact during federated authentication for a person visitor matching an active visitor rule: creates a pending person federated account (never a workload marker) and immediately links and activates it in the same transaction; rolls back if no rule binds it", Scope: "pkg/hub/federation_visitor.go"}},
 	{File: "pkg/hub/federation_visitor.go", Function: "linkPendingVisitor", Symbol: "LinkPendingFederatedUser", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "First contact during federated authentication: a verified issuer token for a user of an issuer that allows visitor grants, with a present and (where the issuer sends it) verified email, links its subject to the pending federated account a project owner granted that email, or to a new account when a project owner's visitor rule matches the email's domain, and activates it; the visitor_linked audit record is written in the same transaction. The link itself adds no grant", Scope: "pkg/hub/federation_visitor.go"}},
 	{File: "pkg/hub/federation_visitor.go", Function: "bindVisitorRules", Symbol: "CreateVisitorRoleBinding", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "Visitor rule binding during federated authentication: for a verified issuer token for a user of an issuer that allows visitor grants, with a present and (where the issuer sends it) verified email that passes the issuer's allowed_emails and allowed_domains, it binds the linked federated account to the project-visitor role on each project whose active visitor rule (added by a holder of project.manage_visitors under project.visitors.rules.add) names that issuer and exactly the email's domain, unless the account has an exclusion from the rule or already has a visitor binding there other than an inactive visitor grant by email. The store refuses a rule that is missing or not active when the binding is written, and gives the binding the rule's ID and its window as read in the same transaction; a visitor_linked audit record naming the rule is written in the same transaction. It grants nothing the rule did not", Scope: "pkg/hub/federation_visitor.go"}},
 	{File: "pkg/hub/federation_visitor.go", Function: "bindVisitorRules", Symbol: "DeleteInactiveVisitorGrant", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "Visitor rule binding during federated authentication: when the linked federated account's only visitor binding on the rule's project is a visitor grant by email whose window does not contain the current time (expired or not started), that grant is deleted, after the store re-reads and re-checks it in the same transaction, and replaced by the rule's binding; the visitor_linked audit record names the replaced binding. An active grant by email is never deleted, and the transaction rolls back if the rule binding is then refused, so no access is lost", Scope: "pkg/hub/federation_visitor.go"}},
@@ -452,22 +464,22 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/handlers_roles.go", Function: "deleteRoleDefinition", Symbol: "DeleteRoleDefinition", OperationID: "role.definition.delete"},
 
 	// -----------------------------------------------------------------------
-	// pkg/hub/access_constraint_governance*.go — transactional governance
+	// pkg/hub/authz/accessconstraint/access_constraint_governance*.go — transactional governance
 	// PR #1445 moved store mutations from handlers to the governance layer.
 	// Audited creates and updates run in the dedicated transactional helpers
 	// with their history row; deletes and role-binding changes remain in the
 	// core file.
 	// -----------------------------------------------------------------------
-	{File: "pkg/hub/access_constraint_governance_auditevent.go", Function: "createAccessConstraintWithAudit", Symbol: "CreateAccessConstraint", OperationID: "access.constraint.create"},
-	{File: "pkg/hub/access_constraint_governance_auditevent.go", Function: "updateAccessConstraintWithAudit", Symbol: "UpdateAccessConstraint", OperationID: "access.constraint.update"},
-	{File: "pkg/hub/access_constraint_governance.go", Function: "CommitBoundaryChange", Symbol: "DeleteAccessConstraint", OperationID: "access.constraint.delete"},
-	{File: "pkg/hub/access_constraint_governance.go", Function: "ReplaceRoleBinding", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "role binding replacement in one transaction; exported GovernanceService method with no non-test caller, so a route that wires it must guard it with access_constraint.admin; when the replace removes or moves an admin binding it runs the lockout check under the admin-guard lock", Scope: "pkg/hub/access_constraint_governance.go"}},
-	{File: "pkg/hub/access_constraint_governance.go", Function: "ReplaceRoleBinding", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "role binding replacement in one transaction; exported GovernanceService method with no non-test caller, so a route that wires it must guard it with access_constraint.admin; when the replace removes or moves an admin binding it runs the lockout check under the admin-guard lock", Scope: "pkg/hub/access_constraint_governance.go"}},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance_auditevent.go", Function: "CreateAccessConstraintWithAudit", Symbol: "CreateAccessConstraint", OperationID: "access.constraint.create"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance_auditevent.go", Function: "updateAccessConstraintWithAudit", Symbol: "UpdateAccessConstraint", OperationID: "access.constraint.update"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance.go", Function: "CommitBoundaryChange", Symbol: "DeleteAccessConstraint", OperationID: "access.constraint.delete"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance.go", Function: "ReplaceRoleBindingWithOptions", Symbol: "CreateRoleBinding", OperationID: "role.binding.replace"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance.go", Function: "ReplaceRoleBindingWithOptions", Symbol: "DeleteRoleBinding", OperationID: "role.binding.replace"},
 
 	// -----------------------------------------------------------------------
-	// pkg/hub/access_constraint_recovery.go — constraint recovery operations
+	// pkg/hub/authz/accessconstraint/access_constraint_recovery.go — constraint recovery operations
 	// -----------------------------------------------------------------------
-	{File: "pkg/hub/access_constraint_recovery.go", Function: "RecoverAll", Symbol: "UpdateAccessConstraint", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "Constraint recovery: re-enables constraints disabled by audit failure", Scope: "pkg/hub/access_constraint_recovery.go"}},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_recovery.go", Function: "RecoverAll", Symbol: "UpdateAccessConstraint", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "Constraint recovery: re-enables constraints disabled by audit failure", Scope: "pkg/hub/authz/accessconstraint/access_constraint_recovery.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/handlers_groups.go — group CRUD and membership
@@ -705,6 +717,11 @@ var MutationClassifications = []MutationClassification{
 	// pkg/hub/handlers_github_app.go — GitHub App admin
 	// -----------------------------------------------------------------------
 	{File: "pkg/hub/handlers_github_app.go", Function: "loadGitHubAppSecret", Symbol: "GetSecretValue", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "GitHub App secret read, hub-admin operation", Scope: "pkg/hub/handlers_github_app.go"}},
+
+	// -----------------------------------------------------------------------
+	// pkg/hub/handlers_jira.go — Jira Cloud admin
+	// -----------------------------------------------------------------------
+	{File: "pkg/hub/handlers_jira.go", Function: "loadJiraHubSecret", Symbol: "GetSecretValue", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "Jira webhook secret read during hub-admin secret rotation", Scope: "pkg/hub/handlers_jira.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/hub_secrets.go — shared Hub-scoped secret persistence
@@ -947,6 +964,21 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/internal/hubtestutil/authz_sqlite.go", Function: "CreateTestRoleDefinition", Symbol: "CreateRoleDefinition", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only helper package: no production code may import pkg/hub/internal/hubtestutil, enforced by TestOnlyTestCodeImportsHubtestutil (no_hub_import_test.go) and by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubtestutil"}},
 	{File: "pkg/hub/internal/hubtestutil/access_sqlite.go", Function: "PvSeedGroupMember", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only helper package: no production code may import pkg/hub/internal/hubtestutil, enforced by TestOnlyTestCodeImportsHubtestutil (no_hub_import_test.go) and by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubtestutil"}},
 	{File: "pkg/hub/internal/hubtestutil/access_sqlite.go", Function: "PvSeedRoleBinding", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only helper package: no production code may import pkg/hub/internal/hubtestutil, enforced by TestOnlyTestCodeImportsHubtestutil (no_hub_import_test.go) and by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubtestutil"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "AddGroupMember", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateAgentDelegatedCredential", Symbol: "CreateAgentDelegatedCredential", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateAgentDelegationGrant", Symbol: "CreateAgentDelegationGrant", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateFederatedUser", Symbol: "CreateFederatedUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateUser", Symbol: "CreateUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateUserAccessToken", Symbol: "CreateUserAccessToken", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateVisitorRoleBinding", Symbol: "CreateVisitorRoleBinding", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "DeleteAgent", Symbol: "DeleteAgent", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "DeleteUser", Symbol: "DeleteUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "FinalizeAgentDeletion", Symbol: "FinalizeAgentDeletion", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "LinkFederatedIdentity", Symbol: "LinkFederatedIdentity", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "LinkPendingFederatedUser", Symbol: "LinkPendingFederatedUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "RevokeAgentCredentialsByAgent", Symbol: "RevokeAgentCredentialsByAgent", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "RevokeAgentDelegationGrant", Symbol: "RevokeAgentDelegationGrant", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "UpdateUser", Symbol: "UpdateUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
 	{File: "pkg/store/storetest/domains_user_deletion.go", Function: "UserDeletionConformance", Symbol: "CreateUserAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Store test fixture: project-boundary token setup for the project leave revocation conformance", Scope: "pkg/store/storetest"}},
 	{File: "pkg/store/storetest/domains_user_deletion.go", Function: "UserDeletionConformance", Symbol: "RevokeUserAccessTokensForUserProject", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Store test fixture: project leave token revocation conformance", Scope: "pkg/store/storetest"}},
 	{File: "pkg/store/storetest/domains_user_deletion.go", Function: "UserDeletionConformance", Symbol: "RevokeUserAccessTokensForUserProject", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Store test fixture: project leave token revocation conformance, a second call revokes nothing", Scope: "pkg/store/storetest"}},

@@ -92,7 +92,7 @@ func newKeysRateLimiterWithClock(ratePerSecond, burst float64, now func() time.T
 // meaningful backoff signal).
 //
 // Allow is a single-bucket convenience built on reserve, used by single-bucket
-// production callers (such as allowMessagePolicyLiveTest) and by tests to
+// production callers (such as allowMessagePolicyLiveTestN) and by tests to
 // drain or probe a single bucket. A caller that must check two independent
 // limiters together and consume from neither unless both allow (as
 // ExecuteAgentKeys does for its principal+project and target buckets) must use
@@ -103,6 +103,33 @@ func (l *keysRateLimiter) Allow(key string) (allowed bool, retryAfter time.Durat
 		return false, retryAfter
 	}
 	release(true)
+	return true, 0
+}
+
+// AllowN atomically consumes n tokens from key's bucket if available. When
+// refused, zero tokens are consumed and retryAfter reports the wait (floored
+// at one second) until n tokens are available (P4+P5 §1.5).
+func (l *keysRateLimiter) AllowN(key string, n int) (allowed bool, retryAfter time.Duration) {
+	if l == nil || n <= 0 {
+		return true, 0
+	}
+	if n == 1 {
+		return l.Allow(key)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.sweepLocked(now)
+	b := l.refillLocked(key, now)
+	need := float64(n)
+	if b.tokens < need {
+		wait := time.Duration((need - b.tokens) / l.ratePerSecond * float64(time.Second))
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return false, wait
+	}
+	b.tokens -= need
 	return true, 0
 }
 

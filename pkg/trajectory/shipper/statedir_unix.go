@@ -26,9 +26,14 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/util/pathcanon"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/privatefs"
 	"golang.org/x/sys/unix"
 )
+
+func isRootUser() bool {
+	return geteuidFn() == 0
+}
 
 // Injectable seams for cross-UID and owner-UID testing (production defaults
 // call the real OS syscalls using os.Geteuid consistently).
@@ -173,42 +178,61 @@ func openOrCreateDirNoFollow(parentFD int, name, displayPath string, homeUID, ho
 	return fd, nil
 }
 
-// openStateLockFile opens or creates <home>/.scion/trajectory-shipper/state.lock
-// through a pinned directory descriptor (O_NOFOLLOW), enforcing private
-// ownership and chowning to the home owner when created as root.
-func openStateLockFile(homeDir string) (*os.File, error) {
-	dirFD, homeUID, homeGID, err := openPinnedStateDir(homeDir, true)
+// openStateLockFile opens (and when create is true, creates)
+// <home>/.scion/trajectory-shipper/state.lock through a pinned directory
+// descriptor (O_NOFOLLOW), enforcing private ownership and chowning to the home
+// owner when created as root. When create is false, a missing state directory
+// or missing lock file returns an error wrapping ErrNoState and os.ErrNotExist.
+func openStateLockFile(homeDir string, create bool) (*os.File, error) {
+	dirFD, homeUID, homeGID, err := openPinnedStateDir(homeDir, create)
 	if err != nil {
+		if !create && errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrNoState, err)
+		}
 		return nil, err
 	}
 	defer func() { _ = unix.Close(dirFD) }()
 
 	lockPath := LockPath(homeDir)
 	created := false
-	fd, err := unix.Openat(dirFD, LockFileName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0o600)
-	if err == nil {
-		created = true
-	} else if errors.Is(err, syscall.EEXIST) {
-		fd, err = unix.Openat(dirFD, LockFileName, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	var fd int
+	var st unix.Stat_t
+	if create {
+		fd, err = unix.Openat(dirFD, LockFileName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0o600)
+		if err == nil {
+			created = true
+		} else if errors.Is(err, syscall.EEXIST) {
+			fd, st, err = openPinnedRegularFD(dirFD, LockFileName, unix.O_RDWR, "lock file "+lockPath)
+			if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+				fd, st, err = openPinnedRegularFD(dirFD, LockFileName, unix.O_RDONLY, "lock file "+lockPath)
+			}
+		} else if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("refusing lock file %s: %w", lockPath, privatefs.ErrReparsePoint)
+		} else {
+			return nil, fmt.Errorf("openat lock file %s: %w", lockPath, err)
+		}
+	} else {
+		fd, st, err = openPinnedRegularFD(dirFD, LockFileName, unix.O_RDWR, "lock file "+lockPath)
 		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-			fd, err = unix.Openat(dirFD, LockFileName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+			fd, st, err = openPinnedRegularFD(dirFD, LockFileName, unix.O_RDONLY, "lock file "+lockPath)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrNoState, os.ErrNotExist)
 		}
 	}
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("refusing lock file %s: %w", lockPath, privatefs.ErrReparsePoint)
-		}
-		return nil, fmt.Errorf("openat lock file %s: %w", lockPath, err)
+		return nil, err
 	}
 
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("fstat lock file %s: %w", lockPath, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("lock path %s is not a regular file", lockPath)
+	if created {
+		if err := unix.Fstat(fd, &st); err != nil {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("fstat lock file %s: %w", lockPath, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("lock path %s is not a regular file", lockPath)
+		}
 	}
 
 	if created {
@@ -263,15 +287,12 @@ func readStateFile(homeDir string) ([]byte, bool, error) {
 	defer func() { _ = unix.Close(dirFD) }()
 
 	statePath := StatePath(homeDir)
-	fd, err := unix.Openat(dirFD, StateFileName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, st, err := openPinnedRegularFD(dirFD, StateFileName, unix.O_RDONLY, "state file "+statePath)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, false, fmt.Errorf("refusing state file %s: %w", statePath, privatefs.ErrReparsePoint)
-		}
-		return nil, false, fmt.Errorf("openat state file %s: %w", statePath, err)
+		return nil, false, err
 	}
 
 	f := os.NewFile(uintptr(fd), statePath)
@@ -281,13 +302,6 @@ func readStateFile(homeDir string) ([]byte, bool, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, false, fmt.Errorf("fstat state file %s: %w", statePath, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, false, fmt.Errorf("refusing %s: not a regular file", statePath)
-	}
 	if st.Mode&0o077 != 0 {
 		return nil, false, fmt.Errorf("%w: %s is group- or world-accessible (mode %04o)",
 			privatefs.ErrNotPrivate, statePath, st.Mode&0o777)
@@ -323,10 +337,14 @@ func readStateFile(homeDir string) ([]byte, bool, error) {
 
 // writeStateFile atomically writes data to <home>/.scion/trajectory-shipper/state.json
 // through a pinned directory descriptor (temp file + fchmod 0600 + fchown to
-// home owner when root + fsync + renameat).
-func writeStateFile(homeDir string, data []byte) error {
-	dirFD, homeUID, homeGID, err := openPinnedStateDir(homeDir, true)
+// home owner when root + fsync + renameat). When createDir is false, a missing
+// state directory returns an error wrapping ErrNoState and os.ErrNotExist.
+func writeStateFile(homeDir string, data []byte, createDir bool) error {
+	dirFD, homeUID, homeGID, err := openPinnedStateDir(homeDir, createDir)
 	if err != nil {
+		if !createDir && errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %w", ErrNoState, err)
+		}
 		return err
 	}
 	defer func() { _ = unix.Close(dirFD) }()
@@ -404,4 +422,156 @@ func randomStateTmpName() (string, error) {
 		return "", err
 	}
 	return "state-" + hex.EncodeToString(b[:]) + ".tmp", nil
+}
+
+func randomSnapshotTmpName(prefix, ext string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return prefix + "-" + hex.EncodeToString(b[:]) + ext, nil
+}
+
+// openPinnedTmpDir opens (and optionally creates with mode 0700, chowned to
+// homeUID:homeGID when root) <home>/.scion/trajectory-shipper/tmp via pinned
+// O_DIRECTORY|O_NOFOLLOW descriptors.
+func openPinnedTmpDir(homeDir string, create bool) (tmpFD int, homeUID, homeGID uint32, err error) {
+	dirFD, homeUID, homeGID, err := openPinnedStateDir(homeDir, create)
+	if err != nil {
+		return -1, 0, 0, err
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+
+	tmpPath := TmpDir(homeDir)
+	tmpFD, err = openOrCreateDirNoFollow(dirFD, TmpDirName, tmpPath, homeUID, homeGID, create)
+	if err != nil {
+		return -1, 0, 0, err
+	}
+	return tmpFD, homeUID, homeGID, nil
+}
+
+// ensureTmpDir ensures <home>/.scion/trajectory-shipper/tmp exists with mode
+// 0700 (chowned to homeUID:homeGID when root) and returns its path.
+func ensureTmpDir(homeDir string) (string, error) {
+	tmpFD, _, _, err := openPinnedTmpDir(homeDir, true)
+	if err != nil {
+		return "", err
+	}
+	_ = unix.Close(tmpFD)
+	return TmpDir(homeDir), nil
+}
+
+// openTmpFileNoFollow opens name inside <home>/.scion/trajectory-shipper/tmp
+// via openat(O_NOFOLLOW), verifying regular file, owner UID, and Nlink == 1
+// when running as root.
+func openTmpFileNoFollow(homeDir, name string) (*os.File, os.FileInfo, error) {
+	if err := pathcanon.ValidName(name); err != nil {
+		return nil, nil, fmt.Errorf("invalid temp filename %q: %w", name, err)
+	}
+	tmpFD, homeUID, _, err := openPinnedTmpDir(homeDir, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = unix.Close(tmpFD) }()
+
+	fullPath := filepath.Join(TmpDir(homeDir), name)
+	fd, err := unix.Openat(tmpFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil, nil, os.ErrNotExist
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, nil, fmt.Errorf("refusing symlink temp file %s: %w", fullPath, privatefs.ErrReparsePoint)
+		}
+		return nil, nil, fmt.Errorf("openat temp file %s: %w", fullPath, err)
+	}
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, nil, fmt.Errorf("fstat temp file %s: %w", fullPath, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, nil, fmt.Errorf("refusing temp file %s: not a regular file", fullPath)
+	}
+	if geteuidFn() == 0 && st.Nlink != 1 {
+		_ = unix.Close(fd)
+		return nil, nil, fmt.Errorf("refusing hard-linked temp file %s (nlink=%d): %w", fullPath, st.Nlink, ErrHardLinkRefused)
+	}
+	ownerUID, _ := statOwnerFn(fullPath, &st)
+	if euid := geteuidFn(); euid == 0 {
+		// Temp files are always produced by the dropped-privilege agent UID
+		// (homeUID), never by root; refuse root-owned or third-party files so
+		// an agent cannot rename a root-owned file into tmp/ to exfiltrate it.
+		if ownerUID != homeUID {
+			_ = unix.Close(fd)
+			return nil, nil, fmt.Errorf("temp file %s owned by uid %d, want %d: %w",
+				fullPath, ownerUID, homeUID, privatefs.ErrNotPrivate)
+		}
+	} else if int(ownerUID) != euid {
+		_ = unix.Close(fd)
+		return nil, nil, fmt.Errorf("temp file %s owned by uid %d, want %d: %w",
+			fullPath, ownerUID, euid, privatefs.ErrNotPrivate)
+	}
+
+	f := os.NewFile(uintptr(fd), fullPath)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, nil, errors.New("failed to wrap temp file descriptor")
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("stat temp file %s: %w", fullPath, err)
+	}
+	return f, fi, nil
+}
+
+// removeTmpFileNoFollow removes name inside <home>/.scion/trajectory-shipper/tmp
+// via unlinkat on the pinned tmp directory descriptor.
+func removeTmpFileNoFollow(homeDir, name string) error {
+	if name == "" {
+		return nil
+	}
+	if err := pathcanon.ValidName(name); err != nil {
+		return err
+	}
+	tmpFD, _, _, err := openPinnedTmpDir(homeDir, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = unix.Close(tmpFD) }()
+	if err := unix.Unlinkat(tmpFD, name, 0); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return err
+	}
+	return nil
+}
+
+// cleanupOrphanTmpFiles removes any files in <home>/.scion/trajectory-shipper/tmp
+// that are not in keep.
+func cleanupOrphanTmpFiles(homeDir string, keep map[string]struct{}) {
+	tmpFD, _, _, err := openPinnedTmpDir(homeDir, false)
+	if err != nil {
+		return
+	}
+	defer func() { _ = unix.Close(tmpFD) }()
+
+	entries, err := os.ReadDir(TmpDir(homeDir))
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, ok := keep[name]; ok {
+			continue
+		}
+		if err := pathcanon.ValidName(name); err != nil {
+			continue
+		}
+		_ = unix.Unlinkat(tmpFD, name, 0)
+	}
 }

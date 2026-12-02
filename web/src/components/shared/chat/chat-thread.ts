@@ -77,6 +77,8 @@ import { navigateTo, stateManager } from '../../../client/main.js';
 import { agentIndexOf, agentStore } from '../../../client/agent-store.js';
 import { openTerminal, agentGraphHref } from '../../../client/open-terminal.js';
 import { showToast } from '../../../utils/toast.js';
+import { ARCHIVED_BANNER_TEXT } from '../../../client/chat-conversation-lifecycle.js';
+import { conversationLifecycleEnabled } from '../../../utils/feature-flags.js';
 import { copyRichToClipboard, copyToClipboard, copyWithToast } from '../../../utils/clipboard.js';
 import {
   ChatStarsController,
@@ -159,7 +161,12 @@ import {
 } from './chat-date-divider.js';
 import { hasMessagesAfter, unreadDividerAfter } from './chat-unread-divider.js';
 import { DisplayZoneController } from '../../../utils/display-zone-controller.js';
-import { effectiveTimeZone, formatInstantWithZone, toWallClockInput } from '../../../utils/time.js';
+import {
+  autoDetectedClientTimeZone,
+  effectiveTimeZone,
+  formatInstantWithZone,
+  toWallClockInput,
+} from '../../../utils/time.js';
 import '../code-editor.js';
 import '../markdown-preview.js';
 import './chat-file-preview.js';
@@ -733,6 +740,14 @@ export class ScionChatThread extends LitElement {
   /** Default agent slug for this thread (v2 mode). */
   @property()
   defaultAgent = '';
+
+  /** Whether this conversation is currently archived (hub.conversation_lifecycle). */
+  @property({ type: Boolean })
+  archived = false;
+
+  /** Whether an unarchive request from the archived banner is in flight. */
+  @property({ type: Boolean })
+  unarchiving = false;
 
   /** Whether this is a DM conversation (v2 mode). */
   @property({ type: Boolean })
@@ -1676,6 +1691,33 @@ export class ScionChatThread extends LitElement {
       }
 
       .star-filter-show-all {
+        flex-shrink: 0;
+      }
+
+      /* Archived conversation banner, above the composer (hub.conversation_lifecycle). */
+      .archived-banner {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 0.5rem 1rem;
+        font-size: var(--chat-fs-base);
+        border-top: 1px solid var(--scion-border, #e2e8f0);
+        background: var(--scion-bg-subtle, #f1f5f9);
+        color: var(--scion-text, #1e293b);
+      }
+
+      .archived-banner > sl-icon {
+        flex-shrink: 0;
+        color: var(--scion-text-muted, #64748b);
+      }
+
+      .archived-banner-text {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .archived-banner-action {
         flex-shrink: 0;
       }
 
@@ -3051,7 +3093,6 @@ export class ScionChatThread extends LitElement {
         agentId: eventData.agentId || '',
         createdAt: eventData.createdAt || new Date().toISOString(),
         ...(eventData.channel != null ? { channel: eventData.channel } : {}),
-        ...(eventData.threadId != null ? { threadId: eventData.threadId } : {}),
         ...(eventData.groupId != null ? { groupId: eventData.groupId } : {}),
         ...(eventData.dispatchState != null ? { dispatchState: eventData.dispatchState } : {}),
         ...(eventData.dispatchFailureReason != null
@@ -3885,6 +3926,13 @@ export class ScionChatThread extends LitElement {
           [ARTIFACTS_METADATA_KEY]: JSON.stringify(artifactRefs),
         };
       }
+      // ptone/scion#10366: when the user's profile time zone is Auto, send the
+      // browser-detected IANA zone so the hub can stamp sender_timezone
+      // (marked auto-detected). Pinned profile zones take precedence on the hub.
+      const clientTz = autoDetectedClientTimeZone();
+      if (clientTz) {
+        body.client_timezone = clientTz;
+      }
 
       const res = await this.postChatSend(
         `/api/v1/chat/conversations/${encodeURIComponent(sendConversationKey)}/messages`,
@@ -3941,6 +3989,7 @@ export class ScionChatThread extends LitElement {
         const resData = (await res.json().catch(() => null)) as {
           id?: string;
           attachments?: import('./chat-message.js').AttachmentRefInfo[];
+          attachmentWarnings?: Array<{ id?: string; path: string; reason: string }>;
           artifacts?: MessageArtifactRef[];
           artifactWarning?: string;
           dispatchState?: string;
@@ -3957,6 +4006,12 @@ export class ScionChatThread extends LitElement {
         if (resData?.artifactWarning) {
           showToast(resData.artifactWarning, 'warning');
         }
+        if (resData?.attachmentWarnings && resData.attachmentWarnings.length > 0) {
+          const msg = resData.attachmentWarnings
+            .map((w) => `Attachment "${w.path || w.id || 'file'}" was not attached: ${w.reason}`)
+            .join('; ');
+          showToast(msg, 'warning');
+        }
         // nc-delivery-unreachable: the backend now reports the real dispatch
         // outcome instead of always being "dispatched" on any HTTP 2xx.
         const dispatchState = resData?.dispatchState ?? 'dispatched';
@@ -3971,6 +4026,13 @@ export class ScionChatThread extends LitElement {
           this.messageMap.delete(idempotencyKey);
           this._pendingIdempotencyKeys.delete(idempotencyKey);
         } else {
+          this.dispatchEvent(
+            new CustomEvent('chat-message-sent', {
+              detail: { conversationKey: this.conversationKey },
+              bubbles: true,
+              composed: true,
+            })
+          );
           const optimistic = this.messageMap.get(idempotencyKey);
           if (optimistic && resData?.id) {
             this.messageMap.delete(idempotencyKey);
@@ -7285,7 +7347,6 @@ export class ScionChatThread extends LitElement {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: '',
-          plain: false,
           interrupt: false,
           mentions: [],
           attachmentIds: [],
@@ -7362,7 +7423,7 @@ export class ScionChatThread extends LitElement {
 
   // DEPRECATED(wave-1): agentId-based send — remove after v2 is stable and flag is permanently ON.
   private async handleChatSend(e: CustomEvent<ChatSendDetail>): Promise<void> {
-    const { text, plain, interrupt, mentions, onSuccess } = e.detail;
+    const { text, interrupt, mentions, onSuccess } = e.detail;
     if (!text || this.sending) return;
 
     this.sending = true;
@@ -7371,11 +7432,15 @@ export class ScionChatThread extends LitElement {
     try {
       // Build the POST body, including mentions when present.
       const body: Record<string, unknown> = {
-        structured_message: { msg: text, plain },
+        structured_message: { msg: text },
         interrupt,
       };
       if (mentions && mentions.length > 0) {
         body.mentions = mentions;
+      }
+      const clientTz = autoDetectedClientTimeZone();
+      if (clientTz) {
+        body.client_timezone = clientTz;
       }
 
       const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(this.agentId)}/message`, {
@@ -7538,7 +7603,7 @@ export class ScionChatThread extends LitElement {
           ?enabled=${this.scheduleSendAvailable}
           @chat-scheduled-restore=${this.handleScheduledRestore}
         ></scion-chat-scheduled-list>
-        ${this.renderArtifactRefsNotice()} ${this.renderSendError()}
+        ${this.renderArtifactRefsNotice()} ${this.renderSendError()} ${this.renderArchivedBanner()}
         ${this.isDM || this.canPost ? this.renderComposerV2() : this.renderReadOnlyNotice()}
         ${this.renderContextMenu()} ${this.renderContextMenuSheet()} ${this.renderFilePreview()}
         ${this.starsActive
@@ -7576,6 +7641,33 @@ export class ScionChatThread extends LitElement {
               ${this.starAnnouncement}
             </div>`
           : nothing}
+      </div>
+    `;
+  }
+
+  private renderArchivedBanner() {
+    if (!this.archived || !conversationLifecycleEnabled()) return nothing;
+    return html`
+      <div
+        class="archived-banner"
+        data-archived-banner
+        role="region"
+        aria-label="Archived conversation"
+      >
+        <sl-icon name="archive" aria-hidden="true"></sl-icon>
+        <span class="archived-banner-text">${ARCHIVED_BANNER_TEXT}</span>
+        <sl-button
+          size="small"
+          class="archived-banner-action"
+          data-unarchive-btn
+          ?loading=${this.unarchiving}
+          @click=${() =>
+            this.dispatchEvent(
+              new CustomEvent('unarchive-conversation', { bubbles: true, composed: true })
+            )}
+        >
+          Unarchive
+        </sl-button>
       </div>
     `;
   }
@@ -8022,7 +8114,6 @@ export class ScionChatThread extends LitElement {
             senderName=${senderDisplayName}
             ?fromAgent=${isFromAgent}
             ?senderIsAgent=${isAgentSender}
-            ?plain=${msg.plain ?? false}
             agentSlug=${isFromAgent ? senderDisplayName : ''}
             timestamp=${msg.createdAt}
             .showHeader=${showHeader}

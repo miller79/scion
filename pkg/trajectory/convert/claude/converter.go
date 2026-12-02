@@ -1,0 +1,1920 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package claude implements a whole-run, streaming, deterministic Go converter
+// for Claude Code native JSONL transcripts (.claude/projects/**/*.jsonl,
+// including subagents/agent-*.jsonl).
+//
+// Event-to-step bundling, thinking/redacted_thinking extraction, tool_use /
+// tool_result pairing, and sidechain/subagent handling are ported from
+// Harbor's Claude Code adapter (harbor-framework/harbor, Apache-2.0,
+// src/harbor/agents/installed/claude_code.py @ harbor==0.27.0), adapted to
+// bounded-memory streaming and Scion's exclusive token + usage_records contract.
+//
+// Shared output invariants (1 MiB envelope budgeting, L1 + ATIF schema
+// validation and lossless-metrics degradation, identifier capping, injective
+// dedupe_key construction and run-wide uniqueness, session aggregation, and
+// type-tolerant JSON decoding) are provided by pkg/trajectory/convert/kit.
+//
+// Memory and deduplication trade-offs:
+//   - Windowed per-file state stays O(1) / flat regardless of transcript size:
+//     streaming usage deduplication keeps a FIFO window of maxRecentUsageKeys
+//     (256) distinct base keys, open unresolved turns are capped at
+//     maxOpenTurns (64), and event UUID / completed tool_call sets each use a
+//     bounded FIFO ring set of 4096 entries.
+//   - Run-wide deduplication sets (kit.DedupeGuard and baseKeyFlags) are
+//     O(requests) using fixed 16-byte SHA-256 prefix keys: roughly 59 B per
+//     distinct request (~100 MiB at the 2 GiB raw transcript cap), well within
+//     the converter job's 768 MiB GOMEMLIMIT.
+//   - Cross-file, cross-generation, and post-eviction (>256 API calls apart)
+//     deduplication is first-seen wins, not max.
+package claude
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
+	atifv18 "github.com/GoogleCloudPlatform/scion/pkg/trajectory/atif/v1_8"
+	"github.com/GoogleCloudPlatform/scion/pkg/trajectory/convert"
+	"github.com/GoogleCloudPlatform/scion/pkg/trajectory/convert/kit"
+)
+
+const (
+	// HarnessName is the canonical harness identifier for Claude Code.
+	HarnessName = "claude"
+	// ParserVersion is the converter parser version registered in
+	// pkg/telemetrycontract (contract-v2 §B).
+	ParserVersion = "claude-1"
+
+	// maxIdentifierBytes matches kit.DefaultMaxIdentifierBytes.
+	maxIdentifierBytes = kit.DefaultMaxIdentifierBytes
+
+	// claudeLegacyMaxSessionIDBytes preserves claude-1's pre-kit 528-byte
+	// session_id cap (so subagent IDs "<parent>:subagent:<agent>" remain
+	// byte-identical to pre-kit claude-1 output). New converters inherit
+	// kit.MaxSessionIDBytes (256 bytes, contract-v3 §F).
+	claudeLegacyMaxSessionIDBytes = maxIdentifierBytes*2 + 16
+
+	// maxCWDBytes bounds extra.cwd at ingestion (<= 6 KiB worst-case escaped).
+	maxCWDBytes = 1024
+
+	// maxToolCallsPerTurn caps how many tool calls are retained on a single
+	// ATIF step before excess calls are counted in extra.truncated_tool_calls.
+	maxToolCallsPerTurn = 128
+
+	// maxOpenTurns caps how many turns with unresolved tool_calls are kept in
+	// memory at once so streaming RSS stays bounded even on pathological logs.
+	maxOpenTurns = 64
+
+	// maxRecentUsageKeys bounds the FIFO deduplication window for distinct
+	// (message.id, requestId) base keys before emitting finalized usage records.
+	// Must be > maxOpenTurns so an open turn's usage entry is still present
+	// when the turn flushes.
+	maxRecentUsageKeys = 256
+
+	// maxSeenUUIDs and maxCompletedCalls bound the FIFO dedupe ring buffers so
+	// memory stays O(1) regardless of transcript length.
+	maxSeenUUIDs      = 4096
+	maxCompletedCalls = 4096
+
+	// maxFieldTextBytes caps individual text/observation fields before encoding
+	// so typical steps stay far below telemetrycontract.MaxNormalizerLineBytes.
+	maxFieldTextBytes = 256 << 10 // 256 KiB
+
+	// syntheticModel is Claude Code's placeholder model name for non-LLM
+	// synthetic messages, which must be dropped.
+	syntheticModel = "<synthetic>"
+)
+
+// claudeDefaultZeroStatKeys lists the Claude-specific session_meta.stats
+// counters always emitted (even when 0) for backwards-compatible telemetry.
+var claudeDefaultZeroStatKeys = []string{
+	"lines_read",
+	"partial_trailing_lines",
+	"skipped_sidechain",
+	"dropped_synthetic",
+	"compaction_events",
+	"api_error_events",
+}
+
+// TestedHarnessVersions lists the glob patterns of Claude Code versions
+// verified against this converter (contract-v2 §F). When Input.HarnessVersion
+// is non-empty and matches none of these patterns, token_status is forced to
+// "unverified".
+var TestedHarnessVersions = []string{"2.1.*"}
+
+// Converter converts Claude Code JSONL transcripts into Track 2 L1 records.
+type Converter struct{}
+
+// New returns a new Claude Code converter.
+func New() *Converter {
+	return &Converter{}
+}
+
+func init() {
+	convert.Register(New())
+}
+
+// Harness implements convert.Converter.
+func (*Converter) Harness() string { return HarnessName }
+
+// ParserVersion implements convert.Converter.
+func (*Converter) ParserVersion() string { return ParserVersion }
+
+// IsTestedHarnessVersion reports whether ver matches TestedHarnessVersions.
+// An empty version returns true (no mismatch override triggered).
+func IsTestedHarnessVersion(ver string) bool {
+	return kit.IsTestedHarnessVersion(ver, TestedHarnessVersions)
+}
+
+// Convert streams usage_record, atif_step, and session_meta records for all
+// Claude Code JSONL files in in.Files in deterministic order.
+func (c *Converter) Convert(ctx context.Context, in convert.Input, emit func(convert.Record) error) error {
+	if emit == nil {
+		return fmt.Errorf("claude converter: emit callback is nil")
+	}
+
+	files := kit.SortFiles(in.Files)
+
+	explicitVer := kit.CapIdentifier(in.HarnessVersion, maxIdentifierBytes)
+	// Preserve claude-1 byte-identical legacy limits (528-byte session_id cap,
+	// no 10k index-only session cap, legacy literal "h:" session_id prefix).
+	// New converters inherit contract-v3 §F defaults (256-byte session_id,
+	// 10,000 sessions/run, and "h:" prefix hashing).
+	sessions := kit.NewSessionTrackerWithLimits(kit.UnlimitedSessions, claudeLegacyMaxSessionIDBytes, explicitVer)
+	sessions.SetAllowLegacySessionIDPrefix(true)
+	runState := &runSharedState{
+		explicitHarnessVersion: explicitVer,
+		explicitForceUnverif:   !IsTestedHarnessVersion(in.HarnessVersion),
+		sessions:               sessions,
+		baseKeyFlags:           make(map[[16]byte]uint8),
+	}
+
+	resolveSession := func(sid string) *kit.Session {
+		if sess := sessions.Get(sid); sess != nil {
+			return sess
+		}
+		return runState.curSession
+	}
+	emitter, err := kit.NewEmitter(kit.Config{
+		Harness:                    HarnessName,
+		ParserVersion:              ParserVersion,
+		AgentName:                  "claude-code",
+		MaxSessionIDBytes:          claudeLegacyMaxSessionIDBytes,
+		MaxSessionsPerRun:          kit.UnlimitedSessions,
+		AllowLegacySessionIDPrefix: true,
+		Sessions:                   sessions,
+		ShapeGateRequestID:         shapeGateRequestID,
+		// Claude defers registering a file's filename-derived pending session
+		// until an event binds sessionId or EOF folds it into sessions.
+		OnUnensuredSession: func(string, string) error { return nil },
+		OnDegraded: func(sid string) {
+			if s := resolveSession(sid); s != nil {
+				s.DegradedRecords++
+			}
+		},
+		OnParseError: func(sid, msg string) {
+			if s := resolveSession(sid); s != nil {
+				s.RecordParseError(msg)
+			}
+		},
+		OnDuplicateUsage: func(sid string) {
+			if s := resolveSession(sid); s != nil {
+				s.DuplicateUsageSkipped++
+			}
+		},
+		OnUsageEmitted: func(sid string) {
+			if runState.curFile != nil && !runState.curFile.hasSessionFromEvent {
+				runState.curFile.emittedUnderDefault = true
+			}
+			if s := resolveSession(sid); s != nil {
+				s.UsageEmitted++
+			}
+		},
+	}, emit)
+	if err != nil {
+		return err
+	}
+	runState.emitter = emitter
+
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if f.Reader == nil {
+			continue
+		}
+		if err := c.convertFile(ctx, f, runState); err != nil {
+			return err
+		}
+	}
+
+	// Emit exactly one aggregated session_meta per session_id touched in this
+	// run (including zero-step sessions) in deterministic first-seen order.
+	return runState.emitter.EmitAllSessionMeta(runState.firstTranscriptVersion, claudeDefaultZeroStatKeys)
+}
+
+const (
+	baseKeyUsageEmitted uint8 = 1 << 0
+	baseKeyATIFEmitted  uint8 = 1 << 1
+)
+
+type runSharedState struct {
+	explicitHarnessVersion string
+	explicitForceUnverif   bool
+	firstTranscriptVersion string
+	sessions               *kit.SessionTracker
+	emitter                *kit.Emitter
+	curSession             *kit.Session
+	curFile                *fileState
+	baseKeyFlags           map[[16]byte]uint8
+}
+
+// rawEventJSON is the type-tolerant wire shape of a Claude Code JSONL line.
+// Loosely typed fields (such as toolUseResult, which Claude writes as an
+// object, string, or array depending on tool outcome, or message/usage) are
+// decoded as json.RawMessage and inspected only when they have the expected
+// JSON shape, while scalar fields use kit.Flex* decoders so type mismatches on
+// optional fields never turn a valid transcript line into a parse error.
+type rawEventJSON struct {
+	Type              kit.FlexString     `json:"type"`
+	Subtype           kit.FlexString     `json:"subtype"`
+	UUID              kit.FlexString     `json:"uuid"`
+	SessionID         kit.FlexString     `json:"sessionId"`
+	AgentID           kit.FlexString     `json:"agentId"`
+	Version           kit.FlexString     `json:"version"`
+	Timestamp         kit.FlexString     `json:"timestamp"`
+	CWD               kit.FlexString     `json:"cwd"`
+	GitBranch         kit.FlexString     `json:"gitBranch"`
+	RequestID         kit.FlexString     `json:"requestId"`
+	Speed             kit.FlexString     `json:"speed"`
+	CostUSD           kit.FlexFloat64Ptr `json:"costUSD"`
+	IsSidechain       kit.FlexBool       `json:"isSidechain"`
+	IsCompactSummary  kit.FlexBool       `json:"isCompactSummary"`
+	IsAPIErrorMessage kit.FlexBool       `json:"isApiErrorMessage"`
+	Error             json.RawMessage    `json:"error"`
+	Summary           kit.FlexString     `json:"summary"`
+	UserType          kit.FlexString     `json:"userType"`
+	Message           json.RawMessage    `json:"message"`
+	ToolUseResult     json.RawMessage    `json:"toolUseResult"`
+}
+
+type rawMessageJSON struct {
+	ID           kit.FlexString     `json:"id"`
+	Role         kit.FlexString     `json:"role"`
+	Model        kit.FlexString     `json:"model"`
+	StopReason   kit.FlexString     `json:"stop_reason"`
+	StopSequence kit.FlexString     `json:"stop_sequence"`
+	RequestID    kit.FlexString     `json:"requestId"`
+	Speed        kit.FlexString     `json:"speed"`
+	CostUSD      kit.FlexFloat64Ptr `json:"costUSD"`
+	Content      json.RawMessage    `json:"content"`
+	Usage        json.RawMessage    `json:"usage"`
+}
+
+type rawUsageJSON struct {
+	InputTokens              kit.FlexInt64Ptr `json:"input_tokens"`
+	OutputTokens             kit.FlexInt64Ptr `json:"output_tokens"`
+	CacheReadInputTokens     kit.FlexInt64Ptr `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens kit.FlexInt64Ptr `json:"cache_creation_input_tokens"`
+	CacheCreation            json.RawMessage  `json:"cache_creation"`
+	ServiceTier              kit.FlexString   `json:"service_tier"`
+	Speed                    kit.FlexString   `json:"speed"`
+	Iterations               json.RawMessage  `json:"iterations"`
+}
+
+type rawCacheCreationJSON struct {
+	Ephemeral5mInputTokens kit.FlexInt64Ptr `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens kit.FlexInt64Ptr `json:"ephemeral_1h_input_tokens"`
+}
+
+type rawUsageIterItemJSON struct {
+	Type                     kit.FlexString     `json:"type"`
+	Model                    kit.FlexString     `json:"model"`
+	InputTokens              kit.FlexInt64Ptr   `json:"input_tokens"`
+	OutputTokens             kit.FlexInt64Ptr   `json:"output_tokens"`
+	CacheReadInputTokens     kit.FlexInt64Ptr   `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens kit.FlexInt64Ptr   `json:"cache_creation_input_tokens"`
+	CacheCreation            json.RawMessage    `json:"cache_creation"`
+	ServiceTier              kit.FlexString     `json:"service_tier"`
+	Speed                    kit.FlexString     `json:"speed"`
+	CostUSD                  kit.FlexFloat64Ptr `json:"costUSD"`
+}
+
+func decodeRawEvent(trimmed []byte) (rawEvent, error) {
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return rawEvent{}, fmt.Errorf("expected JSON object")
+	}
+	var wire rawEventJSON
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return rawEvent{}, err
+	}
+	ev := rawEvent{
+		Type:              string(wire.Type),
+		Subtype:           string(wire.Subtype),
+		UUID:              string(wire.UUID),
+		SessionID:         string(wire.SessionID),
+		AgentID:           string(wire.AgentID),
+		Version:           string(wire.Version),
+		Timestamp:         string(wire.Timestamp),
+		CWD:               string(wire.CWD),
+		GitBranch:         string(wire.GitBranch),
+		RequestID:         string(wire.RequestID),
+		Speed:             string(wire.Speed),
+		CostUSD:           wire.CostUSD.Val,
+		IsSidechain:       bool(wire.IsSidechain),
+		IsCompactSummary:  bool(wire.IsCompactSummary),
+		IsAPIErrorMessage: bool(wire.IsAPIErrorMessage),
+		Error:             wire.Error,
+		Summary:           string(wire.Summary),
+		UserType:          string(wire.UserType),
+		ToolUseResult:     wire.ToolUseResult,
+	}
+	var msgWire rawMessageJSON
+	if kit.DecodeJSONObjectIfObject(wire.Message, &msgWire) {
+		msg := &rawMessage{
+			ID:           string(msgWire.ID),
+			Role:         string(msgWire.Role),
+			Model:        string(msgWire.Model),
+			StopReason:   string(msgWire.StopReason),
+			StopSequence: string(msgWire.StopSequence),
+			RequestID:    string(msgWire.RequestID),
+			Speed:        string(msgWire.Speed),
+			CostUSD:      msgWire.CostUSD.Val,
+			Content:      msgWire.Content,
+		}
+		var usageWire rawUsageJSON
+		if kit.DecodeJSONObjectIfObject(msgWire.Usage, &usageWire) {
+			u := &rawUsage{
+				InputTokens:              usageWire.InputTokens.Val,
+				OutputTokens:             usageWire.OutputTokens.Val,
+				CacheReadInputTokens:     usageWire.CacheReadInputTokens.Val,
+				CacheCreationInputTokens: usageWire.CacheCreationInputTokens.Val,
+				ServiceTier:              string(usageWire.ServiceTier),
+				Speed:                    string(usageWire.Speed),
+			}
+			var ccWire rawCacheCreationJSON
+			if kit.DecodeJSONObjectIfObject(usageWire.CacheCreation, &ccWire) {
+				u.CacheCreation = &rawCacheCreation{
+					Ephemeral5mInputTokens: ccWire.Ephemeral5mInputTokens.Val,
+					Ephemeral1hInputTokens: ccWire.Ephemeral1hInputTokens.Val,
+				}
+			}
+			var rawIters []json.RawMessage
+			if kit.DecodeJSONArrayIfArray(usageWire.Iterations, &rawIters) {
+				for _, ri := range rawIters {
+					var itWire rawUsageIterItemJSON
+					if !kit.DecodeJSONObjectIfObject(ri, &itWire) {
+						continue
+					}
+					it := rawUsageIterItem{
+						Type:                     string(itWire.Type),
+						Model:                    string(itWire.Model),
+						InputTokens:              itWire.InputTokens.Val,
+						OutputTokens:             itWire.OutputTokens.Val,
+						CacheReadInputTokens:     itWire.CacheReadInputTokens.Val,
+						CacheCreationInputTokens: itWire.CacheCreationInputTokens.Val,
+						ServiceTier:              string(itWire.ServiceTier),
+						Speed:                    string(itWire.Speed),
+						CostUSD:                  itWire.CostUSD.Val,
+					}
+					var itCC rawCacheCreationJSON
+					if kit.DecodeJSONObjectIfObject(itWire.CacheCreation, &itCC) {
+						it.CacheCreation = &rawCacheCreation{
+							Ephemeral5mInputTokens: itCC.Ephemeral5mInputTokens.Val,
+							Ephemeral1hInputTokens: itCC.Ephemeral1hInputTokens.Val,
+						}
+					}
+					u.Iterations = append(u.Iterations, it)
+				}
+			}
+			msg.Usage = u
+		}
+		ev.Message = msg
+	}
+	return ev, nil
+}
+
+// rawEvent is the minimal top-level JSON structure of a Claude Code JSONL line.
+type rawEvent struct {
+	Type              string
+	Subtype           string
+	UUID              string
+	SessionID         string
+	AgentID           string
+	Version           string
+	Timestamp         string
+	CWD               string
+	GitBranch         string
+	RequestID         string
+	Speed             string
+	CostUSD           *float64
+	IsSidechain       bool
+	IsCompactSummary  bool
+	IsAPIErrorMessage bool
+	Error             json.RawMessage
+	Summary           string
+	UserType          string
+	Message           *rawMessage
+	ToolUseResult     json.RawMessage
+}
+
+type rawMessage struct {
+	ID           string          `json:"id"`
+	Role         string          `json:"role"`
+	Model        string          `json:"model"`
+	StopReason   string          `json:"stop_reason"`
+	StopSequence string          `json:"stop_sequence"`
+	RequestID    string          `json:"requestId"`
+	Speed        string          `json:"speed"`
+	CostUSD      *float64        `json:"costUSD"`
+	Content      json.RawMessage `json:"content"`
+	Usage        *rawUsage       `json:"usage"`
+}
+
+type rawUsage struct {
+	InputTokens              *int64             `json:"input_tokens"`
+	OutputTokens             *int64             `json:"output_tokens"`
+	CacheReadInputTokens     *int64             `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64             `json:"cache_creation_input_tokens"`
+	CacheCreation            *rawCacheCreation  `json:"cache_creation"`
+	ServiceTier              string             `json:"service_tier"`
+	Speed                    string             `json:"speed"`
+	Iterations               []rawUsageIterItem `json:"iterations"`
+}
+
+type rawCacheCreation struct {
+	Ephemeral5mInputTokens *int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens *int64 `json:"ephemeral_1h_input_tokens"`
+}
+
+type rawUsageIterItem struct {
+	Type                     string            `json:"type"`
+	Model                    string            `json:"model"`
+	InputTokens              *int64            `json:"input_tokens"`
+	OutputTokens             *int64            `json:"output_tokens"`
+	CacheReadInputTokens     *int64            `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64            `json:"cache_creation_input_tokens"`
+	CacheCreation            *rawCacheCreation `json:"cache_creation"`
+	ServiceTier              string            `json:"service_tier"`
+	Speed                    string            `json:"speed"`
+	CostUSD                  *float64          `json:"costUSD"`
+}
+
+// baseUsageEntry holds the streaming-collapsed usage state for one logical API
+// call base key (`claude:<message.id>:<requestId>`). When any chunk for this
+// base key carries `usage.iterations`, iteration expansion permanently
+// supersedes the plain aggregate regardless of chunk order (R1).
+type baseUsageEntry struct {
+	baseKey       string
+	hasIterations bool
+	aggregate     *telemetrycontract.UsageRecordInput
+	iterations    map[int]*telemetrycontract.UsageRecordInput // 1-based iteration index
+}
+
+func (e *baseUsageEntry) records() []telemetrycontract.UsageRecordInput {
+	if e.hasIterations {
+		indices := make([]int, 0, len(e.iterations))
+		for idx := range e.iterations {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		out := make([]telemetrycontract.UsageRecordInput, 0, len(indices))
+		for _, idx := range indices {
+			out = append(out, *e.iterations[idx])
+		}
+		return out
+	}
+	if e.aggregate != nil {
+		return []telemetrycontract.UsageRecordInput{*e.aggregate}
+	}
+	return nil
+}
+
+type toolCallState struct {
+	call      atifv18.ToolCall
+	hasResult bool
+	result    atifv18.ObservationResult
+}
+
+type turnState struct {
+	msgID              string
+	timestamp          string
+	modelName          string
+	textParts          []string
+	textBytes          int
+	reasonPart         []string
+	reasonBytes        int
+	toolCalls          []*toolCallState
+	truncatedToolCalls int
+	extra              map[string]any
+	usageBaseKeys      []string
+	truncated          bool
+}
+
+type fileState struct {
+	relPath             string
+	fileTag             string
+	isSubagent          bool
+	subagentID          string
+	parentSessionID     string
+	sessionID           string
+	hasSessionFromEvent bool
+	emittedUnderDefault bool
+
+	run                *runSharedState
+	idlessErrorOrdinal int
+
+	// curSession points either to a pending per-file default kit.Session
+	// (before any event in this file carries a sessionId) or directly to the
+	// run-wide runState.sessions entry once bound.
+	curSession *kit.Session
+
+	// Bounded working sets for streaming conversion.
+	openTurns      []*turnState
+	turnByMsgID    map[string]*turnState
+	pendingCalls   map[string]*toolCallState
+	completedCalls *kit.BoundedSet
+	seenEventUUIDs *kit.BoundedSet
+
+	// Bounded FIFO window of recent base usage entries (maxRecentUsageKeys).
+	usageFIFO  []string
+	usageByKey map[string]*baseUsageEntry
+}
+
+func parseClaudePath(relPath string) (isSubagent bool, parentSessionID, subagentID string) {
+	norm := filepath.ToSlash(relPath)
+	parts := strings.Split(norm, "/")
+	base := strings.TrimSuffix(path.Base(norm), ".jsonl")
+	for i := 0; i < len(parts); i++ {
+		if parts[i] == "subagents" && i > 0 {
+			parent := kit.CapIdentifier(parts[i-1], maxIdentifierBytes)
+			aid := kit.CapIdentifier(strings.TrimPrefix(base, "agent-"), maxIdentifierBytes)
+			return true, parent, aid
+		}
+	}
+	return false, kit.CapIdentifier(base, maxIdentifierBytes), ""
+}
+
+func (c *Converter) convertFile(ctx context.Context, f convert.File, runState *runSharedState) error {
+	isSub, pathParent, pathSubID := parseClaudePath(f.NativeRelativePath)
+
+	initSID := pathParent
+	if isSub {
+		initSID = fmt.Sprintf("%s:subagent:%s", pathParent, pathSubID)
+	}
+	initSID = runState.sessions.NormalizeID(initSID)
+	// Hold a pending local session summary until an event binds the real
+	// sessionId (or EOF is reached on a file with no sessionId events) so we
+	// never register a spurious filename-derived session_id in runState.
+	pendingSess := &kit.Session{
+		SessionID:          initSID,
+		NativeRelativePath: f.NativeRelativePath,
+		IsSubagent:         isSub,
+		ParentSessionID:    pathParent,
+		SubagentID:         pathSubID,
+		AgentVersion:       runState.explicitHarnessVersion,
+	}
+
+	st := &fileState{
+		relPath:         f.NativeRelativePath,
+		fileTag:         kit.SHA256Hex16(fmt.Sprintf("%s#%d", f.NativeRelativePath, f.Generation)),
+		isSubagent:      isSub,
+		subagentID:      pathSubID,
+		parentSessionID: pathParent,
+		sessionID:       initSID,
+		run:             runState,
+		curSession:      pendingSess,
+		turnByMsgID:     make(map[string]*turnState),
+		pendingCalls:    make(map[string]*toolCallState),
+		completedCalls:  kit.NewBoundedSet(maxCompletedCalls),
+		seenEventUUIDs:  kit.NewBoundedSet(maxSeenUUIDs),
+		usageByKey:      make(map[string]*baseUsageEntry, maxRecentUsageKeys),
+	}
+	runState.curSession = pendingSess
+	runState.curFile = st
+
+	br := bufio.NewReaderSize(f.Reader, 64*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line, readErr := br.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return fmt.Errorf("read %s: %w", f.NativeRelativePath, readErr)
+		}
+		if readErr == io.EOF {
+			// Ignore partial final line lacking a terminating newline.
+			if len(line) > 0 && line[len(line)-1] != '\n' {
+				st.curSession.AddStat("partial_trailing_lines", 1)
+				break
+			}
+			if len(line) == 0 {
+				break
+			}
+		}
+
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if readErr == io.EOF {
+				break
+			}
+			continue
+		}
+		st.curSession.AddStat("lines_read", 1)
+
+		ev, err := decodeRawEvent(trimmed)
+		if err != nil {
+			st.curSession.RecordParseError(fmt.Sprintf("line %d: %v", st.curSession.Stat("lines_read"), err))
+			if readErr == io.EOF {
+				break
+			}
+			continue
+		}
+
+		if err := st.processEvent(&ev); err != nil {
+			return err
+		}
+
+		if readErr == io.EOF {
+			break
+		}
+	}
+
+	// Flush all remaining open turns, then drain remaining usage entries in FIFO order.
+	if err := st.flushAllTurns(); err != nil {
+		return err
+	}
+	if err := st.drainUsageFIFO(); err != nil {
+		return err
+	}
+
+	// If no event in this file ever carried a sessionId (e.g. empty or
+	// corrupt-only file), fold the pending filename-derived summary into
+	// runState so a zero-step session_meta is still emitted.
+	if !st.hasSessionFromEvent {
+		target := runState.sessions.Ensure(st.sessionID, st.relPath, st.isSubagent, st.parentSessionID, st.subagentID)
+		target.MergeFrom(st.curSession)
+		st.curSession = target
+		runState.curSession = target
+	}
+
+	return nil
+}
+
+func (st *fileState) switchSessionIfNeeded(nextSID, nextParent, nextSubID string) error {
+	if nextSID == "" {
+		return nil
+	}
+	if !st.hasSessionFromEvent {
+		st.hasSessionFromEvent = true
+		if !st.emittedUnderDefault && st.curSession.StepsEmitted == 0 && st.curSession.UsageEmitted == 0 && len(st.openTurns) == 0 && len(st.usageFIFO) == 0 {
+			// Fold any pre-event counters (lines_read, early parse_error) from
+			// the pending filename-derived bucket into the run-wide session.
+			pending := st.curSession
+			target := st.run.sessions.Ensure(nextSID, st.relPath, st.isSubagent, nextParent, nextSubID)
+			target.MergeFrom(pending)
+			st.curSession = target
+			st.run.curSession = target
+			st.sessionID = target.SessionID
+			st.parentSessionID = nextParent
+			st.subagentID = nextSubID
+			return nil
+		}
+		// Steps/usage were already emitted under the filename-derived default;
+		// register it in runState before switching.
+		defaultTarget := st.run.sessions.Ensure(st.sessionID, st.relPath, st.isSubagent, st.parentSessionID, st.subagentID)
+		defaultTarget.MergeFrom(st.curSession)
+		st.curSession = defaultTarget
+		st.run.curSession = defaultTarget
+	}
+
+	if st.run.sessions.NormalizeID(nextSID) == st.sessionID {
+		return nil
+	}
+
+	// Mid-file sessionId switch: flush open turns and drain usage under the
+	// previous session before switching so turns are never misattributed.
+	if err := st.flushAllTurns(); err != nil {
+		return err
+	}
+	if err := st.drainUsageFIFO(); err != nil {
+		return err
+	}
+
+	target := st.run.sessions.Ensure(nextSID, st.relPath, st.isSubagent, nextParent, nextSubID)
+	st.sessionID = target.SessionID
+	st.parentSessionID = nextParent
+	st.subagentID = nextSubID
+	st.curSession = target
+	st.run.curSession = target
+	return nil
+}
+
+func (st *fileState) nextStepID() int {
+	if !st.hasSessionFromEvent {
+		st.emittedUnderDefault = true
+	}
+	id := st.run.sessions.NextStepID(st.sessionID)
+	// When st.curSession is still the unbound per-file pending session,
+	// SessionTracker.NextStepID did not find it in sessions, so track
+	// StepsEmitted on the pending session directly until it folds in.
+	if st.run.sessions.Get(st.sessionID) == nil && !st.curSession.IndexOnly {
+		st.curSession.StepsEmitted++
+	}
+	return id
+}
+
+func (st *fileState) processEvent(ev *rawEvent) error {
+	// Normalize and cap free-form identifiers at ingestion so no downstream
+	// key, extra field, or envelope can grow unbounded.
+	ev.UUID = kit.CapIdentifier(ev.UUID, maxIdentifierBytes)
+	ev.SessionID = kit.CapIdentifier(ev.SessionID, maxIdentifierBytes)
+	ev.AgentID = kit.CapIdentifier(ev.AgentID, maxIdentifierBytes)
+	ev.Version = kit.CapIdentifier(ev.Version, maxIdentifierBytes)
+	ev.RequestID = kit.CapIdentifier(ev.RequestID, maxIdentifierBytes)
+	ev.Speed = kit.CapIdentifier(ev.Speed, maxIdentifierBytes)
+	ev.CWD = kit.CapIdentifier(ev.CWD, maxCWDBytes)
+	if ev.Message != nil {
+		ev.Message.ID = kit.CapIdentifier(ev.Message.ID, maxIdentifierBytes)
+		if ev.Message.Model != syntheticModel {
+			ev.Message.Model = kit.CapIdentifier(ev.Message.Model, maxIdentifierBytes)
+		}
+		ev.Message.RequestID = kit.CapIdentifier(ev.Message.RequestID, maxIdentifierBytes)
+		ev.Message.Speed = kit.CapIdentifier(ev.Message.Speed, maxIdentifierBytes)
+		ev.Message.StopReason = kit.CapIdentifier(ev.Message.StopReason, maxIdentifierBytes)
+		ev.Message.StopSequence = kit.CapIdentifier(ev.Message.StopSequence, maxIdentifierBytes)
+		if ev.Message.Usage != nil {
+			ev.Message.Usage.Speed = kit.CapIdentifier(ev.Message.Usage.Speed, maxIdentifierBytes)
+			ev.Message.Usage.ServiceTier = kit.CapIdentifier(ev.Message.Usage.ServiceTier, maxIdentifierBytes)
+			for i := range ev.Message.Usage.Iterations {
+				it := &ev.Message.Usage.Iterations[i]
+				if it.Model != syntheticModel {
+					it.Model = kit.CapIdentifier(it.Model, maxIdentifierBytes)
+				}
+				it.Speed = kit.CapIdentifier(it.Speed, maxIdentifierBytes)
+				it.ServiceTier = kit.CapIdentifier(it.ServiceTier, maxIdentifierBytes)
+			}
+		}
+	}
+
+	// Deduplicate exact replayed event UUIDs within the bounded window
+	// (Harbor claude_code.py:1347-1359).
+	if ev.UUID != "" {
+		if st.seenEventUUIDs.Has(ev.UUID) {
+			return nil
+		}
+		st.seenEventUUIDs.Add(ev.UUID)
+	}
+
+	// Skip sidechain lines in parent files; they are read from subagents/agent-*.jsonl.
+	if !st.isSubagent && ev.IsSidechain {
+		st.curSession.AddStat("skipped_sidechain", 1)
+		return nil
+	}
+
+	// Adopt or switch session identity. On a mid-file sessionId change, flush
+	// open turns under the old session before switching so turns are never
+	// misattributed and every session seen gets a session_meta.
+	if ev.SessionID != "" || (ev.AgentID != "" && st.isSubagent) {
+		nextParent := st.parentSessionID
+		nextSub := st.subagentID
+		if ev.SessionID != "" {
+			nextParent = ev.SessionID
+		}
+		if ev.AgentID != "" && st.isSubagent {
+			nextSub = ev.AgentID
+		}
+		nextSID := nextParent
+		if st.isSubagent {
+			nextSID = fmt.Sprintf("%s:subagent:%s", nextParent, nextSub)
+		}
+		if err := st.switchSessionIfNeeded(nextSID, nextParent, nextSub); err != nil {
+			return err
+		}
+	}
+
+	if ev.Version != "" {
+		if st.curSession.AgentVersion == "" {
+			st.curSession.AgentVersion = ev.Version
+		}
+		if st.run.firstTranscriptVersion == "" {
+			st.run.firstTranscriptVersion = ev.Version
+		}
+	}
+
+	// Handle summary / compaction boundary lines.
+	if ev.Type == "summary" || (ev.Type == "system" && ev.Subtype == "compact_boundary") {
+		st.curSession.AddStat("compaction_events", 1)
+		if err := st.flushAllTurns(); err != nil {
+			return err
+		}
+		if strings.TrimSpace(ev.Summary) != "" {
+			copied := true
+			summaryText, wasTrunc := kit.TruncateText(ev.Summary, maxFieldTextBytes)
+			step := &atifv18.Step{
+				StepID:          st.nextStepID(),
+				Timestamp:       kit.OptStrPtr(kit.NormalizeTimestampStrict(ev.Timestamp)),
+				Source:          "system",
+				Message:         atifv18.TextMessage(summaryText),
+				IsCopiedContext: &copied,
+			}
+			if wasTrunc {
+				step.Extra = map[string]any{"truncated": true}
+			}
+			return st.run.emitter.EmitStep(st.sessionID, step)
+		}
+		return nil
+	}
+
+	// Handle standalone API error lines.
+	isAPIError := ev.IsAPIErrorMessage || ev.Type == "api_error" || kit.HasNonNullJSON(ev.Error)
+	if isAPIError && ev.Type != "assistant" {
+		st.curSession.AddStat("api_error_events", 1)
+		return st.recordAPIErrorUsage(ev)
+	}
+
+	if ev.Message == nil {
+		return nil
+	}
+
+	switch ev.Type {
+	case "assistant":
+		return st.handleAssistant(ev, isAPIError)
+	case "user":
+		return st.handleUser(ev)
+	default:
+		return nil
+	}
+}
+
+func (st *fileState) handleAssistant(ev *rawEvent, isAPIError bool) error {
+	msg := ev.Message
+	// Claude Code 2.1 writes API errors as type:"assistant" with
+	// isApiErrorMessage:true and model:"<synthetic>". Record them as
+	// status:"error" usage rows rather than dropping them with ordinary
+	// non-error <synthetic> placeholders, and skip emitting a synthetic ATIF step.
+	if msg.Model == syntheticModel {
+		if isAPIError {
+			st.curSession.AddStat("api_error_events", 1)
+			return st.recordAPIErrorUsage(ev)
+		}
+		st.curSession.AddStat("dropped_synthetic", 1)
+		return nil
+	}
+	if isAPIError {
+		st.curSession.AddStat("api_error_events", 1)
+	}
+	if msg.Model != "" && st.curSession.DefaultModel == "" {
+		st.curSession.DefaultModel = msg.Model
+	}
+
+	// Record usage (including iterations expansion and max-per-channel dedupe).
+	baseKey, err := st.recordAssistantUsage(ev, isAPIError)
+	if err != nil {
+		return err
+	}
+
+	// Extract text, reasoning, and tool_use blocks (Harbor claude_code.py:993-1076).
+	text, reasoning, toolBlocks, contentTrunc := extractAssistantContent(msg.Content)
+
+	// Skip empty non-tool assistant lines (e.g. pure API error stub without content).
+	if text == "" && reasoning == "" && len(toolBlocks) == 0 && baseKey == "" {
+		return nil
+	}
+
+	var turn *turnState
+	if msg.ID != "" {
+		turn = st.turnByMsgID[msg.ID]
+	}
+	if turn == nil {
+		// Flush completed turns from the head before opening a new turn.
+		if err := st.flushCompletedPrefix(); err != nil {
+			return err
+		}
+		// Enforce bounded open-turn window.
+		for len(st.openTurns) >= maxOpenTurns {
+			if err := st.flushOldestTurn(); err != nil {
+				return err
+			}
+		}
+
+		modelName := msg.Model
+		if modelName == "" {
+			modelName = st.curSession.DefaultModel
+		}
+		extra := buildAssistantExtra(ev, st.isSubagent, st.subagentID)
+		turn = &turnState{
+			msgID:     msg.ID,
+			timestamp: kit.NormalizeTimestampStrict(ev.Timestamp),
+			modelName: modelName,
+			extra:     extra,
+		}
+		st.openTurns = append(st.openTurns, turn)
+		if msg.ID != "" {
+			st.turnByMsgID[msg.ID] = turn
+		}
+	}
+
+	if contentTrunc {
+		turn.truncated = true
+	}
+	if text != "" {
+		if turn.textBytes < maxFieldTextBytes {
+			turn.textParts = append(turn.textParts, text)
+			turn.textBytes += len(text) + 2
+		} else {
+			turn.truncated = true
+		}
+	}
+	if reasoning != "" {
+		if turn.reasonBytes < maxFieldTextBytes {
+			turn.reasonPart = append(turn.reasonPart, reasoning)
+			turn.reasonBytes += len(reasoning) + 2
+		} else {
+			turn.truncated = true
+		}
+	}
+	if baseKey != "" && len(turn.usageBaseKeys) < maxRecentUsageKeys && !containsString(turn.usageBaseKeys, baseKey) {
+		turn.usageBaseKeys = append(turn.usageBaseKeys, baseKey)
+	}
+
+	for _, tb := range toolBlocks {
+		callID := kit.CapIdentifier(kit.StringField(tb, "id"), maxIdentifierBytes)
+		if callID == "" {
+			callID = kit.CapIdentifier(kit.StringField(tb, "tool_use_id"), maxIdentifierBytes)
+		}
+		if callID == "" {
+			continue
+		}
+		if _, pending := st.pendingCalls[callID]; pending {
+			continue
+		}
+		if st.completedCalls.Has(callID) {
+			continue
+		}
+		if len(turn.toolCalls) >= maxToolCallsPerTurn {
+			turn.truncatedToolCalls++
+			turn.truncated = true
+			st.completedCalls.Add(callID)
+			continue
+		}
+		args := map[string]any{}
+		if rawIn, ok := tb["input"]; ok && rawIn != nil {
+			if m, ok := rawIn.(map[string]any); ok {
+				args = m
+			} else {
+				args = map[string]any{"input": rawIn}
+			}
+		}
+		tc := &toolCallState{
+			call: atifv18.ToolCall{
+				ToolCallID:   callID,
+				FunctionName: kit.CapIdentifier(kit.StringField(tb, "name"), maxIdentifierBytes),
+				Arguments:    args,
+			},
+		}
+		turn.toolCalls = append(turn.toolCalls, tc)
+		st.pendingCalls[callID] = tc
+	}
+
+	return nil
+}
+
+func (st *fileState) handleUser(ev *rawEvent) error {
+	raw := bytes.TrimSpace(ev.Message.Content)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+
+	// Plain string user message.
+	if raw[0] == '"' {
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return nil
+		}
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		if err := st.flushAllTurns(); err != nil {
+			return err
+		}
+		return st.emitUserStep(ev, text)
+	}
+
+	// Array of content blocks (may contain tool_result and/or text blocks).
+	if raw[0] == '[' {
+		var blocks []any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&blocks); err != nil {
+			return nil
+		}
+		var textParts []string
+		for _, item := range blocks {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			btype := kit.StringField(m, "type")
+			switch btype {
+			case "text":
+				if txt, ok := m["text"].(string); ok {
+					textParts = append(textParts, txt)
+				}
+			case "tool_result":
+				callID := kit.CapIdentifier(kit.StringField(m, "tool_use_id"), maxIdentifierBytes)
+				formatted, wasTrunc := formatToolResult(m, ev.ToolUseResult)
+				if tc, ok := st.pendingCalls[callID]; ok && callID != "" {
+					delete(st.pendingCalls, callID)
+					st.completedCalls.Add(callID)
+					cid := callID
+					tc.hasResult = true
+					tc.result = atifv18.ObservationResult{
+						SourceCallID: &cid,
+					}
+					if formatted != "" {
+						mc := atifv18.TextMessage(formatted)
+						tc.result.Content = &mc
+					}
+					resExtra := map[string]any{}
+					if isErr, ok := m["is_error"].(bool); ok {
+						resExtra["tool_result_is_error"] = isErr
+					}
+					if wasTrunc {
+						resExtra["truncated"] = true
+					}
+					if len(resExtra) > 0 {
+						tc.result.Extra = resExtra
+					}
+				}
+			}
+		}
+
+		// Flush any turns whose tool calls are now all resolved.
+		if err := st.flushCompletedPrefix(); err != nil {
+			return err
+		}
+
+		joined := strings.Join(textParts, "\n")
+		if strings.TrimSpace(joined) != "" {
+			if err := st.flushAllTurns(); err != nil {
+				return err
+			}
+			return st.emitUserStep(ev, joined)
+		}
+	}
+
+	return nil
+}
+
+func (st *fileState) emitUserStep(ev *rawEvent, text string) error {
+	text, wasTrunc := kit.TruncateText(text, maxFieldTextBytes)
+	extra := map[string]any{
+		"scion": map[string]any{
+			"scion_input_channel": "unknown",
+		},
+	}
+	if wasTrunc {
+		extra["truncated"] = true
+	}
+	if st.isSubagent {
+		extra["is_sidechain"] = true
+		if st.subagentID != "" {
+			extra["agent_id"] = st.subagentID
+		}
+	}
+	var copiedPtr *bool
+	if ev.IsCompactSummary {
+		b := true
+		copiedPtr = &b
+	}
+	step := &atifv18.Step{
+		StepID:          st.nextStepID(),
+		Timestamp:       kit.OptStrPtr(kit.NormalizeTimestampStrict(ev.Timestamp)),
+		Source:          "user",
+		Message:         atifv18.TextMessage(text),
+		IsCopiedContext: copiedPtr,
+		Extra:           extra,
+	}
+	return st.run.emitter.EmitStep(st.sessionID, step)
+}
+
+func (st *fileState) turnHasPendingCalls(t *turnState) bool {
+	for _, tc := range t.toolCalls {
+		if _, ok := st.pendingCalls[tc.call.ToolCallID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *fileState) flushCompletedPrefix() error {
+	for len(st.openTurns) > 0 {
+		if st.turnHasPendingCalls(st.openTurns[0]) {
+			break
+		}
+		if err := st.flushOldestTurn(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (st *fileState) flushAllTurns() error {
+	for len(st.openTurns) > 0 {
+		if err := st.flushOldestTurn(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (st *fileState) flushOldestTurn() error {
+	turn := st.openTurns[0]
+	st.openTurns = st.openTurns[1:]
+	if turn.msgID != "" && st.turnByMsgID[turn.msgID] == turn {
+		delete(st.turnByMsgID, turn.msgID)
+	}
+	for _, tc := range turn.toolCalls {
+		delete(st.pendingCalls, tc.call.ToolCallID)
+	}
+
+	metrics, llmCalls := st.buildStepMetrics(turn.usageBaseKeys)
+	if llmCalls < 1 {
+		llmCalls = 1
+	}
+
+	msgText, msgTrunc := kit.TruncateText(strings.Join(turn.textParts, "\n\n"), maxFieldTextBytes)
+	extra := turn.extra
+	if turn.truncated || msgTrunc {
+		extra = kit.EnsureExtraMap(extra)
+		extra["truncated"] = true
+	}
+	if turn.truncatedToolCalls > 0 {
+		extra = kit.EnsureExtraMap(extra)
+		extra["truncated_tool_calls"] = turn.truncatedToolCalls
+	}
+
+	step := &atifv18.Step{
+		StepID:       st.nextStepID(),
+		Timestamp:    kit.OptStrPtr(turn.timestamp),
+		Source:       "agent",
+		ModelName:    kit.OptStrPtr(turn.modelName),
+		Message:      atifv18.TextMessage(msgText),
+		LLMCallCount: &llmCalls,
+		Metrics:      metrics,
+		Extra:        extra,
+	}
+	if len(turn.reasonPart) > 0 {
+		r, rTrunc := kit.TruncateText(strings.Join(turn.reasonPart, "\n\n"), maxFieldTextBytes)
+		step.ReasoningContent = &r
+		if rTrunc {
+			step.Extra = kit.EnsureExtraMap(step.Extra)
+			step.Extra["truncated"] = true
+		}
+	}
+	if len(turn.toolCalls) > 0 {
+		tcs := make([]atifv18.ToolCall, 0, len(turn.toolCalls))
+		var results []atifv18.ObservationResult
+		for _, tc := range turn.toolCalls {
+			tcs = append(tcs, tc.call)
+			if tc.hasResult {
+				results = append(results, tc.result)
+			}
+		}
+		step.ToolCalls = tcs
+		if len(results) > 0 {
+			step.Observation = &atifv18.Observation{Results: results}
+		}
+	}
+
+	return st.run.emitter.EmitStep(st.sessionID, step)
+}
+
+func (st *fileState) recordAssistantUsage(ev *rawEvent, isAPIError bool) (string, error) {
+	msg := ev.Message
+	rawReqID := kit.FirstNonEmpty(ev.RequestID, msg.RequestID)
+	shapedReqID := shapeGateRequestID(rawReqID)
+	eventTS := kit.NormalizeTimestampStrict(ev.Timestamp)
+	if eventTS == "" {
+		// Never fabricate 1970-01-01T00:00:00Z; mark as parse error and
+		// skip emitting a usage_record with a synthetic timestamp.
+		if msg.Usage != nil || isAPIError {
+			st.curSession.RecordParseError(fmt.Sprintf("line %d: missing or invalid timestamp %q on assistant usage event", st.curSession.Stat("lines_read"), ev.Timestamp))
+		}
+		return "", nil
+	}
+	baseKey := st.buildDedupeKey(msg.ID, rawReqID, st.sessionID, ev.UUID)
+
+	status := telemetrycontract.UsageRecordStatusOK
+	if isAPIError {
+		status = telemetrycontract.UsageRecordStatusError
+	}
+
+	modelName, modelSrc := kit.ResolveModel(msg.Model)
+	usage := msg.Usage
+	if usage == nil {
+		if isAPIError {
+			if err := st.mergeBaseAggregate(baseKey, telemetrycontract.UsageRecordInput{
+				SessionID:          st.sessionID,
+				NativeRequestIDRaw: shapedReqID,
+				DedupeKey:          baseKey,
+				EventTS:            eventTS,
+				Model:              modelName,
+				ModelSource:        modelSrc,
+				ServiceTier:        resolveServiceTier(msg.Speed, ev.Speed, ""),
+				Status:             status,
+				Calls:              1,
+				TokenStatus:        st.effectiveTokenStatus(telemetrycontract.TokenStatusNotReported),
+				IsSubagent:         st.isSubagent,
+				SubagentID:         st.subagentID,
+			}); err != nil {
+				return "", err
+			}
+			return baseKey, nil
+		}
+		return "", nil
+	}
+
+	// Expand usage.iterations when present (design §5.3, R1).
+	if len(usage.Iterations) > 0 {
+		var expanded []struct {
+			idx int
+			rec telemetrycontract.UsageRecordInput
+		}
+		for idx, iter := range usage.Iterations {
+			iterModel := kit.FirstNonEmpty(iter.Model, msg.Model)
+			if iterModel == syntheticModel {
+				continue
+			}
+			iterKey := fmt.Sprintf("%s:iter:%d", baseKey, idx+1)
+			tier := resolveServiceTier(
+				kit.FirstNonEmpty(iter.Speed, usage.Speed, msg.Speed, ev.Speed),
+				"",
+				kit.FirstNonEmpty(iter.ServiceTier, usage.ServiceTier),
+			)
+			iterModelName, iterModelSrc := kit.ResolveModel(iterModel)
+			rec := telemetrycontract.UsageRecordInput{
+				SessionID:          st.sessionID,
+				NativeRequestIDRaw: shapedReqID,
+				DedupeKey:          iterKey,
+				EventTS:            eventTS,
+				Model:              iterModelName,
+				ModelSource:        iterModelSrc,
+				ServiceTier:        tier,
+				Status:             status,
+				Calls:              1,
+				Input:              kit.NonNegPtr(iter.InputTokens),
+				Output:             kit.NonNegPtr(iter.OutputTokens),
+				CacheRead:          kit.NonNegPtr(iter.CacheReadInputTokens),
+				CacheWrite:         kit.NonNegPtr(iter.CacheCreationInputTokens),
+				CacheWrite1h:       cacheWrite1hPtr(iter.CacheCreation),
+				InputDerivation:    telemetrycontract.InputDerivationReported,
+				TokenStatus:        st.effectiveTokenStatus(telemetrycontract.TokenStatusReported),
+				IsSubagent:         st.isSubagent,
+				SubagentID:         st.subagentID,
+			}
+			kit.ApplyCostUSD(&rec, iter.CostUSD)
+			expanded = append(expanded, struct {
+				idx int
+				rec telemetrycontract.UsageRecordInput
+			}{idx: idx + 1, rec: rec})
+		}
+		if len(expanded) == 0 {
+			return "", nil
+		}
+		// If iterations lack per-iteration costUSD but the event/message carries
+		// costUSD, allocate total reported_cost_micros proportionally by total
+		// tokens across iterations (remainder on last iteration) so cost is
+		// preserved without double-counting.
+		anyIterCost := false
+		for i := range expanded {
+			if expanded[i].rec.ReportedCostMicros != nil {
+				anyIterCost = true
+				break
+			}
+		}
+		eventCost := ev.CostUSD
+		if eventCost == nil {
+			eventCost = msg.CostUSD
+		}
+		if !anyIterCost && eventCost != nil && !math.IsNaN(*eventCost) && !math.IsInf(*eventCost, 0) && *eventCost >= 0 {
+			totalMicros := int64(math.Round(*eventCost * 1e6))
+			var totalWeight int64
+			weights := make([]int64, len(expanded))
+			for i := range expanded {
+				w := kit.PtrVal(expanded[i].rec.Input) + kit.PtrVal(expanded[i].rec.Output) +
+					kit.PtrVal(expanded[i].rec.CacheRead) + kit.PtrVal(expanded[i].rec.CacheWrite)
+				weights[i] = w
+				totalWeight += w
+			}
+			allocated := int64(0)
+			for i := range expanded {
+				var share int64
+				if i == len(expanded)-1 {
+					share = totalMicros - allocated
+				} else if totalWeight > 0 {
+					share = (totalMicros * weights[i]) / totalWeight
+				} else {
+					share = totalMicros / int64(len(expanded))
+				}
+				allocated += share
+				s := share
+				expanded[i].rec.ReportedCostMicros = &s
+				expanded[i].rec.ReportedCostCurrency = "USD"
+				expanded[i].rec.ReportedCostSource = "provider"
+			}
+		}
+		if err := st.mergeBaseIterations(baseKey, expanded); err != nil {
+			return "", err
+		}
+		return baseKey, nil
+	}
+
+	tier := resolveServiceTier(kit.FirstNonEmpty(usage.Speed, msg.Speed, ev.Speed), "", usage.ServiceTier)
+	costPtr := ev.CostUSD
+	if costPtr == nil {
+		costPtr = msg.CostUSD
+	}
+	rec := telemetrycontract.UsageRecordInput{
+		SessionID:          st.sessionID,
+		NativeRequestIDRaw: shapedReqID,
+		DedupeKey:          baseKey,
+		EventTS:            eventTS,
+		Model:              modelName,
+		ModelSource:        modelSrc,
+		ServiceTier:        tier,
+		Status:             status,
+		Calls:              1,
+		Input:              kit.NonNegPtr(usage.InputTokens),
+		Output:             kit.NonNegPtr(usage.OutputTokens),
+		CacheRead:          kit.NonNegPtr(usage.CacheReadInputTokens),
+		CacheWrite:         kit.NonNegPtr(usage.CacheCreationInputTokens),
+		CacheWrite1h:       cacheWrite1hPtr(usage.CacheCreation),
+		InputDerivation:    telemetrycontract.InputDerivationReported,
+		TokenStatus:        st.effectiveTokenStatus(telemetrycontract.TokenStatusReported),
+		IsSubagent:         st.isSubagent,
+		SubagentID:         st.subagentID,
+	}
+	kit.ApplyCostUSD(&rec, costPtr)
+	if err := st.mergeBaseAggregate(baseKey, rec); err != nil {
+		return "", err
+	}
+	return baseKey, nil
+}
+
+func (st *fileState) recordAPIErrorUsage(ev *rawEvent) error {
+	rawReqID := ev.RequestID
+	msgID := ""
+	model := ""
+	if ev.Message != nil {
+		msgID = ev.Message.ID
+		model = ev.Message.Model
+		rawReqID = kit.FirstNonEmpty(rawReqID, ev.Message.RequestID)
+	}
+	if model == syntheticModel {
+		model = ""
+	}
+	eventTS := kit.NormalizeTimestampStrict(ev.Timestamp)
+	if eventTS == "" {
+		st.curSession.RecordParseError(fmt.Sprintf("line %d: missing or invalid timestamp %q on api_error event", st.curSession.Stat("lines_read"), ev.Timestamp))
+		return nil
+	}
+	baseKey := st.buildDedupeKey(msgID, rawReqID, st.sessionID, ev.UUID)
+	modelName, modelSrc := kit.ResolveModel(model)
+	rec := telemetrycontract.UsageRecordInput{
+		SessionID:          st.sessionID,
+		NativeRequestIDRaw: shapeGateRequestID(rawReqID),
+		DedupeKey:          baseKey,
+		EventTS:            eventTS,
+		Model:              modelName,
+		ModelSource:        modelSrc,
+		ServiceTier:        resolveServiceTier(ev.Speed, "", ""),
+		Status:             telemetrycontract.UsageRecordStatusError,
+		Calls:              1,
+		TokenStatus:        st.effectiveTokenStatus(telemetrycontract.TokenStatusNotReported),
+		IsSubagent:         st.isSubagent,
+		SubagentID:         st.subagentID,
+	}
+	kit.ApplyCostUSD(&rec, ev.CostUSD)
+	return st.mergeBaseAggregate(baseKey, rec)
+}
+
+func (st *fileState) ensureBaseUsageEntry(baseKey string) (*baseUsageEntry, error) {
+	if existing, ok := st.usageByKey[baseKey]; ok {
+		return existing, nil
+	}
+	// Evict oldest entry when the bounded FIFO reaches capacity (R4).
+	for len(st.usageFIFO) >= maxRecentUsageKeys {
+		oldestKey := st.usageFIFO[0]
+		st.usageFIFO = st.usageFIFO[1:]
+		oldest := st.usageByKey[oldestKey]
+		delete(st.usageByKey, oldestKey)
+		if err := st.emitBaseUsageEntry(oldest); err != nil {
+			return nil, err
+		}
+	}
+	entry := &baseUsageEntry{baseKey: baseKey}
+	st.usageFIFO = append(st.usageFIFO, baseKey)
+	st.usageByKey[baseKey] = entry
+	return entry, nil
+}
+
+func (st *fileState) mergeBaseAggregate(baseKey string, next telemetrycontract.UsageRecordInput) error {
+	entry, err := st.ensureBaseUsageEntry(baseKey)
+	if err != nil {
+		return err
+	}
+	// R1: once iterations have been seen for this base key, ignore plain
+	// aggregate chunks so reverse chunk order never resurrects double-counting.
+	if entry.hasIterations {
+		return nil
+	}
+	if entry.aggregate == nil {
+		recCopy := next
+		entry.aggregate = &recCopy
+		return nil
+	}
+	kit.MergeUsageRecord(entry.aggregate, &next)
+	return nil
+}
+
+func (st *fileState) mergeBaseIterations(baseKey string, items []struct {
+	idx int
+	rec telemetrycontract.UsageRecordInput
+}) error {
+	entry, err := st.ensureBaseUsageEntry(baseKey)
+	if err != nil {
+		return err
+	}
+	// R1: iteration expansion supersedes any earlier plain aggregate chunk.
+	entry.hasIterations = true
+	entry.aggregate = nil
+	if entry.iterations == nil {
+		entry.iterations = make(map[int]*telemetrycontract.UsageRecordInput, len(items))
+	}
+	for _, it := range items {
+		if existing, ok := entry.iterations[it.idx]; ok {
+			kit.MergeUsageRecord(existing, &it.rec)
+		} else {
+			recCopy := it.rec
+			entry.iterations[it.idx] = &recCopy
+		}
+	}
+	return nil
+}
+
+func (st *fileState) emitBaseUsageEntry(entry *baseUsageEntry) error {
+	if entry == nil {
+		return nil
+	}
+	recs := entry.records()
+	if len(recs) == 0 {
+		return nil
+	}
+
+	// Enforce run-wide base-key supersession: once a base key has emitted in
+	// either aggregate or iterations form (across files, generations, or
+	// post-eviction windows), suppress subsequent emissions for the same base
+	// key so per-rid1 totals are never double-counted.
+	bkh := kit.HashKey16(entry.baseKey)
+	if st.run.baseKeyFlags[bkh]&baseKeyUsageEmitted != 0 {
+		for _, rec := range recs {
+			if sess := st.run.sessions.Get(rec.SessionID); sess != nil {
+				sess.DuplicateUsageSkipped++
+			} else {
+				st.curSession.DuplicateUsageSkipped++
+			}
+		}
+		return nil
+	}
+	st.run.baseKeyFlags[bkh] |= baseKeyUsageEmitted
+
+	for _, rec := range recs {
+		if err := st.run.emitter.EmitUsage(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (st *fileState) drainUsageFIFO() error {
+	for _, key := range st.usageFIFO {
+		entry := st.usageByKey[key]
+		delete(st.usageByKey, key)
+		if err := st.emitBaseUsageEntry(entry); err != nil {
+			return err
+		}
+	}
+	st.usageFIFO = st.usageFIFO[:0]
+	return nil
+}
+
+func (st *fileState) effectiveForceUnverified() bool {
+	if st.run.explicitHarnessVersion != "" {
+		return st.run.explicitForceUnverif
+	}
+	ver := st.curSession.AgentVersion
+	if ver == "" {
+		ver = st.run.firstTranscriptVersion
+	}
+	return !IsTestedHarnessVersion(ver)
+}
+
+func (st *fileState) effectiveTokenStatus(base string) string {
+	if st.effectiveForceUnverified() {
+		return telemetrycontract.TokenStatusUnverified
+	}
+	return base
+}
+
+func (st *fileState) buildStepMetrics(usageBaseKeys []string) (*atifv18.Metrics, int) {
+	if len(usageBaseKeys) == 0 {
+		return nil, 0
+	}
+	var (
+		sumInput, sumOutput, sumCacheRead, sumCacheWrite int64
+		hasInput, hasOutput, hasCacheRead, hasCacheWrite bool
+		sumCacheWrite1h                                  int64
+		hasCacheWrite1h                                  bool
+		sumCostMicros                                    int64
+		hasCost                                          bool
+		allHaveCost                                      = true
+		llmCalls                                         int
+		firstRec                                         *telemetrycontract.UsageRecordInput
+		multiIter                                        bool
+		primaryBaseKey                                   string
+	)
+
+	for _, bk := range usageBaseKeys {
+		// Prevent reopened turns (e.g. tool_result arriving between two chunks
+		// of the same message.id) from attributing the same base key's metrics
+		// to two flushed ATIF steps.
+		bh := kit.HashKey16(bk)
+		if st.run.baseKeyFlags[bh]&baseKeyATIFEmitted != 0 {
+			continue
+		}
+		entry, ok := st.usageByKey[bk]
+		if !ok {
+			continue
+		}
+		st.run.baseKeyFlags[bh] |= baseKeyATIFEmitted
+		if primaryBaseKey == "" {
+			primaryBaseKey = entry.baseKey
+		}
+		recs := entry.records()
+		if entry.hasIterations || len(recs) > 1 {
+			multiIter = true
+		}
+		for i := range recs {
+			r := &recs[i]
+			if firstRec == nil {
+				recCopy := *r
+				firstRec = &recCopy
+			}
+			llmCalls++
+			if r.Input != nil {
+				sumInput += *r.Input
+				hasInput = true
+			}
+			if r.Output != nil {
+				sumOutput += *r.Output
+				hasOutput = true
+			}
+			if r.CacheRead != nil {
+				sumCacheRead += *r.CacheRead
+				hasCacheRead = true
+			}
+			if r.CacheWrite != nil {
+				sumCacheWrite += *r.CacheWrite
+				hasCacheWrite = true
+			}
+			if r.CacheWrite1h != nil {
+				sumCacheWrite1h += *r.CacheWrite1h
+				hasCacheWrite1h = true
+			}
+			if r.ReportedCostMicros != nil {
+				sumCostMicros += *r.ReportedCostMicros
+				hasCost = true
+			} else {
+				allHaveCost = false
+			}
+		}
+	}
+
+	if !hasInput && !hasOutput && !hasCacheRead && !hasCacheWrite && !hasCost {
+		return nil, llmCalls
+	}
+
+	m := &atifv18.Metrics{}
+	if hasInput || hasCacheRead || hasCacheWrite {
+		prompt := sumInput + sumCacheRead + sumCacheWrite
+		m.PromptTokens = &prompt
+	}
+	if hasOutput {
+		out := sumOutput
+		m.CompletionTokens = &out
+	}
+	if hasCacheRead {
+		cr := sumCacheRead
+		m.CachedTokens = &cr
+	}
+	if hasCost && allHaveCost {
+		costUSD := float64(sumCostMicros) / 1e6
+		m.CostUSD = &costUSD
+	}
+
+	scionExtra := map[string]any{}
+	if hasInput {
+		scionExtra["input"] = sumInput
+	}
+	if hasOutput {
+		scionExtra["output"] = sumOutput
+	}
+	if hasCacheRead {
+		scionExtra["cache_read"] = sumCacheRead
+	}
+	if hasCacheWrite {
+		scionExtra["cache_write"] = sumCacheWrite
+	}
+	if hasCacheWrite1h {
+		scionExtra["cache_write_1h"] = sumCacheWrite1h
+	}
+	if firstRec != nil {
+		if firstRec.InputDerivation != "" {
+			scionExtra["input_derivation"] = firstRec.InputDerivation
+		}
+		if firstRec.TokenStatus != "" {
+			scionExtra["token_status"] = firstRec.TokenStatus
+		}
+		if firstRec.ServiceTier != "" {
+			scionExtra["service_tier"] = firstRec.ServiceTier
+		}
+		// O2: use the base key on multi-iteration steps so metrics.extra.scion
+		// does not label an aggregated multi-iteration sum with ":iter:1".
+		if multiIter && primaryBaseKey != "" {
+			scionExtra["dedupe_key"] = primaryBaseKey
+		} else if firstRec.DedupeKey != "" {
+			scionExtra["dedupe_key"] = firstRec.DedupeKey
+		}
+		// O1: only hash shape-gated Anthropic request IDs matching Track 1.
+		if firstRec.NativeRequestIDRaw != "" {
+			scionExtra["native_request_id"] = telemetrycontract.NativeRequestIDHash(
+				telemetrycontract.ClaudeRequestIDScope,
+				telemetrycontract.ClaudeRequestIDEvent,
+				firstRec.NativeRequestIDRaw,
+			)
+		}
+	}
+	if len(scionExtra) > 0 {
+		m.Extra = map[string]any{"scion": scionExtra}
+	}
+	return m, llmCalls
+}
+
+// resolveServiceTier maps Claude Code's `speed` and `service_tier` fields to
+// canonical `service_tier`. Claude Code writes `"service_tier": "standard"` on
+// all responses and sets `"speed": "fast"` for fast-mode billing multipliers,
+// so `speed` takes precedence over `service_tier` (R2).
+func resolveServiceTier(speedPrimary, speedFallback, serviceTier string) string {
+	return kit.FirstNonEmpty(speedPrimary, speedFallback, serviceTier)
+}
+
+func shapeGateRequestID(raw string) string {
+	if telemetrycontract.IsTrustedClaudeRequestID(raw) {
+		return raw
+	}
+	return ""
+}
+
+// buildDedupeKey constructs an injective, deterministic dedupe key whose
+// components are %-escaped so raw ':' or ':iter:N' substrings cannot collide
+// across fields or with iteration suffixes. Events without any ID receive a
+// deterministic per-file ordinal so N id-less API errors remain N distinct rows.
+func (st *fileState) buildDedupeKey(msgID, reqID, sessionID, uuid string) string {
+	if msgID != "" || reqID != "" {
+		return kit.BuildDedupeKey(HarnessName, msgID, reqID)
+	}
+	if uuid != "" {
+		return kit.BuildDedupeKey(HarnessName, "u", sessionID, uuid)
+	}
+	st.idlessErrorOrdinal++
+	return fmt.Sprintf("claude:e:%s:%s:%d", kit.EscapeDedupePart(sessionID), st.fileTag, st.idlessErrorOrdinal)
+}
+
+func extractAssistantContent(raw json.RawMessage) (text, reasoning string, toolBlocks []map[string]any, truncated bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", "", nil, false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			out, tr := kit.TruncateText(strings.TrimSpace(s), maxFieldTextBytes)
+			return out, "", nil, tr
+		}
+		return "", "", nil, false
+	}
+	if trimmed[0] != '[' {
+		return "", "", nil, false
+	}
+
+	var blocks []any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&blocks); err != nil {
+		return "", "", nil, false
+	}
+
+	var textParts []string
+	var reasonParts []string
+	for _, item := range blocks {
+		m, ok := item.(map[string]any)
+		if !ok {
+			if s := kit.StringifyValue(item); strings.TrimSpace(s) != "" {
+				textParts = append(textParts, strings.TrimSpace(s))
+			}
+			continue
+		}
+		btype := kit.StringField(m, "type")
+		switch btype {
+		case "tool_use":
+			toolBlocks = append(toolBlocks, m)
+		case "image", "document":
+			textParts = append(textParts, formatBinaryBlockPlaceholder(btype, m))
+		case "thinking", "reasoning", "analysis":
+			val := kit.StringField(m, "text")
+			if val == "" {
+				val = kit.StringField(m, "thinking")
+			}
+			if strings.TrimSpace(val) != "" {
+				reasonParts = append(reasonParts, strings.TrimSpace(val))
+			}
+		case "redacted_thinking":
+			// Ported from Harbor claude_code.py:1027-1055: surface OpenRouter
+			// plaintext reasoning, drop genuine Anthropic ciphertext.
+			data := kit.StringField(m, "data")
+			if strings.HasPrefix(data, "openrouter.reasoning:") {
+				payload := strings.TrimPrefix(data, "openrouter.reasoning:")
+				if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(payload, "=")); err == nil {
+					var inner struct {
+						Text string `json:"text"`
+					}
+					if err := json.Unmarshal(decoded, &inner); err == nil && strings.TrimSpace(inner.Text) != "" {
+						reasonParts = append(reasonParts, strings.TrimSpace(inner.Text))
+					}
+				}
+			}
+		case "code":
+			if code := kit.StringField(m, "code"); strings.TrimSpace(code) != "" {
+				textParts = append(textParts, strings.TrimSpace(code))
+			}
+		default:
+			if txt, ok := m["text"].(string); ok {
+				if strings.TrimSpace(txt) != "" {
+					textParts = append(textParts, strings.TrimSpace(txt))
+				}
+			}
+		}
+	}
+	joinedText, tr1 := kit.TruncateText(strings.Join(textParts, "\n\n"), maxFieldTextBytes)
+	joinedReason, tr2 := kit.TruncateText(strings.Join(reasonParts, "\n\n"), maxFieldTextBytes)
+	return joinedText, joinedReason, toolBlocks, tr1 || tr2
+}
+
+// formatBinaryBlockPlaceholder replaces inline base64 image/document payloads
+// with a compact, deterministic placeholder so ATIF steps never blow past
+// telemetrycontract.MaxNormalizerLineBytes (R3).
+func formatBinaryBlockPlaceholder(blockType string, block map[string]any) string {
+	mediaType := ""
+	dataBytes := 0
+	if src, ok := block["source"].(map[string]any); ok {
+		mediaType = kit.CapIdentifier(kit.StringField(src, "media_type"), maxIdentifierBytes)
+		if d, ok := src["data"].(string); ok {
+			dataBytes = len(d)
+		}
+	}
+	if mediaType != "" && dataBytes > 0 {
+		return fmt.Sprintf("[%s omitted: media_type=%s, base64_bytes=%d]", blockType, mediaType, dataBytes)
+	}
+	if mediaType != "" {
+		return fmt.Sprintf("[%s omitted: media_type=%s]", blockType, mediaType)
+	}
+	if dataBytes > 0 {
+		return fmt.Sprintf("[%s omitted: base64_bytes=%d]", blockType, dataBytes)
+	}
+	return fmt.Sprintf("[%s omitted]", blockType)
+}
+
+func formatToolResult(block map[string]any, toolUseResultRaw json.RawMessage) (string, bool) {
+	var parts []string
+	switch v := block["content"].(type) {
+	case string:
+		if strings.TrimSpace(v) != "" {
+			parts = append(parts, strings.TrimSpace(v))
+		}
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				btype := kit.StringField(m, "type")
+				if btype == "image" || btype == "document" {
+					parts = append(parts, formatBinaryBlockPlaceholder(btype, m))
+					continue
+				}
+				if txt, ok := m["text"].(string); ok && strings.TrimSpace(txt) != "" {
+					parts = append(parts, strings.TrimSpace(txt))
+					continue
+				}
+			}
+			if s := strings.TrimSpace(kit.StringifyValue(item)); s != "" {
+				parts = append(parts, s)
+			}
+		}
+	default:
+		if v != nil {
+			if s := strings.TrimSpace(kit.StringifyValue(v)); s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	if len(parts) == 0 && len(toolUseResultRaw) > 0 {
+		var toolUseResult map[string]any
+		if kit.DecodeJSONObjectIfObject(toolUseResultRaw, &toolUseResult) && len(toolUseResult) > 0 {
+			var chunks []string
+			if stdout := kit.StringField(toolUseResult, "stdout"); stdout != "" {
+				chunks = append(chunks, strings.TrimRight("[stdout]\n"+stdout, "\n\r\t "))
+			}
+			if stderr := kit.StringField(toolUseResult, "stderr"); stderr != "" {
+				chunks = append(chunks, strings.TrimRight("[stderr]\n"+stderr, "\n\r\t "))
+			}
+			if len(chunks) > 0 {
+				parts = append(parts, strings.Join(chunks, "\n"))
+			}
+		}
+	}
+	return kit.TruncateText(strings.Join(parts, "\n"), maxFieldTextBytes)
+}
+
+func buildAssistantExtra(ev *rawEvent, isSubagent bool, subagentID string) map[string]any {
+	extra := map[string]any{}
+	if ev.Message != nil {
+		if ev.Message.StopReason != "" {
+			extra["stop_reason"] = ev.Message.StopReason
+		}
+		if ev.Message.StopSequence != "" {
+			extra["stop_sequence"] = ev.Message.StopSequence
+		}
+	}
+	if isSubagent {
+		extra["is_sidechain"] = true
+		if subagentID != "" {
+			extra["agent_id"] = subagentID
+		}
+	}
+	if ev.CWD != "" {
+		extra["cwd"] = ev.CWD
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra
+}
+
+func cacheWrite1hPtr(cc *rawCacheCreation) *int64 {
+	if cc == nil {
+		return nil
+	}
+	return kit.NonNegPtr(cc.Ephemeral1hInputTokens)
+}
+
+func containsString(ss []string, target string) bool {
+	for _, s := range ss {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}

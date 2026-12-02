@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -153,81 +152,103 @@ func (s *Server) allLiveHubsHaveAsyncStart() bool {
 // stored or logged.
 //
 // Logging: a read error warns at most once per hubInstanceWarnEvery, and a
-// panic logs at error with a stack at most once per hubInstanceWarnEvery
+// panic logs at error with its type at most once per hubInstanceWarnEvery
 // (each with the number suppressed since its last line); any other answer
 // is logged once per change of its value or reason.
 func (s *Server) refreshAsyncStartGate(ctx context.Context) {
 	var (
 		value     bool
 		reason    string
-		recovered any
-		stack     []byte
+		panicType string
 	)
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
-				recovered, stack = p, debug.Stack()
+				panicType = fmt.Sprintf("%T", p)
 			}
 		}()
 		rctx, cancel := context.WithTimeout(ctx, asyncStartGateRefreshTimeout)
 		defer cancel()
 		value, reason = s.computeAsyncStartGate(rctx)
 	}()
-	if recovered != nil {
+	if panicType != "" {
 		value, reason = false, asyncStartGatePanicked
 	}
+	type logKind int
+	const (
+		logNone logKind = iota
+		logPanic
+		logReadFailed
+		logEnabled
+		logDisabled
+	)
+	var (
+		kind       logKind
+		suppressed int
+	)
 	g := &s.asyncStartGate
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	g.inFlight = false
 	if ctx.Err() != nil {
+		g.mu.Unlock()
 		return
 	}
 	now := asyncStartGateNow()
-	readFailed := recovered == nil && strings.HasPrefix(reason, asyncStartGateReadFailed+":")
+	readFailed := panicType == "" && strings.HasPrefix(reason, asyncStartGateReadFailed+":")
 	g.refreshedAt = now
 	g.value = value
 	g.reason = reason
 	if readFailed {
 		g.reason = asyncStartGateReadFailed
 	}
-	log := s.asyncStartGateLog()
 	switch {
-	case recovered != nil:
+	case panicType != "":
 		if !g.panicWarnedAt.IsZero() && now.Sub(g.panicWarnedAt) < hubInstanceWarnEvery {
 			g.panicSuppressed++
-			return
+		} else {
+			suppressed = g.panicSuppressed
+			g.panicSuppressed = 0
+			g.panicWarnedAt = now
+			g.logged = false
+			kind = logPanic
 		}
-		suppressed := g.panicSuppressed
-		g.panicSuppressed = 0
-		g.panicWarnedAt = now
-		if len(stack) > hubInstancePanicStackBytes {
-			stack = stack[:hubInstancePanicStackBytes]
-		}
-		log.Error("async start disabled: "+asyncStartGatePanicked+"; continuing",
-			"panic", fmt.Sprint(recovered),
-			"suppressed_since_last_log", suppressed,
-			"stack", string(stack))
-		g.logged = false
 	case readFailed:
 		if !g.readFailWarnedAt.IsZero() && now.Sub(g.readFailWarnedAt) < hubInstanceWarnEvery {
 			g.readFailSuppressed++
-			return
+		} else {
+			suppressed = g.readFailSuppressed
+			g.readFailSuppressed = 0
+			g.readFailWarnedAt = now
+			g.logged = false
+			kind = logReadFailed
 		}
-		suppressed := g.readFailSuppressed
-		g.readFailSuppressed = 0
-		g.readFailWarnedAt = now
-		log.Warn("async start disabled: "+reason, "suppressed_since_last_log", suppressed)
-		g.logged = false
 	case g.logged && g.loggedValue == value && g.loggedReason == reason:
 		// Unchanged since the last answer logged by this rule.
 	default:
 		g.logged, g.loggedValue, g.loggedReason = true, value, reason
 		if value {
-			log.Info("async start enabled: every live hub instance advertises " + api.HubInstanceFeatureAsyncStartV1)
+			kind = logEnabled
 		} else {
-			log.Warn("async start disabled: " + reason)
+			kind = logDisabled
 		}
+	}
+	g.mu.Unlock()
+
+	if kind == logNone {
+		return
+	}
+	log := s.asyncStartGateLog()
+	switch kind {
+	case logPanic:
+		log.Error("async start disabled: "+asyncStartGatePanicked+"; continuing",
+			"panic_type", panicType,
+			"suppressed_since_last_log", suppressed)
+	case logReadFailed:
+		log.Warn("async start disabled: "+reason, "suppressed_since_last_log", suppressed)
+	case logEnabled:
+		log.Info("async start enabled: every live hub instance advertises " + api.HubInstanceFeatureAsyncStartV1)
+	case logDisabled:
+		log.Warn("async start disabled: " + reason)
 	}
 }
 

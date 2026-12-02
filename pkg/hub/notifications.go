@@ -644,9 +644,10 @@ func (nd *NotificationDispatcher) dispatchToAgent(ctx context.Context, sub *stor
 		ts = t
 	}
 	structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-		ConvResult: nil,
-		Msg:        structuredMsg,
-		CreatedAt:  ts,
+		ConvResult:    nil,
+		Msg:           structuredMsg,
+		CreatedAt:     ts,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, nd.store, subscriber, ""),
 	})
 
 	retryCtx, retryCancel := context.WithTimeout(ctx, 30*time.Second)
@@ -991,7 +992,11 @@ func formatNotificationMessage(agent *store.Agent, status string) string {
 			msg += " (was " + agent.StalledFromActivity + ")"
 		}
 		if !agent.LastActivityEvent.IsZero() {
-			msg += ": no activity for " + formatStallAge(time.Since(agent.LastActivityEvent))
+			since := agent.LastActivityEvent
+			if !agent.StartedAt.IsZero() && agent.StartedAt.After(since) {
+				since = agent.StartedAt
+			}
+			msg += ": no activity for " + formatStallAge(time.Since(since))
 			if agent.Message == state.StalledNoHookActivityHint {
 				msg += " (" + agent.Message + ")"
 			}
@@ -1043,6 +1048,8 @@ func formatSuspendedNotificationMessage(agent *store.Agent, reason state.Suspend
 			return fmt.Sprintf("%s was automatically SUSPENDED (%s for %s; %s)", agent.Slug, reason, dur, wakeHint)
 		}
 		return fmt.Sprintf("%s was automatically SUSPENDED (%s; %s)", agent.Slug, reason, wakeHint)
+	case state.SuspendReasonBudgetExhausted:
+		return fmt.Sprintf("%s was SUSPENDED (token budget exhausted; resume with 'scion resume %s' after override, cap raise, or window reset)", agent.Slug, agent.Slug)
 	default:
 		return fmt.Sprintf("%s has reached status: SUSPENDED", agent.Slug)
 	}
