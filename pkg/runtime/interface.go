@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 )
@@ -346,6 +347,11 @@ type RunConfig struct {
 	// Docker/Podman Run and bind-mounted read-only into the container so the
 	// private key never enters argv or container env.
 	gitSSHHostStagingDir string
+	// Sandbox is the operator-declared sandbox runtime from the agent's
+	// profile (profiles.<name>.sandbox_runtime, global settings only), or nil.
+	// Docker and Podman pass --runtime and the flags the sandbox kind needs
+	// (appendSandboxRuntimeArgs); other runtimes ignore it.
+	Sandbox *config.V1SandboxRuntime
 }
 
 // Checkpoint step names a runtime passes to RunConfig.Checkpoint (design

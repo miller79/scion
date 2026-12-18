@@ -4761,6 +4761,13 @@ type V1ProfileConfig struct {
 	// over the runtime entry's substrate.source_tag and loses to a template or
 	// agent config's substrate.source_tag or explicit StartOptions.SourceTag.
 	SubstrateSourceTag string `json:"substrate_source_tag,omitempty" yaml:"substrate_source_tag,omitempty" koanf:"substrate_source_tag"`
+	// SandboxRuntime runs agents under this profile with a sandboxing OCI
+	// runtime registered with the local Docker engine (for example gVisor's
+	// runsc), so the agent can run its own container engine without host
+	// access. Docker only; read from the global settings file
+	// only (LoadProfileSandboxRuntime) and gated by the
+	// agent_policy.sandbox_runtime experiment. See V1SandboxRuntime.
+	SandboxRuntime *V1SandboxRuntime `json:"sandbox_runtime,omitempty" yaml:"sandbox_runtime,omitempty" koanf:"sandbox_runtime"`
 }
 
 // resolveEffectiveProjectPath resolves the effective project path for settings loading.
