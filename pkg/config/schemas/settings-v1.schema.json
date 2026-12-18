@@ -1551,7 +1551,8 @@
           "properties": {
             "name": { "type": "string", "description": "Runtime name registered with the engine (daemon.json runtimes key), passed as --runtime." },
             "kind": { "type": "string", "enum": ["gvisor", "sysbox"], "description": "Sandbox technology. Decides which extra container flags are added; gvisor adds the inner-engine capabilities, an unconfined engine seccomp profile and an executable /var/lib/docker tmpfs, which are safe only under gVisor; the runtime binary must match the kind (runsc or sysbox-runc)." },
-            "docker_storage_size": { "type": "string", "description": "gvisor only. Size of the executable tmpfs at /var/lib/docker (default 6g); uses host memory." }
+            "docker_storage_size": { "type": "string", "description": "gvisor only. Size of the executable tmpfs at /var/lib/docker (default 6g); uses host memory." },
+            "pids_limit": { "type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Process and thread cap (docker run --pids-limit) for agents under this profile (default 16384). Normal agents keep the fixed 4096 cap; a sandbox backs inner processes with host threads, so it needs more." }
           },
           "additionalProperties": false
         },

@@ -38,6 +38,12 @@ func TestSandboxRuntimeValidate(t *testing.T) {
 		{"bad size", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", DockerStorageSize: "6GB"}, "docker_storage_size"},
 		{"zero size", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", DockerStorageSize: "0g"}, "docker_storage_size"},
 		{"size on sysbox", V1SandboxRuntime{Name: "sysbox-runc", Kind: "sysbox", DockerStorageSize: "6g"}, "applies to kind"},
+		{"pids limit ok", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", PidsLimit: 32768}, ""},
+		{"pids limit min", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", PidsLimit: MinSandboxPidsLimit}, ""},
+		{"pids limit max", V1SandboxRuntime{Name: "sysbox-runc", Kind: "sysbox", PidsLimit: MaxSandboxPidsLimit}, ""},
+		{"pids limit too low", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", PidsLimit: MinSandboxPidsLimit - 1}, "pids_limit"},
+		{"pids limit too high", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", PidsLimit: MaxSandboxPidsLimit + 1}, "pids_limit"},
+		{"pids limit negative", V1SandboxRuntime{Name: "runsc", Kind: "gvisor", PidsLimit: -1}, "pids_limit"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,5 +138,52 @@ func TestSandboxRuntimeStorageSizeBytes(t *testing.T) {
 		if got := s.StorageSizeBytes(); got != want {
 			t.Errorf("StorageSizeBytes(%q) = %d, want %d", in, got, want)
 		}
+	}
+}
+
+func TestSandboxRuntimeEffectivePidsLimit(t *testing.T) {
+	var none *V1SandboxRuntime
+	if got := none.EffectivePidsLimit(); got != 0 {
+		t.Fatalf("nil EffectivePidsLimit() = %d, want 0", got)
+	}
+	if got := (&V1SandboxRuntime{Name: "runsc", Kind: "gvisor"}).EffectivePidsLimit(); got != DefaultSandboxPidsLimit {
+		t.Fatalf("unset EffectivePidsLimit() = %d, want %d", got, DefaultSandboxPidsLimit)
+	}
+	if got := (&V1SandboxRuntime{Name: "runsc", Kind: "gvisor", PidsLimit: 8192}).EffectivePidsLimit(); got != 8192 {
+		t.Fatalf("set EffectivePidsLimit() = %d, want 8192", got)
+	}
+}
+
+func TestLoadProfileSandboxRuntimePidsLimit(t *testing.T) {
+	writeAgentPolicyGlobalSettings(t, `schema_version: "1"
+profiles:
+  build:
+    runtime: docker
+    sandbox_runtime:
+      name: runsc-dind
+      kind: gvisor
+      pids_limit: 20000
+`)
+	s, err := LoadProfileSandboxRuntime("build")
+	if err != nil {
+		t.Fatalf("LoadProfileSandboxRuntime: %v", err)
+	}
+	if s == nil || s.PidsLimit != 20000 || s.EffectivePidsLimit() != 20000 {
+		t.Fatalf("got %+v, want pids_limit 20000", s)
+	}
+}
+
+func TestLoadProfileSandboxRuntimePidsLimitOutOfRangeRefuses(t *testing.T) {
+	writeAgentPolicyGlobalSettings(t, `schema_version: "1"
+profiles:
+  build:
+    runtime: docker
+    sandbox_runtime:
+      name: runsc-dind
+      kind: gvisor
+      pids_limit: 100
+`)
+	if _, err := LoadProfileSandboxRuntime("build"); err == nil || !strings.Contains(err.Error(), "pids_limit") {
+		t.Fatalf("LoadProfileSandboxRuntime error = %v, want pids_limit refusal", err)
 	}
 }

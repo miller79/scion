@@ -48,7 +48,28 @@ type V1SandboxRuntime struct {
 	// upper layer for an inner overlay filesystem. The tmpfs uses host memory
 	// and counts against the agent's memory limit.
 	DockerStorageSize string `json:"docker_storage_size,omitempty" yaml:"docker_storage_size,omitempty" koanf:"docker_storage_size"`
+	// PidsLimit is the process and thread cap (docker run --pids-limit) for
+	// agents under this profile; 0 means DefaultSandboxPidsLimit. A sandbox
+	// runtime backs the agent's inner processes with host threads (gVisor's
+	// sentry and gofer, the inner container engine and its containers), so
+	// the 4096 cap normal agents get is too low: a burst of inner containers
+	// reaches it and the whole sandbox dies. Normal agents keep 4096.
+	PidsLimit int `json:"pids_limit,omitempty" yaml:"pids_limit,omitempty" koanf:"pids_limit"`
 }
+
+// DefaultSandboxPidsLimit is the process cap for sandbox-runtime agents when
+// pids_limit is unset. Measured: eight inner containers started at once under
+// gVisor peak at about 9,000 host threads.
+const DefaultSandboxPidsLimit = 16384
+
+// MinSandboxPidsLimit and MaxSandboxPidsLimit bound pids_limit. Below the
+// minimum a sandbox cannot start its inner engine reliably; the maximum keeps
+// one agent from claiming the host's whole process table (pid_max is 4194304
+// on 64-bit Linux, and the kernel default is far lower).
+const (
+	MinSandboxPidsLimit = 1024
+	MaxSandboxPidsLimit = 1048576
+)
 
 // DefaultSandboxDockerStorageSize is the gVisor /var/lib/docker tmpfs size
 // when docker_storage_size is unset.
@@ -84,7 +105,24 @@ func (s *V1SandboxRuntime) Validate() error {
 	default:
 		return fmt.Errorf("sandbox_runtime.kind %q must be %q or %q", s.Kind, SandboxKindGVisor, SandboxKindSysbox)
 	}
+	if s.PidsLimit != 0 && (s.PidsLimit < MinSandboxPidsLimit || s.PidsLimit > MaxSandboxPidsLimit) {
+		return fmt.Errorf("sandbox_runtime.pids_limit %d must be between %d and %d (or unset for %d)",
+			s.PidsLimit, MinSandboxPidsLimit, MaxSandboxPidsLimit, DefaultSandboxPidsLimit)
+	}
 	return nil
+}
+
+// EffectivePidsLimit returns the process cap for agents under this sandbox
+// profile: pids_limit, or DefaultSandboxPidsLimit when unset. It returns 0
+// for a nil block (no sandbox: the caller keeps its normal-agent cap).
+func (s *V1SandboxRuntime) EffectivePidsLimit() int {
+	if s == nil {
+		return 0
+	}
+	if s.PidsLimit > 0 {
+		return s.PidsLimit
+	}
+	return DefaultSandboxPidsLimit
 }
 
 // StorageSize returns the gVisor tmpfs size, defaulted.

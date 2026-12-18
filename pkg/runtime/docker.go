@@ -40,6 +40,18 @@ import (
 // few hundred.
 const defaultAgentPidsLimit = 4096
 
+// agentPidsLimit is the --pids-limit for one agent container: the profile's
+// sandbox_runtime cap (pids_limit, default config.DefaultSandboxPidsLimit)
+// for a sandbox-runtime agent, defaultAgentPidsLimit for every other agent.
+func agentPidsLimit(cfg RunConfig) int {
+	if cfg.Sandbox != nil && cfg.Sandbox.Name != "" {
+		if n := cfg.Sandbox.EffectivePidsLimit(); n > 0 {
+			return n
+		}
+	}
+	return defaultAgentPidsLimit
+}
+
 type DockerRuntime struct {
 	Command string
 	Host    string
@@ -136,7 +148,7 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 		return "", err
 	}
 	newArgs = appendContainerGoRuntimeEnvArgs(newArgs, config.Resources, args)
-	newArgs = append(newArgs, "--pids-limit", strconv.Itoa(defaultAgentPidsLimit))
+	newArgs = append(newArgs, "--pids-limit", strconv.Itoa(agentPidsLimit(config)))
 
 	newArgs = appendSharedDirGroupArgs(newArgs, config, "docker", true)
 

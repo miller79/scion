@@ -97,6 +97,61 @@ func TestDockerRuntime_Run_PidsLimit(t *testing.T) {
 	}
 }
 
+// TestAgentPidsLimit: sandbox-runtime agents get the profile's cap (default
+// config.DefaultSandboxPidsLimit); every other agent keeps defaultAgentPidsLimit.
+func TestAgentPidsLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  RunConfig
+		want int
+	}{
+		{"normal agent", RunConfig{}, defaultAgentPidsLimit},
+		{"empty sandbox block", RunConfig{Sandbox: &config.V1SandboxRuntime{}}, defaultAgentPidsLimit},
+		{"gvisor default", RunConfig{Sandbox: &config.V1SandboxRuntime{Name: "runsc-dind", Kind: "gvisor"}}, config.DefaultSandboxPidsLimit},
+		{"gvisor set", RunConfig{Sandbox: &config.V1SandboxRuntime{Name: "runsc-dind", Kind: "gvisor", PidsLimit: 20000}}, 20000},
+		{"sysbox default", RunConfig{Sandbox: &config.V1SandboxRuntime{Name: "sysbox-runc", Kind: "sysbox"}}, config.DefaultSandboxPidsLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := agentPidsLimit(tt.cfg); got != tt.want {
+				t.Fatalf("agentPidsLimit() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDockerRuntime_Run_SandboxPidsLimit: a sandbox-runtime agent is started
+// with its profile's cap and exactly one --pids-limit flag.
+func TestDockerRuntime_Run_SandboxPidsLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockDocker := filepath.Join(tmpDir, "mock-docker")
+	// "docker info" answers with a runsc-dind runtime (the sandbox check);
+	// every other call echoes its arguments.
+	mock := "#!/bin/sh\nif [ \"$1\" = info ]; then echo '{\"runsc-dind\":{\"path\":\"/usr/local/bin/runsc\"}}'; exit 0; fi\necho \"$@\"\n"
+	if err := os.WriteFile(mockDocker, []byte(mock), 0755); err != nil {
+		t.Fatalf("failed to write mock docker: %v", err)
+	}
+	runtime := &DockerRuntime{Command: mockDocker}
+
+	out, err := runtime.Run(context.Background(), RunConfig{
+		Harness:      &harness.Generic{},
+		Name:         "test-agent",
+		UnixUsername: "scion",
+		Image:        "scion-agent:latest",
+		Task:         "hello",
+		Sandbox:      &config.V1SandboxRuntime{Name: "runsc-dind", Kind: "gvisor", PidsLimit: 20000},
+	})
+	if err != nil {
+		t.Fatalf("runtime.Run failed: %v", err)
+	}
+	if !strings.Contains(out, "--pids-limit 20000") {
+		t.Errorf("expected --pids-limit 20000 in run args, got %q", out)
+	}
+	if n := strings.Count(out, "--pids-limit"); n != 1 {
+		t.Errorf("expected exactly one --pids-limit flag, got %d in %q", n, out)
+	}
+}
+
 // TestDockerRuntime_Run_ContextCancelled_RollsBackPartialContainer covers
 // ptone/scion#1886: if the caller's context is cancelled while `docker run
 // -d` is still talking to the daemon, killing the CLI subprocess alone does
