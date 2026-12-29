@@ -1,0 +1,66 @@
+#!/bin/bash
+# arp-refresh: works around stale neighbour (ARP) entries in Docker-in-gVisor. Started by start.sh.
+#
+# Why: since Docker 28, inner containers get a random MAC, and Docker reuses a freed IP for the next container.
+# Docker announces the new MAC with a gratuitous ARP *request*, but gVisor's netstack ignores ARP requests that are
+# not addressed to one of its own IPs (pkg/tcpip/network/arp/arp.go), so the sandbox (and other inner containers)
+# keep sending to the old MAC until the neighbour entry times out: measured 25-50 s per new container (2026-12-02),
+# enough to fail a real Testcontainers run. gVisor does learn the sender's MAC from an ARP request addressed to its
+# own IP. So, when a container starts or joins a network, this makes one short TCP attempt from INSIDE the
+# container's network namespace to the IPv4 gateway of each of its networks and to every other container on them.
+# Each attempt triggers an ARP request from the new MAC to that address, and its owner replaces the stale entry.
+# Measured: Testcontainers 5/5 (was 4/5), first connection milliseconds instead of 25-50 s.
+#
+# Uses only bash and nsenter from this (outer) image, so it works for any inner image. Each attempt is bounded and
+# its result is ignored (a refused or unanswered connection still did its job: the ARP exchange happens first).
+# Events are handled in parallel (capped), duplicates for the same container within 2 s are skipped, and a
+# reconnect to the event stream resumes from the last event time, so nothing is missed.
+set -u
+LOG=/var/log/arp-refresh.log
+MAXJOBS=${SCION_ARP_REFRESH_JOBS:-16}
+IPV4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+log() {
+  [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
+  echo "[$(date -Is)] $*" >> "$LOG"
+}
+poke() { # poke <pid> <ipv4>: one bounded TCP attempt from the container's netns (address passed as data, not code)
+  [[ $2 =~ $IPV4 ]] || return 0
+  timeout 0.5 nsenter -t "$1" -n bash -c 'exec 3<>"/dev/tcp/$1/9"' _ "$2" >/dev/null 2>&1 || true
+}
+refresh() { # refresh <container id>
+  local id=$1 pid self n gw ip count=0
+  pid=$(docker inspect -f '{{.State.Pid}}' "$id" 2>/dev/null) || return 0
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0                       # not running (exited, or connected while stopped)
+  # one line per endpoint of the container itself: "<network id> <IPv4 gateway> <own IPv4>"
+  while read -r n gw self; do
+    [ -n "$n" ] || continue
+    [ -n "$gw" ] && { poke "$pid" "$gw" & count=$((count + 1)); }
+    for ip in $(docker network inspect -f '{{range $k, $v := .Containers}}{{$v.IPv4Address}} {{end}}' "$n" 2>/dev/null); do
+      ip=${ip%%/*}
+      [ -n "$ip" ] && [ "$ip" != "$self" ] && { poke "$pid" "$ip" & count=$((count + 1)); }
+    done
+  done < <(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}} {{$v.Gateway}} {{$v.IPAddress}}{{"\n"}}{{end}}' "$id" 2>/dev/null)
+  wait
+  log "refreshed ${id:0:12}: $count address(es)"
+}
+command -v nsenter >/dev/null || { log "nsenter not found: cannot work around stale ARP entries"; exit 1; }
+log "started"
+declare -A seen
+since=""
+while :; do
+  args=(--filter type=container --filter type=network --filter event=start --filter event=connect)
+  [ -n "$since" ] && args+=(--since "$since")
+  while read -r ts id; do
+    [ -n "$id" ] || continue
+    since=$ts
+    now=$(date +%s)
+    [ -n "${seen[$id]:-}" ] && [ $((now - seen[$id])) -lt 2 ] && continue   # start + connect for the same container
+    seen[$id]=$now
+    while [ "$(jobs -rp | wc -l)" -ge "$MAXJOBS" ]; do wait -n 2>/dev/null || break; done
+    refresh "$id" &
+    [ "${#seen[@]}" -gt 1000 ] && seen=()
+  done < <(docker events "${args[@]}" \
+             --format '{{.Time}} {{if eq .Type "network"}}{{index .Actor.Attributes "container"}}{{else}}{{.Actor.ID}}{{end}}' 2>>"$LOG")
+  log "event stream ended; following it again from ${since:-now}"
+  sleep 2
+done

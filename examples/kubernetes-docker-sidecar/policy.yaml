@@ -1,0 +1,43 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata: {name: agent-docker}
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    namespaceSelector: {matchLabels: {agent-docker: enabled}}
+    resourceRules: [{apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods]}]
+  matchConditions:
+  - {name: is-agent, expression: "has(object.metadata.labels) && 'scion.name' in object.metadata.labels"}
+  - {name: not-yet, expression: "!has(object.spec.initContainers) || !object.spec.initContainers.exists(c, c.name == 'docker')"}
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: |
+        Object{spec: Object.spec{
+          runtimeClassName: "gvisor",
+          volumes: [Object.spec.volumes{name: "docker-data", emptyDir: Object.spec.volumes.emptyDir{medium: "Memory", sizeLimit: "6Gi"}}],
+          containers: [Object.spec.containers{name: "agent", env: [Object.spec.containers.env{name: "DOCKER_HOST", value: "tcp://localhost:2375"}]}]
+        }}
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: |
+        (has(object.spec.initContainers) ? [] : [JSONPatch{op: "add", path: "/spec/initContainers", value: []}]) + [
+          JSONPatch{op: "add", path: "/spec/initContainers/-", value: Object.spec.initContainers{
+            name: "docker", image: "scion-docker-kit/docker-in-gvisor:test", restartPolicy: "Always",
+            args: ["--host=tcp://127.0.0.1:2375"],
+            securityContext: Object.spec.initContainers.securityContext{
+              runAsUser: 0, runAsGroup: 0, runAsNonRoot: false, allowPrivilegeEscalation: true,
+              capabilities: Object.spec.initContainers.securityContext.capabilities{add: ["NET_ADMIN","SYS_ADMIN","NET_RAW"]},
+              seccompProfile: Object.spec.initContainers.securityContext.seccompProfile{type: "Unconfined"}},
+            startupProbe: Object.spec.initContainers.startupProbe{
+              exec: Object.spec.initContainers.startupProbe.exec{command: ["docker","info"]}, periodSeconds: 2, failureThreshold: 60, timeoutSeconds: 10},
+            volumeMounts: [
+              Object.spec.initContainers.volumeMounts{name: "docker-data", mountPath: "/var/lib/docker"},
+              Object.spec.initContainers.volumeMounts{name: "workspace", mountPath: "/workspace"}]
+          }}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata: {name: agent-docker}
+spec: {policyName: agent-docker}
