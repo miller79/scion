@@ -32,9 +32,13 @@ spec:
               seccompProfile: Object.spec.initContainers.securityContext.seccompProfile{type: "Unconfined"}},
             startupProbe: Object.spec.initContainers.startupProbe{
               exec: Object.spec.initContainers.startupProbe.exec{command: ["docker","info"]}, periodSeconds: 2, failureThreshold: 60, timeoutSeconds: 10},
-            volumeMounts: [
-              Object.spec.initContainers.volumeMounts{name: "docker-data", mountPath: "/var/lib/docker"},
-              Object.spec.initContainers.volumeMounts{name: "workspace", mountPath: "/workspace"}]
+            // Copy the agent's own mounts, subPath included. Never mount the bare volume:
+            // with a storage claim that would expose every project on the share.
+            volumeMounts: [Object.spec.initContainers.volumeMounts{name: "docker-data", mountPath: "/var/lib/docker"}] +
+              object.spec.containers.filter(c, c.name == "agent").map(c, has(c.volumeMounts) ? c.volumeMounts : [])[0]
+                .filter(m, !has(m.subPathExpr) && (m.mountPath == "/workspace" || m.mountPath.startsWith("/scion-volumes/")))
+                .map(m, Object.spec.initContainers.volumeMounts{name: m.name, mountPath: m.mountPath,
+                  subPath: has(m.subPath) ? m.subPath : "", readOnly: has(m.readOnly) && m.readOnly})
           }}]
 ---
 apiVersion: admissionregistration.k8s.io/v1

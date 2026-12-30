@@ -10,7 +10,7 @@ scion_version=${SCION_VERSION:-v0.6.0-preview.1}
 # Keep the caller's Scion settings (database, storage, tokens, hub) out of the test hub.
 for v in $(compgen -e | grep '^SCION_' || true); do unset "$v"; done
 KIND_VERSION=${KIND_VERSION:-v0.33.0}
-GVISOR_RELEASE=${GVISOR_RELEASE:-20261123.1}
+GVISOR_RELEASE=${GVISOR_RELEASE:-20261228.0}          # use 20261130.0 or newer: older ones sometimes fail to start pods
 BASE_IMAGE=${BASE_IMAGE:-us-docker.pkg.dev/ptone-misc/scion-alt/scion-claude:latest}
 HUB_PORT=${HUB_PORT:-8080}; BROKER_PORT=${BROKER_PORT:-9800}
 NODE_MEMORY=${NODE_MEMORY:-12g}; cpus=$(nproc); NODE_CPUS=${NODE_CPUS:-$((cpus < 8 ? cpus : 8))}

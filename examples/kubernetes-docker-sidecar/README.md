@@ -44,6 +44,6 @@ export KUBECONFIG=/var/tmp/scion-docker-kit/kubeconfig
 - **Run on WSL only so far**, with gVisor's `ptrace` platform. `systrap` and GKE have not been tried.
 - **Slow downloads.** Downloads in containers ran at about 35 KB/s until transmit checksum offload was turned off on the node's veth interfaces. `kit.sh test` does this for you.
 - **The agent can't reach the hub**, because dev sign-in only allows a loopback hub. Agents run with `--no-auth`.
-- **Workspace volume.** The policy mounts the volume named `workspace`. Only Scion's default `emptyDir` has been tried, not NFS.
+- **Workspace volume.** The sidecar gets the agent's own `/workspace` and `/scion-volumes/` mounts, `subPath` included, so on a shared storage claim it sees only that agent's folders. This kit runs with Scion's default `emptyDir`; shared NFS storage was tried in a separate test.
 - **The hub's metadata protection is not covered.** Use a `NetworkPolicy`; in a separate test it also applied to containers the agent starts. This kit doesn't test that.
 - **Images are pulled again for each agent**, and Docker's storage is in memory (6 GiB) in this policy.
